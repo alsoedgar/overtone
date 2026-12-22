@@ -1,37 +1,56 @@
-# MusicNoteAI (C++20 Ground-Up Audio Intelligence & Notation Engine)
+# MusicNoteAI
 
-A modular, dependency-free **C++20** audio analysis, recognition, separation, transcription, and sheet-music/tablature engine built from first principles—with clean plugin interfaces where pretrained ML models (HTDemucs / Basic Pitch via ONNX Runtime) make sense pragmatically.
+A modular, zero-dependency **C++20** audio analysis, recognition, separation, transcription, and sheet-music/tablature engine built from first principles—including ground-up FFT/CQT transforms, pure C++20 backpropagation/Adam training, trained compact neural checkpoints, and optional ONNX Runtime hooks for larger pretrained models.
 
-## Four-Stage Architecture
+## Module Overview
 
-| Stage | Module | Ground-Up Feasibility | What Is Built Here |
-| --- | --- | --- | --- |
-| 1. Audio Recognition (Shazam-style) | `modules/recognition` | **Very High** | 100% from scratch: anti-aliased resampling, STFT spectrogram, 2D local-maxima constellation peak picking, target-zone combinatorial hashing (32-bit packed hash), binary index persistence, and time-offset histogram matching. |
-| 2. Instrument Separation (Stems) | `modules/separation` | **Low–Medium** | 100% from scratch DSP baseline: Fitzgerald (2010) HPSS with horizontal/vertical median filtering + Wiener soft masks + harmonic-band stem routing (`vocals`, `bass`, `drums`, `other`), plus `ISeparator` and optional ONNX Runtime HTDemucs backend scaffold & export guide. |
-| 3. Audio-to-MIDI (Transcription) | `modules/transcription` | **Medium** | 100% from scratch transcriber: spectral-flux onset detection, YIN monophonic pitch tracker (CMNDF + parabolic interpolation), iterative harmonic-salience polyphonic transcriber, Basic Pitch 3-head (`note`/`onset`/`contour`) C++ post-processor, and Standard MIDI File (SMF) writer. Optional ONNX Runtime Basic Pitch backend scaffold. |
-| 4. Sheet Music & Tabs | `modules/notation` | **High** | 100% from scratch: Ellis (2007) dynamic programming beat tracker, Krumhansl-Schmuckler 24-key estimator, dynamic rhythmic quantization with barline splitting, Viterbi DP fretboard optimizer (guitar/bass/ukulele), MusicXML 4.0 exporter (dual standard + TAB staff), and ASCII tab renderer. |
+| Module | Library Target | What Is Built |
+| --- | --- | --- |
+| `core/` | `mna_core` | PCM8/16/24/32 & float32 WAV I/O, windowed-sinc anti-aliased resampling, iterative radix-2 Cooley-Tukey FFT/IFFT, COLA-normalized STFT/ISTFT, spectral flux, pitch utilities, additive synth, test harness. |
+| `modules/spectral/` | `mna_spectral` | Octave-decimated Constant-Q Transform (CQT) with sparse spectral kernels, harmonic CQT, log-parabolic peak interpolation, and phase-vocoder instantaneous frequency refinement. |
+| `modules/ml/` | `mna_ml` | Contiguous NCHW `Tensor`, `Linear`, `Conv2d`, `MaxPool2d2x2`, `Upsample2dNearest`, skip-channel concat, activations, MSE/L1/BCE losses, AdamW optimizer with clipping, and `MNAMLW01` checkpoint I/O (finite-difference gradient-checked). |
+| `modules/recognition/` | `mna_recognition` | Avery Wang (2003) constellation peak picking, 32-bit target-zone combinatorial hashing, 64-bit posting index, FNV-1a binary persistence (`MNAFPDB1`), and time-offset histogram matching. |
+| `modules/separation/` | `mna_separation` | FitzGerald (2010) median-filter HPSS with Wiener soft masks, stereo mid/side vocal weighting, partition-of-unity 4-stem routing, plus optional ONNX Runtime HTDemucs interface (`-DMUSICNOTEAI_USE_ONNXRUNTIME=ON`). |
+| `modules/unet_separator/` | `mna_unet_separator` | Compact 7,220-parameter pure C++20 2D spectral U-Net (`28.6 KB` checkpoint `models/unet_synth.mnamlw`) trained from scratch on synthetic multitrack mixtures (mean held-out SDR `0.46 -> 7.59 dB`, `+7.13 dB`; 64-band Oracle IRM ceiling `10.67 dB`). |
+| `modules/transcription/` | `mna_transcription` | Spectral-flux onset detector, FFT-accelerated YIN pitch tracker (`< 5 cents`), iterative harmonic-salience polyphonic transcriber with spectral peeling, Basic Pitch 3-head C++ decoder, optional ONNX Runtime interface, and SMF Format 0 MIDI writer. |
+| `modules/cnn_transcriber/` | `mna_cnn_transcriber` | Compact 13,390-parameter pure C++20 3-channel CQT pitch & onset CNN (`52.7 KB` checkpoint `models/cqt_cnn_synth.mnamlw`) trained from scratch on synthetic mono/polyphonic audio (held-out frame F1 `0.940`, decoded note-onset F1 `0.923`). |
+| `modules/notation/` | `mna_notation` | Ellis (2007) DP beat tracker, Krumhansl-Schmuckler 24-key estimator, dynamic rhythmic quantizer with barline tie splitting, Viterbi DP fretboard optimizer (guitar/drop-D/bass/ukulele), MusicXML 4.0 exporter, and wrapped ASCII tab renderer. |
+| `cli/` | `musicnoteai` | Unified CLI (`index`, `recognize`, `separate`, `transcribe`, `score`, `pipeline`, `demo`) and end-to-end integration test suite. |
 
-## Git Branch Strategy
+> **Pragmatic scope note:** The bundled U-Net (`unet_synth.mnamlw`) and CQT CNN (`cqt_cnn_synth.mnamlw`) weights are trained end-to-end in pure C++20 on deterministic synthetic datasets as working ground-up benchmarks. Studio-grade separation and transcription on commercial multitrack recordings require training on large real datasets (e.g., MUSDB18, MAESTRO, GuitarSet) or plugging pretrained HTDemucs/Basic Pitch ONNX models into the optional runtime hooks.
 
-- `main`: Repository documentation, architecture contract, and research notes.
-- `dev/musicnoteai`: Integration development branch containing all merged modules and the unified CLI.
-- `feat/core-dsp`: Shared zero-dependency C++20 core library (`AudioBuffer`, WAV I/O, Cooley-Tukey FFT, STFT/ISTFT with COLA overlap-add, pitch utilities, test harness).
-- `feat/stage1-recognition`: Stage 1 Shazam-style audio fingerprinting & recognition.
-- `feat/stage2-separation`: Stage 2 stem separation (HPSS/Wiener baseline + ONNX HTDemucs interface).
-- `feat/stage3-transcription`: Stage 3 audio-to-MIDI transcription (onset + YIN + polyphonic salience + MIDI writer + Basic Pitch decoder).
-- `feat/stage4-sheet-tabs`: Stage 4 beat tracking, key estimation, quantization, Viterbi tabs, MusicXML 4.0 & ASCII tab export.
-- `feat/cli-integration`: Unified `musicnoteai` CLI and full end-to-end verification pipeline.
+## Branch Structure
 
-## Build & Test (MSYS2 MinGW-w64 / CMake)
+- `main`: Project docs, engineering plan, architecture contract, and literature notes.
+- `dev/musicnoteai`: Integration branch containing all merged feature branches and the CLI.
+- `feat/core-dsp`, `feat/spectral-cqt`, `feat/ml-engine`
+- `feat/stage1-recognition`, `feat/stage2-separation`, `feat/stage2-unet-trainer`
+- `feat/stage3-transcription`, `feat/stage3-cnn-trainer`, `feat/stage4-sheet-tabs`
+- `feat/cli-integration`
+
+## Build, Test, and Demo (MSYS2 MinGW-w64 / CMake)
 
 ```powershell
 cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build -j 4
 ctest --test-dir build --output-on-failure
+.\build\cli\musicnoteai.exe demo out\demo
+```
+
+## CLI Usage
+
+```powershell
+musicnoteai index tracks.fpdb song.wav "My Song"
+musicnoteai recognize tracks.fpdb clip.wav
+musicnoteai separate mix.wav stems\ --backend hpss|unet
+musicnoteai transcribe song.wav out.mid --backend yin|poly|cnn
+musicnoteai score song.wav score.musicxml --instrument guitar|dropd|bass|ukulele --backend yin|poly|cnn
+musicnoteai pipeline mix.wav out\ --instrument guitar --sep unet --transcribe cnn
+musicnoteai demo out\demo
 ```
 
 ## Documentation
 
-- [docs/PLAN.md](docs/PLAN.md) — Roadmap, milestones, and pragmatic ML vs. ground-up trade-offs.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Shared data contracts, module boundaries, and branch integration protocol.
-- [docs/research/README.md](docs/research/README.md) — Grounded algorithm notes and exact parameters from primary literature.
+- [docs/PLAN.md](docs/PLAN.md) — Roadmap and pragmatic ground-up trade-offs.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Shared types, module boundaries, and Google C++ Style Guide conventions.
+- [docs/research/README.md](docs/research/README.md) — Literature references and parameter specifications.

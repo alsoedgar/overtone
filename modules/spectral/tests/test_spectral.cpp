@@ -1,0 +1,259 @@
+#include "mna/core/dsp.h"
+#include "mna/core/synth.h"
+#include "mna/spectral/cqt.h"
+#include "mna/spectral/peak_refinement.h"
+#include "mna/test/check.h"
+
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <vector>
+
+namespace {
+
+constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
+
+mna::core::AudioBuffer MakeSine(double freq_hz, int sample_rate,
+                                double duration_sec, float amplitude = 0.8f) {
+  mna::core::AudioBuffer buf;
+  buf.sample_rate = sample_rate;
+  buf.channels = 1;
+  const std::size_t n =
+      static_cast<std::size_t>(std::llround(duration_sec * sample_rate));
+  buf.samples.resize(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const double t = static_cast<double>(i) / static_cast<double>(sample_rate);
+    buf.samples[i] = amplitude * static_cast<float>(std::sin(kTwoPi * freq_hz * t));
+  }
+  return buf;
+}
+
+mna::core::AudioBuffer MakeHarmonicTone(double f0_hz,
+                                        const std::vector<float>& amps,
+                                        int sample_rate, double duration_sec) {
+  mna::core::AudioBuffer buf;
+  buf.sample_rate = sample_rate;
+  buf.channels = 1;
+  const std::size_t n =
+      static_cast<std::size_t>(std::llround(duration_sec * sample_rate));
+  buf.samples.assign(n, 0.0f);
+  for (std::size_t h = 0; h < amps.size(); ++h) {
+    const double freq = f0_hz * static_cast<double>(h + 1);
+    const float amp = amps[h];
+    for (std::size_t i = 0; i < n; ++i) {
+      const double t =
+          static_cast<double>(i) / static_cast<double>(sample_rate);
+      buf.samples[i] +=
+          amp * static_cast<float>(std::sin(kTwoPi * freq * t));
+    }
+  }
+  return buf;
+}
+
+int ArgMaxBin(const mna::spectral::CqtSpectrogram& cqt, int frame) {
+  int best = 0;
+  float best_val = -1.0f;
+  for (int b = 0; b < cqt.num_bins; ++b) {
+    const float v = cqt.mag(frame, b);
+    if (v > best_val) {
+      best_val = v;
+      best = b;
+    }
+  }
+  return best;
+}
+
+double PeakCentsError(const mna::spectral::CqtSpectrogram& cqt, int frame,
+                      double target_hz) {
+  const int peak_bin = ArgMaxBin(cqt, frame);
+  double interp_bin = static_cast<double>(peak_bin);
+  if (peak_bin > 0 && peak_bin < cqt.num_bins - 1) {
+    interp_bin += mna::spectral::ParabolicInterpolatePeak(
+        cqt.mag(frame, peak_bin - 1), cqt.mag(frame, peak_bin),
+        cqt.mag(frame, peak_bin + 1));
+  }
+  const double est_midi =
+      static_cast<double>(cqt.min_midi) +
+      interp_bin / static_cast<double>(cqt.bins_per_semitone);
+  const double target_midi = mna::core::HzToMidi(target_hz);
+  return std::abs(est_midi - target_midi) * 100.0;
+}
+
+}  // namespace
+
+MNA_TEST(CqtFrequencyAndMidiMapping12Tet) {
+  mna::spectral::CqtConfig cfg;
+  cfg.sample_rate = 22050;
+  cfg.min_midi = 21;
+  cfg.num_semitones = 88;
+  cfg.bins_per_semitone = 3;
+
+  const auto audio = MakeSine(440.0, cfg.sample_rate, 0.25);
+  const auto cqt = mna::spectral::ComputeCqt(audio, cfg);
+
+  MNA_EXPECT_EQ(cqt.num_bins, 88 * 3);
+  MNA_EXPECT_EQ(static_cast<int>(cqt.frequencies_hz.size()), cqt.num_bins);
+
+  const int bin_a4 = (69 - 21) * 3;
+  const int bin_c4 = (60 - 21) * 3;
+  MNA_EXPECT_NEAR(cqt.BinToMidi(bin_a4), 69.0, 1e-9);
+  MNA_EXPECT_NEAR(cqt.BinToHz(bin_a4), 440.0, 1e-9);
+  MNA_EXPECT_NEAR(cqt.frequencies_hz[static_cast<std::size_t>(bin_a4)], 440.0,
+                  1e-3);
+
+  MNA_EXPECT_NEAR(cqt.BinToMidi(bin_c4), 60.0, 1e-9);
+  MNA_EXPECT_NEAR(cqt.BinToHz(bin_c4), 261.625565, 1e-4);
+  MNA_EXPECT_NEAR(cqt.frequencies_hz[static_cast<std::size_t>(bin_c4)], 261.63,
+                  0.01);
+  MNA_EXPECT_NEAR(cqt.FrameToSec(10), 10.0 * 256.0 / 22050.0, 1e-9);
+}
+
+MNA_TEST(CqtPureSinePeakAccuracy) {
+  mna::spectral::CqtConfig cfg;
+  cfg.sample_rate = 22050;
+  cfg.hop_size = 256;
+  cfg.min_midi = 21;
+  cfg.num_semitones = 88;
+  cfg.bins_per_semitone = 3;
+
+  const mna::spectral::CqtKernelBank bank(cfg);
+  const std::vector<double> test_freqs = {82.41, 220.0, 277.18, 440.0, 1318.51};
+
+  for (double freq_hz : test_freqs) {
+    const auto audio = MakeSine(freq_hz, cfg.sample_rate, 1.0, 0.8f);
+    const auto cqt = bank.Compute(audio);
+    MNA_EXPECT_TRUE(cqt.num_frames > 10);
+
+    const int mid_frame = cqt.num_frames / 2;
+    const int peak_bin = ArgMaxBin(cqt, mid_frame);
+    const double expected_bin =
+        (mna::core::HzToMidi(freq_hz) - cfg.min_midi) * cfg.bins_per_semitone;
+    MNA_EXPECT_TRUE(std::abs(static_cast<double>(peak_bin) - expected_bin) <=
+                    1.0);
+    MNA_EXPECT_TRUE(PeakCentsError(cqt, mid_frame, freq_hz) < 10.0);
+  }
+}
+
+MNA_TEST(HarmonicCqtCapturesHarmonicsConsistently) {
+  mna::spectral::CqtConfig cfg;
+  cfg.sample_rate = 22050;
+  cfg.hop_size = 256;
+  cfg.min_midi = 21;
+  cfg.num_semitones = 88;
+  cfg.bins_per_semitone = 3;
+
+  // Fundamental A4 (440 Hz) with strong 2nd (880 Hz) and 3rd (1320 Hz)
+  // harmonics.
+  const std::vector<float> amps = {0.8f, 0.6f, 0.4f};
+  const auto audio = MakeHarmonicTone(440.0, amps, cfg.sample_rate, 1.0);
+  const std::vector<float> harmonics = {1.0f, 2.0f, 3.0f};
+  const auto hcqt = mna::spectral::ComputeHarmonicCqt(audio, harmonics, cfg);
+
+  MNA_EXPECT_EQ(static_cast<int>(hcqt.size()), 3);
+  const int mid_frame = hcqt[0].num_frames / 2;
+  const int bin_a4 = (69 - cfg.min_midi) * cfg.bins_per_semitone;
+
+  for (std::size_t h = 0; h < harmonics.size(); ++h) {
+    MNA_EXPECT_EQ(hcqt[h].num_frames, hcqt[0].num_frames);
+    MNA_EXPECT_EQ(hcqt[h].num_bins, hcqt[0].num_bins);
+    MNA_EXPECT_NEAR(hcqt[h].mag(mid_frame, bin_a4), amps[h], 0.08f);
+  }
+
+  // Verify the 3rd-harmonic channel suppresses a pure sine's fundamental bin
+  // relative to the harmonic-rich tone.
+  const auto pure = MakeSine(440.0, cfg.sample_rate, 1.0, 0.8f);
+  const auto hcqt_pure =
+      mna::spectral::ComputeHarmonicCqt(pure, harmonics, cfg);
+  MNA_EXPECT_TRUE(hcqt_pure[0].mag(mid_frame, bin_a4) > 0.7f);
+  MNA_EXPECT_TRUE(hcqt_pure[1].mag(mid_frame, bin_a4) < 0.05f);
+  MNA_EXPECT_TRUE(hcqt_pure[2].mag(mid_frame, bin_a4) < 0.05f);
+}
+
+MNA_TEST(CqtHandlesHighBinsNearNyquistAndResampling) {
+  mna::spectral::CqtConfig cfg;
+  cfg.sample_rate = 22050;
+  cfg.hop_size = 256;
+  cfg.min_midi = 21;
+  cfg.num_semitones = 88;
+  cfg.bins_per_semitone = 3;
+
+  // Test high-frequency harmonic projection where upper bins exceed the
+  // decimator passband limit and Nyquist.
+  const auto tone_e6 = MakeSine(1318.51, cfg.sample_rate, 0.5, 0.8f);
+  const auto hcqt =
+      mna::spectral::ComputeHarmonicCqt(tone_e6, {1.0f, 3.0f}, cfg);
+  const int mid_frame = hcqt[0].num_frames / 2;
+  const int bin_e6 = (88 - cfg.min_midi) * cfg.bins_per_semitone;
+  MNA_EXPECT_TRUE(hcqt[0].mag(mid_frame, bin_e6) > 0.7f);
+  // Top bin in h=3 exceeds Nyquist and should remain zero.
+  MNA_EXPECT_NEAR(hcqt[1].mag(mid_frame, hcqt[1].num_bins - 1), 0.0f, 1e-6f);
+
+  // Verify bins evaluated via HighKernel (above the decimator passband limit,
+  // below Nyquist). G7 (MIDI 103) at h=3 maps to 9407.9 Hz (> 0.40 * 22050).
+  const double g7_h3_hz = 3.0 * mna::core::MidiToHz(103.0);
+  const auto high_tone = MakeSine(g7_h3_hz, cfg.sample_rate, 0.5, 0.8f);
+  const auto hcqt_high =
+      mna::spectral::ComputeHarmonicCqt(high_tone, {3.0f}, cfg);
+  const int bin_g7 = (103 - cfg.min_midi) * cfg.bins_per_semitone;
+  MNA_EXPECT_NEAR(hcqt_high[0].mag(hcqt_high[0].num_frames / 2, bin_g7), 0.8f,
+                  0.08f);
+
+  // Input at 44100 Hz should be resampled automatically to config sample_rate.
+  const auto audio_44k = MakeSine(440.0, 44100, 0.6, 0.8f);
+  const auto cqt = mna::spectral::ComputeCqt(audio_44k, cfg);
+  const int bin_a4 = (69 - cfg.min_midi) * cfg.bins_per_semitone;
+  MNA_EXPECT_EQ(ArgMaxBin(cqt, cqt.num_frames / 2), bin_a4);
+}
+
+MNA_TEST(PhaseVocoderRecoversOffBinTone) {
+  constexpr int kSampleRate = 22050;
+  constexpr int kFftSize = 2048;
+  constexpr int kHopSize = 512;
+  constexpr double kTargetHz = 443.7;
+
+  const auto audio = MakeSine(kTargetHz, kSampleRate, 0.5, 0.9f);
+  const auto spec = mna::core::Stft(audio, kFftSize, kHopSize,
+                                    mna::core::WindowType::kHann);
+  const auto inst_freq = mna::spectral::EstimateInstantaneousFrequencies(spec);
+
+  MNA_EXPECT_EQ(static_cast<int>(inst_freq.size()),
+                spec.num_frames * spec.num_bins);
+  const int frame = spec.num_frames / 2;
+  const int peak_bin = static_cast<int>(
+      std::llround(kTargetHz * kFftSize / static_cast<double>(kSampleRate)));
+  const double est_hz =
+      inst_freq[static_cast<std::size_t>(frame) *
+                    static_cast<std::size_t>(spec.num_bins) +
+                static_cast<std::size_t>(peak_bin)];
+  MNA_EXPECT_NEAR(est_hz, kTargetHz, 0.5);
+}
+
+MNA_TEST(ExtractRefinedPeaksRecoversCMajorTriad) {
+  constexpr int kSampleRate = 22050;
+  constexpr int kFftSize = 2048;
+  constexpr int kHopSize = 512;
+
+  const std::vector<mna::core::SynthNoteSpec> chord = {
+      {0.0, 0.8, 60, 0.4f, 1},  // C4 = 261.63 Hz
+      {0.0, 0.8, 64, 0.4f, 1},  // E4 = 329.63 Hz
+      {0.0, 0.8, 67, 0.4f, 1},  // G4 = 392.00 Hz
+  };
+  const auto audio = mna::core::SynthNotes(chord, kSampleRate, 0.8);
+  const auto spec = mna::core::Stft(audio, kFftSize, kHopSize,
+                                    mna::core::WindowType::kHann);
+  const int mid_frame = spec.num_frames / 2;
+  const auto peaks =
+      mna::spectral::ExtractRefinedPeaks(spec, mid_frame, -30.0f, 12);
+
+  MNA_EXPECT_EQ(static_cast<int>(peaks.size()), 3);
+
+  std::vector<double> est_freqs = {peaks[0].freq_hz, peaks[1].freq_hz,
+                                   peaks[2].freq_hz};
+  std::sort(est_freqs.begin(), est_freqs.end());
+
+  MNA_EXPECT_NEAR(est_freqs[0], mna::core::MidiToHz(60.0), 2.0);
+  MNA_EXPECT_NEAR(est_freqs[1], mna::core::MidiToHz(64.0), 2.0);
+  MNA_EXPECT_NEAR(est_freqs[2], mna::core::MidiToHz(67.0), 2.0);
+}
+
+MNA_MAIN()

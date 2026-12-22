@@ -125,6 +125,44 @@ class JsonParser {
     return true;
   }
 
+  static bool IsValidUtf8(std::string_view s) {
+    std::size_t i = 0;
+    while (i < s.size()) {
+      const auto b0 = static_cast<unsigned char>(s[i]);
+      if (b0 <= 0x7Fu) {
+        ++i;
+      } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (i + 1 >= s.size()) return false;
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        if ((b1 & 0xC0u) != 0x80u) return false;
+        i += 2;
+      } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (i + 2 >= s.size()) return false;
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+        if (b0 == 0xE0u && b1 < 0xA0u) return false;
+        if (b0 == 0xEDu && b1 >= 0xA0u) return false;
+        i += 3;
+      } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (i + 3 >= s.size()) return false;
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        const auto b3 = static_cast<unsigned char>(s[i + 3]);
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u ||
+            (b3 & 0xC0u) != 0x80u) {
+          return false;
+        }
+        if (b0 == 0xF0u && b1 < 0x90u) return false;
+        if (b0 == 0xF4u && b1 >= 0x90u) return false;
+        i += 4;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool ParseString(std::string* out, std::string* out_error) {
     if (pos_ >= input_.size() || input_[pos_] != '"') {
       return Fail("Expected string starting with '\"'", out_error);
@@ -133,8 +171,14 @@ class JsonParser {
     out->clear();
     while (pos_ < input_.size()) {
       const char c = input_[pos_++];
-      if (c == '"') return true;
-      if (static_cast<unsigned char>(c) < 0x20u) {
+      if (c == '"') {
+        if (!IsValidUtf8(*out)) {
+          return Fail("Invalid UTF-8 sequence in JSON string", out_error);
+        }
+        return true;
+      }
+      if (static_cast<unsigned char>(c) < 0x20u ||
+          static_cast<unsigned char>(c) == 0x7Fu) {
         return Fail("Unescaped control character in JSON string", out_error);
       }
       if (c == '\\') {
@@ -275,6 +319,9 @@ class JsonParser {
       if (input_[pos_] == ',') {
         ++pos_;
         SkipWhitespace();
+        if (pos_ >= input_.size() || input_[pos_] == ']') {
+          return Fail("Trailing comma is not allowed in JSON array", out_error);
+        }
         continue;
       }
       if (input_[pos_] == ']') {
@@ -310,6 +357,9 @@ class JsonParser {
       SkipWhitespace();
       JsonValue val;
       if (!ParseValue(&val, depth + 1, out_error)) return false;
+      if (out->Find(key) != nullptr) {
+        return Fail("Duplicate key in JSON object", out_error);
+      }
       out->obj_val.emplace_back(std::move(key), std::move(val));
       SkipWhitespace();
       if (pos_ >= input_.size()) {
@@ -318,6 +368,10 @@ class JsonParser {
       if (input_[pos_] == ',') {
         ++pos_;
         SkipWhitespace();
+        if (pos_ >= input_.size() || input_[pos_] == '}') {
+          return Fail("Trailing comma is not allowed in JSON object",
+                      out_error);
+        }
         continue;
       }
       if (input_[pos_] == '}') {

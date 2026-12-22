@@ -459,18 +459,59 @@ ProcessResult RunProcess(const std::string& executable,
     if (!stderr_write.valid()) return result;
   }
 
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = stdin_read.get();
-  si.hStdOutput = stdout_write.get();
-  si.hStdError = stderr_write.get();
+  STARTUPINFOEXW siex{};
+  siex.StartupInfo.cb = sizeof(siex);
+  siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  siex.StartupInfo.hStdInput = stdin_read.get();
+  siex.StartupInfo.hStdOutput = stdout_write.get();
+  siex.StartupInfo.hStdError = stderr_write.get();
+
+  // Restrict inherited handles to only the 3 stdio handles so parent sockets
+  // never leak into child processes.
+  HANDLE inherit_handles[3] = {stdin_read.get(), stdout_write.get(),
+                               stderr_write.get()};
+  SIZE_T attr_size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+  std::vector<std::uint8_t> attr_buf(attr_size);
+  LPPROC_THREAD_ATTRIBUTE_LIST attr_list =
+      reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+  bool has_attr_list = false;
+  if (attr_size > 0 &&
+      InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+    if (UpdateProcThreadAttribute(attr_list, 0,
+                                  PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  inherit_handles, sizeof(inherit_handles),
+                                  nullptr, nullptr)) {
+      siex.lpAttributeList = attr_list;
+      has_attr_list = true;
+    } else {
+      DeleteProcThreadAttributeList(attr_list);
+    }
+  }
+
+  UniqueHandle job_handle(CreateJobObjectW(nullptr, nullptr));
+  if (job_handle.valid()) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job_handle.get(),
+                            JobObjectExtendedLimitInformation, &jeli,
+                            sizeof(jeli));
+  }
 
   PROCESS_INFORMATION pi{};
+  const DWORD flags =
+      CREATE_NO_WINDOW | CREATE_SUSPENDED |
+      (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
   const BOOL ok = CreateProcessW(resolved_exe.c_str(), cmdline.data(), nullptr,
-                                 nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                                 nullptr, &si, &pi);
+                                 nullptr, TRUE, flags, nullptr, nullptr,
+                                 &siex.StartupInfo, &pi);
+  if (has_attr_list) DeleteProcThreadAttributeList(attr_list);
   if (!ok) return result;
+
+  if (job_handle.valid()) {
+    AssignProcessToJobObject(job_handle.get(), pi.hProcess);
+  }
+  ResumeThread(pi.hThread);
 
   UniqueHandle proc_handle(pi.hProcess);
   UniqueHandle thread_handle(pi.hThread);
@@ -530,6 +571,7 @@ ProcessResult RunProcess(const std::string& executable,
           made_progress;
     }
     if (result.stdout_limit_exceeded) {
+      if (job_handle.valid()) TerminateJobObject(job_handle.get(), 1);
       TerminateProcess(proc_handle.get(), 1);
       WaitForSingleObject(proc_handle.get(), 5000);
       child_exited = true;
@@ -547,6 +589,7 @@ ProcessResult RunProcess(const std::string& executable,
 
     if (has_timeout && std::chrono::steady_clock::now() >= deadline) {
       result.timed_out = true;
+      if (job_handle.valid()) TerminateJobObject(job_handle.get(), 1);
       TerminateProcess(proc_handle.get(), 1);
       WaitForSingleObject(proc_handle.get(), 5000);
       break;
@@ -618,6 +661,7 @@ ProcessResult RunProcess(const std::string& executable,
   if (pid < 0) return result;
 
   if (pid == 0) {
+    setsid();
     exec_err_read.Reset();
     stdin_write.Reset();
     stdout_read.Reset();
@@ -695,6 +739,7 @@ ProcessResult RunProcess(const std::string& executable,
               deadline - std::chrono::steady_clock::now());
       if (remaining.count() <= 0) {
         result.timed_out = true;
+        kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
         break;
       }
@@ -724,6 +769,7 @@ ProcessResult RunProcess(const std::string& executable,
     }
     if (ready == 0) {
       result.timed_out = true;
+      kill(-pid, SIGKILL);
       kill(pid, SIGKILL);
       break;
     }
@@ -733,6 +779,7 @@ ProcessResult RunProcess(const std::string& executable,
       DrainPosixPipe(stdout_read.get(), true, options.max_stdout_bytes, result,
                      stdout_open);
       if (result.stdout_limit_exceeded) {
+        kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
         break;
       }

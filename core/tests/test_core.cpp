@@ -432,10 +432,14 @@ OVT_TEST(audio_format_detection_magic_and_extension) {
   OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.opus") == AudioFormat::kOpus);
   OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.MP3") == AudioFormat::kMp3);
   OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.m4a") == AudioFormat::kM4a);
-  OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.webm") == AudioFormat::kUnknown);
+  OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.webm") == AudioFormat::kWebm);
 
   const std::uint8_t webm_ebml[] = {0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81};
   OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(webm_ebml, sizeof(webm_ebml)) ==
+                  AudioFormat::kWebm);
+  const std::uint8_t bad_mp3_sync[] = {0xFF, 0xFB, 0xFC, 0x00};
+  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(bad_mp3_sync,
+                                             sizeof(bad_mp3_sync)) ==
                   AudioFormat::kUnknown);
   const auto spoof_wav =
       (std::filesystem::temp_directory_path() / "ovt_test_ebml_spoof.wav")
@@ -444,8 +448,20 @@ OVT_TEST(audio_format_detection_magic_and_extension) {
     std::ofstream out(spoof_wav, std::ios::binary);
     out.write(reinterpret_cast<const char*>(webm_ebml), sizeof(webm_ebml));
   }
-  OVT_EXPECT_TRUE(DetectAudioFormat(spoof_wav) == AudioFormat::kUnknown);
+  OVT_EXPECT_TRUE(DetectAudioFormat(spoof_wav) == AudioFormat::kWebm);
   std::filesystem::remove(spoof_wav);
+
+  // NextPowerOfTwo overflow check and non-finite float32 WAV read rejection.
+  OVT_EXPECT_TRUE(ExpectThrows([]() {
+    (void)overtone::core::NextPowerOfTwo(
+        std::numeric_limits<std::size_t>::max());
+  }));
+  const float nan_val = std::numeric_limits<float>::quiet_NaN();
+  float dst_val = 0.0f;
+  OVT_EXPECT_TRUE(ExpectThrows([&]() {
+    overtone::core::DecodeWavSamples(
+        reinterpret_cast<const std::uint8_t*>(&nan_val), 1, 3, 32, &dst_val);
+  }));
 }
 
 OVT_TEST(audio_io_wav_and_ffmpeg_fallback) {

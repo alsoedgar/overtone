@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -141,7 +142,10 @@ void ParseFmtChunk(const std::vector<std::uint8_t>& fmt, WavHeader& header) {
       expected_block_align > std::numeric_limits<std::uint16_t>::max()) {
     throw std::runtime_error("WAV block_align exceeds 16-bit range");
   }
-  if (block_align != 0 && block_align != expected_block_align) {
+  if (block_align == 0) {
+    throw std::runtime_error("WAV block_align must be positive");
+  }
+  if (block_align != expected_block_align) {
     throw std::runtime_error("Invalid WAV block_align in fmt chunk");
   }
 
@@ -240,6 +244,11 @@ void DecodeWavSamples(const std::uint8_t* src, std::size_t sample_count,
   if (sample_count == 0) return;
   if (audio_format == kFormatIeeeFloat && bits_per_sample == 32) {
     std::memcpy(dst, src, sample_count * sizeof(float));
+    for (std::size_t i = 0; i < sample_count; ++i) {
+      if (!std::isfinite(dst[i])) {
+        throw std::runtime_error("Non-finite float32 sample in WAV input");
+      }
+    }
     return;
   }
   if (audio_format == kFormatPcm) {
@@ -353,7 +362,7 @@ WavHeader ParseWavHeader(std::istream& in, std::uint64_t stream_size_or_zero) {
 }
 
 AudioBuffer ReadWav(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(std::filesystem::path(path), std::ios::binary);
   if (!in) {
     throw std::runtime_error("Failed to open WAV file for reading: " + path);
   }
@@ -407,6 +416,9 @@ AudioBuffer ReadWav(const std::string& path) {
       ParseFmtChunk(fmt, header);
       has_fmt = true;
     } else if (std::memcmp(chunk_header, "data", 4) == 0) {
+      if (!has_fmt) {
+        throw std::runtime_error("WAV data chunk precedes fmt chunk: " + path);
+      }
       const std::uint64_t remaining = file_size - pos;
       const std::uint64_t bytes_to_read =
           (chunk_size == kUnknownDataSize) ? remaining
@@ -428,7 +440,7 @@ AudioBuffer ReadWav(const std::string& path) {
       pos += bytes_to_read;
       header.data_size = chunk_size;
       has_data = true;
-      if (chunk_size == kUnknownDataSize) break;
+      break;
     } else {
       ValidateRemaining(pos, chunk_size, file_size,
                         "WAV chunk exceeds file size");
@@ -474,7 +486,7 @@ std::vector<std::uint8_t> EncodeWavPcm16(const AudioBuffer& audio) {
 void WriteWavPcm16(const std::string& path, const AudioBuffer& audio) {
   const std::vector<std::uint8_t> bytes =
       EncodeWavPcm16Impl(audio, "WriteWavPcm16");
-  std::ofstream out(path, std::ios::binary);
+  std::ofstream out(std::filesystem::path(path), std::ios::binary);
   if (!out) {
     throw std::runtime_error("Failed to open WAV file for writing: " + path);
   }
@@ -487,7 +499,11 @@ void WriteWavPcm16(const std::string& path, const AudioBuffer& audio) {
 
 void WriteWavFloat32(const std::string& path, const AudioBuffer& audio) {
   ValidateWriteParams(audio, 4, "WriteWavFloat32");
-  std::ofstream out(path, std::ios::binary);
+  if ((audio.samples.size() % static_cast<std::size_t>(audio.channels)) != 0) {
+    throw std::invalid_argument(
+        "Unaligned sample buffer in WriteWavFloat32");
+  }
+  std::ofstream out(std::filesystem::path(path), std::ios::binary);
   if (!out) {
     throw std::runtime_error("Failed to open WAV file for writing: " + path);
   }

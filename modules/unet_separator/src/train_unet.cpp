@@ -53,7 +53,13 @@ struct TrainArgs {
   std::string output = "modules/unet_separator/models/unet_synth.ovtmlw";
 };
 
-bool ParseArgs(int argc, char** argv, TrainArgs& args) {
+enum class ParseStatus {
+  kOk,
+  kHelp,
+  kError,
+};
+
+ParseStatus ParseArgs(int argc, char** argv, TrainArgs& args) {
   for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
     auto need_value = [&](const char* name) -> const char* {
@@ -66,57 +72,57 @@ bool ParseArgs(int argc, char** argv, TrainArgs& args) {
 
     if (flag == "--epochs") {
       const char* v = need_value("--epochs");
-      if (!v) return false;
+      if (!v) return ParseStatus::kError;
       args.epochs = std::atoi(v);
     } else if (flag == "--train-clips") {
       const char* v = need_value("--train-clips");
-      if (!v) return false;
+      if (!v) return ParseStatus::kError;
       args.train_clips = std::atoi(v);
     } else if (flag == "--val-clips") {
       const char* v = need_value("--val-clips");
-      if (!v) return false;
+      if (!v) return ParseStatus::kError;
       args.val_clips = std::atoi(v);
     } else if (flag == "--lr") {
       const char* v = need_value("--lr");
-      if (!v) return false;
+      if (!v) return ParseStatus::kError;
       args.lr = static_cast<float>(std::atof(v));
     } else if (flag == "--seed") {
       const char* v = need_value("--seed");
-      if (!v) return false;
+      if (!v) return ParseStatus::kError;
       args.seed = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
     } else if (flag == "--duration") {
       const char* v = need_value("--duration");
-      if (!v) return false;
+      if (!v) return ParseStatus::kError;
       args.clip_duration_sec = std::atof(v);
     } else if (flag == "--mag-weight") {
       const char* v = need_value("--mag-weight");
-      if (!v) return false;
+      if (!v) return ParseStatus::kError;
       args.mag_weight = static_cast<float>(std::atof(v));
     } else if (flag == "--stride") {
       const char* v = need_value("--stride");
-      if (!v) return false;
+      if (!v) return ParseStatus::kError;
       args.stride_frames = std::atoi(v);
     } else if (flag == "--output") {
       const char* v = need_value("--output");
-      if (!v) return false;
+      if (!v) return ParseStatus::kError;
       args.output = v;
     } else if (flag == "--help" || flag == "-h") {
       std::cout << "Usage: train_unet [--epochs N] [--train-clips N] "
                    "[--val-clips N] [--lr F] [--seed U] [--duration SEC] "
                    "[--mag-weight F] [--stride N] [--output PATH]\n";
-      return false;
+      return ParseStatus::kHelp;
     } else {
       std::cerr << "Unknown argument: " << flag << "\n";
-      return false;
+      return ParseStatus::kError;
     }
   }
   if (args.epochs <= 0 || args.train_clips <= 0 || args.val_clips <= 0 ||
       args.lr <= 0.0f || args.clip_duration_sec <= 0.2 ||
       args.mag_weight < 0.0f || args.stride_frames < 0) {
     std::cerr << "Invalid hyperparameter values.\n";
-    return false;
+    return ParseStatus::kError;
   }
-  return true;
+  return ParseStatus::kOk;
 }
 
 // Computes MSE against ideal ratio masks, optionally weighted per TF bin by
@@ -335,7 +341,11 @@ void PrintStemMaskStats(SpectralUNet& model,
 
 int main(int argc, char** argv) {
   TrainArgs args;
-  if (!ParseArgs(argc, argv, args)) {
+  const ParseStatus status = ParseArgs(argc, argv, args);
+  if (status == ParseStatus::kHelp) {
+    return 0;
+  }
+  if (status != ParseStatus::kOk) {
     return 1;
   }
 

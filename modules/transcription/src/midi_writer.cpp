@@ -10,6 +10,14 @@
 namespace overtone::transcription {
 namespace {
 
+constexpr uint32_t kMaxMidiTick = 0x0FFFFFFFu;
+
+uint32_t ToClampedTick(double raw_tick) {
+  if (!std::isfinite(raw_tick) || raw_tick <= 0.0) return 0u;
+  if (raw_tick >= static_cast<double>(kMaxMidiTick)) return kMaxMidiTick;
+  return static_cast<uint32_t>(std::llround(raw_tick));
+}
+
 void AppendUint16Be(std::vector<uint8_t>& out, uint16_t value) {
   out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
   out.push_back(static_cast<uint8_t>(value & 0xFFu));
@@ -55,44 +63,53 @@ void AppendPitchBend(std::vector<MidiEvent>& events, uint32_t tick,
 
 }  // namespace
 
-void WriteMidiFile(const std::string& path,
-                   const std::vector<overtone::core::NoteEvent>& notes,
-                   const MidiWriteOptions& options) {
-  if (options.bpm <= 0.0) {
-    throw std::invalid_argument("WriteMidiFile: bpm must be positive");
+std::vector<uint8_t> RenderMidiBytes(
+    const std::vector<overtone::core::NoteEvent>& notes,
+    const MidiWriteOptions& options) {
+  if (!std::isfinite(options.bpm) || options.bpm <= 0.0) {
+    throw std::invalid_argument(
+        "RenderMidiBytes: bpm must be finite and positive");
   }
   if (options.ticks_per_quarter == 0 || options.ticks_per_quarter > 32767) {
     throw std::invalid_argument(
-        "WriteMidiFile: ticks_per_quarter must be in [1, 32767]");
+        "RenderMidiBytes: ticks_per_quarter must be in [1, 32767]");
   }
   if (options.pitch_bend_range_semitones <= 0) {
     throw std::invalid_argument(
-        "WriteMidiFile: pitch_bend_range_semitones must be positive");
+        "RenderMidiBytes: pitch_bend_range_semitones must be positive");
   }
 
   const uint8_t ch = static_cast<uint8_t>(options.channel & 0x0Fu);
   const uint8_t program = static_cast<uint8_t>(options.program & 0x7Fu);
   const double ticks_per_sec =
       (options.bpm / 60.0) * static_cast<double>(options.ticks_per_quarter);
+  if (!std::isfinite(ticks_per_sec) || ticks_per_sec <= 0.0) {
+    throw std::invalid_argument(
+        "RenderMidiBytes: bpm produces non-finite ticks_per_sec");
+  }
 
   std::vector<MidiEvent> events;
   events.reserve(notes.size() * 2);
   bool any_pitch_bends = false;
 
   for (const auto& note : notes) {
-    if (note.end_sec <= note.start_sec) continue;
-    const uint32_t start_tick = static_cast<uint32_t>(
-        std::max<long long>(0, std::llround(note.start_sec * ticks_per_sec)));
-    const uint32_t raw_end = static_cast<uint32_t>(
-        std::max<long long>(0, std::llround(note.end_sec * ticks_per_sec)));
-    const uint32_t end_tick = std::max(start_tick + 1, raw_end);
+    if (!std::isfinite(note.start_sec) || !std::isfinite(note.end_sec) ||
+        note.end_sec <= note.start_sec) {
+      continue;
+    }
+    const uint32_t start_tick = ToClampedTick(note.start_sec * ticks_per_sec);
+    if (start_tick >= kMaxMidiTick) continue;
+    const uint32_t raw_end = ToClampedTick(note.end_sec * ticks_per_sec);
+    const uint32_t end_tick =
+        std::min<uint32_t>(kMaxMidiTick, std::max(start_tick + 1u, raw_end));
 
     const uint8_t pitch =
         static_cast<uint8_t>(std::clamp(note.midi_pitch, 0, 127));
+    const float safe_vel =
+        std::isfinite(note.velocity) ? std::clamp(note.velocity, 0.0f, 1.0f)
+                                     : 0.8f;
     const uint8_t velocity = static_cast<uint8_t>(std::clamp<int>(
-        static_cast<int>(
-            std::llround(std::clamp(note.velocity, 0.0f, 1.0f) * 127.0f)),
-        1, 127));
+        static_cast<int>(std::llround(safe_vel * 127.0f)), 1, 127));
 
     events.push_back(MidiEvent{
         start_tick, 3, static_cast<uint8_t>(0x90u | ch), pitch, velocity, true});
@@ -100,20 +117,24 @@ void WriteMidiFile(const std::string& path,
         end_tick, 0, static_cast<uint8_t>(0x80u | ch), pitch, 0x00u, true});
 
     if (!note.pitch_bends.empty()) {
-      any_pitch_bends = true;
       const double max_cents =
           100.0 * static_cast<double>(options.pitch_bend_range_semitones);
+      bool emitted_bend = false;
       for (const auto& pb : note.pitch_bends) {
-        const long long raw_tick = std::llround(pb.time_sec * ticks_per_sec);
-        const uint32_t bend_tick = static_cast<uint32_t>(
-            std::clamp<long long>(raw_tick, start_tick, end_tick));
+        if (!std::isfinite(pb.time_sec) || !std::isfinite(pb.cents)) continue;
+        const uint32_t raw_bend = ToClampedTick(pb.time_sec * ticks_per_sec);
+        const uint32_t bend_tick = std::clamp(raw_bend, start_tick, end_tick);
         const double norm = std::clamp(pb.cents / max_cents, -1.0, 1.0);
         const uint16_t val14 = static_cast<uint16_t>(
             std::clamp<long long>(std::llround(8192.0 + norm * 8191.0), 0, 16383));
         AppendPitchBend(events, bend_tick, 2, ch, val14);
+        emitted_bend = true;
       }
-      // Reset bend to center at note end so subsequent unbent notes stay in tune.
-      AppendPitchBend(events, end_tick, 1, ch, 8192u);
+      if (emitted_bend) {
+        any_pitch_bends = true;
+        // Reset bend to center at note end so subsequent unbent notes stay in tune.
+        AppendPitchBend(events, end_tick, 1, ch, 8192u);
+      }
     }
   }
 
@@ -124,8 +145,11 @@ void WriteMidiFile(const std::string& path,
                    });
 
   std::vector<uint8_t> track;
-  const uint32_t us_per_quarter = static_cast<uint32_t>(std::clamp<long long>(
-      std::llround(60'000'000.0 / options.bpm), 1, 0xFFFFFF));
+  const double raw_us = 60'000'000.0 / options.bpm;
+  const uint32_t us_per_quarter =
+      (!std::isfinite(raw_us) || raw_us >= static_cast<double>(0xFFFFFFu))
+          ? 0xFFFFFFu
+          : (raw_us <= 1.0 ? 1u : static_cast<uint32_t>(std::llround(raw_us)));
 
   // Tempo meta-event (FF 51 03 tt tt tt) at tick 0.
   AppendVlq(track, 0);
@@ -182,6 +206,13 @@ void WriteMidiFile(const std::string& path,
   file_bytes.insert(file_bytes.end(), {'M', 'T', 'r', 'k'});
   AppendUint32Be(file_bytes, static_cast<uint32_t>(track.size()));
   file_bytes.insert(file_bytes.end(), track.begin(), track.end());
+  return file_bytes;
+}
+
+void WriteMidiFile(const std::string& path,
+                   const std::vector<overtone::core::NoteEvent>& notes,
+                   const MidiWriteOptions& options) {
+  const std::vector<uint8_t> file_bytes = RenderMidiBytes(notes, options);
 
   std::ofstream out(path, std::ios::binary);
   if (!out.is_open()) {

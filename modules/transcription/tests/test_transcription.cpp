@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <numbers>
 #include <set>
 #include <stdexcept>
@@ -32,6 +33,7 @@ using overtone::transcription::EstimateYinPitch;
 using overtone::transcription::MidiWriteOptions;
 using overtone::transcription::OnnxBasicPitchTranscriber;
 using overtone::transcription::PolyphonicTranscriber;
+using overtone::transcription::RenderMidiBytes;
 using overtone::transcription::WriteMidiFile;
 using overtone::transcription::YinTranscriber;
 
@@ -330,6 +332,81 @@ OVT_TEST(MidiWriterProducesValidSmfFormat0) {
   OVT_EXPECT_EQ(note_on_count, 3);
   OVT_EXPECT_EQ(note_off_count, 3);
   OVT_EXPECT_TRUE(pitch_bend_count >= 1);
+}
+
+OVT_TEST(RenderMidiBytesValidatesAndHardensInputs) {
+  auto count_note_events = [](const std::vector<uint8_t>& bytes, int* note_ons,
+                              int* note_offs, int* bends) {
+    *note_ons = 0;
+    *note_offs = 0;
+    *bends = 0;
+    OVT_EXPECT_TRUE(bytes.size() > 22);
+    OVT_EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4),
+                  std::string("MThd"));
+    OVT_EXPECT_EQ(std::string(bytes.begin() + 14, bytes.begin() + 18),
+                  std::string("MTrk"));
+    const uint32_t track_len = ReadUint32Be(bytes, 18);
+    OVT_EXPECT_EQ(static_cast<std::size_t>(track_len), bytes.size() - 22);
+    OVT_EXPECT_EQ(bytes[bytes.size() - 3], static_cast<uint8_t>(0xFF));
+    OVT_EXPECT_EQ(bytes[bytes.size() - 2], static_cast<uint8_t>(0x2F));
+    OVT_EXPECT_EQ(bytes[bytes.size() - 1], static_cast<uint8_t>(0x00));
+
+    std::size_t pos = 22;
+    while (pos < bytes.size()) {
+      (void)ReadVlq(bytes, pos);
+      const uint8_t status = bytes[pos++];
+      if (status == 0xFF) {
+        (void)bytes[pos++];
+        const uint32_t len = ReadVlq(bytes, pos);
+        pos += len;
+      } else if ((status & 0xF0) == 0xC0 || (status & 0xF0) == 0xD0) {
+        ++pos;
+      } else {
+        if ((status & 0xF0) == 0x90) ++(*note_ons);
+        if ((status & 0xF0) == 0x80) ++(*note_offs);
+        if ((status & 0xF0) == 0xE0) ++(*bends);
+        pos += 2;
+      }
+    }
+    OVT_EXPECT_EQ(pos, bytes.size());
+  };
+
+  int note_ons = 0;
+  int note_offs = 0;
+  int bends = 0;
+  const auto empty_bytes = RenderMidiBytes({});
+  count_note_events(empty_bytes, &note_ons, &note_offs, &bends);
+  OVT_EXPECT_EQ(note_ons, 0);
+  OVT_EXPECT_EQ(note_offs, 0);
+  OVT_EXPECT_EQ(bends, 0);
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<NoteEvent> notes = {
+      {nan, 0.5, 60, 0.8f, 1.0f, "other", {}},
+      {0.0, inf, 62, 0.8f, 1.0f, "other", {}},
+      {1e12, 1e12 + 1.0, 65, 0.8f, 1.0f, "other", {}},
+      {0.1, 0.6, 64, 0.8f, 1.0f, "other",
+       {PitchBendPoint{nan, 25.0}, PitchBendPoint{0.3, inf}}},
+      {0.2, 1e12, 67, std::numeric_limits<float>::quiet_NaN(), 1.0f, "other", {}},
+  };
+  const auto hardened = RenderMidiBytes(notes);
+  count_note_events(hardened, &note_ons, &note_offs, &bends);
+  OVT_EXPECT_EQ(note_ons, 2);
+  OVT_EXPECT_EQ(note_offs, 2);
+  OVT_EXPECT_EQ(bends, 0);
+
+  for (double bad_bpm : {nan, inf, -inf, 0.0, -120.0}) {
+    MidiWriteOptions opts;
+    opts.bpm = bad_bpm;
+    bool threw = false;
+    try {
+      (void)RenderMidiBytes({}, opts);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    OVT_EXPECT_TRUE(threw);
+  }
 }
 
 OVT_MAIN()

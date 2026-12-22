@@ -8,6 +8,7 @@
 #include "overtone/notation/musicxml_writer.h"
 #include "overtone/separation/hpss_separator.h"
 #include "overtone/spectral/peak_refinement.h"
+#include "overtone/transcription/midi_writer.h"
 #include "overtone/transcription/polyphonic_transcriber.h"
 #include "overtone/transcription/yin_tracker.h"
 #include "overtone/unet_separator/spectral_unet.h"
@@ -16,7 +17,10 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <limits>
+#include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -26,6 +30,181 @@ namespace {
 constexpr float kDbFloor = -96.0f;
 constexpr float kMinStemRmsRatio = 0.05f;
 constexpr float kMinFlatnessFloor = 1e-12f;
+
+double SafeBpm(double bpm) {
+  return (std::isfinite(bpm) && bpm > 1e-3) ? bpm : 120.0;
+}
+
+std::vector<double> SortedFiniteBeats(const std::vector<double>& beats_sec) {
+  std::vector<double> sorted;
+  sorted.reserve(beats_sec.size());
+  for (double t : beats_sec) {
+    if (std::isfinite(t)) sorted.push_back(t);
+  }
+  std::sort(sorted.begin(), sorted.end());
+  return sorted;
+}
+
+// Piecewise-linear mapping matching modules/notation/src/quantizer.cpp.
+double SecToBeatImpl(double time_sec, const std::vector<double>& beats_sec,
+                     double bpm) {
+  if (!std::isfinite(time_sec)) return 0.0;
+  const double beat_dur = 60.0 / SafeBpm(bpm);
+  if (beats_sec.empty()) return time_sec / beat_dur;
+  if (beats_sec.size() == 1 || time_sec <= beats_sec.front()) {
+    return (time_sec - beats_sec.front()) / beat_dur;
+  }
+  if (time_sec >= beats_sec.back()) {
+    return static_cast<double>(beats_sec.size() - 1) +
+           (time_sec - beats_sec.back()) / beat_dur;
+  }
+
+  const auto it = std::upper_bound(beats_sec.begin(), beats_sec.end(), time_sec);
+  const std::size_t i =
+      static_cast<std::size_t>(std::distance(beats_sec.begin(), it) - 1);
+  const double seg = beats_sec[i + 1] - beats_sec[i];
+  if (seg <= 1e-9) return static_cast<double>(i);
+  return static_cast<double>(i) + (time_sec - beats_sec[i]) / seg;
+}
+
+std::vector<overtone::core::NoteEvent> SanitizeNotes(
+    std::vector<overtone::core::NoteEvent> notes,
+    const std::string& default_instrument) {
+  std::vector<overtone::core::NoteEvent> clean;
+  clean.reserve(notes.size());
+  for (auto& n : notes) {
+    if (!std::isfinite(n.start_sec) || !std::isfinite(n.end_sec)) continue;
+    n.start_sec = std::max(0.0, n.start_sec);
+    if (n.end_sec <= n.start_sec) continue;
+    n.midi_pitch = std::clamp(n.midi_pitch, 0, 127);
+    n.velocity = std::isfinite(n.velocity)
+                     ? std::clamp(n.velocity, 0.0f, 1.0f)
+                     : 0.8f;
+    n.confidence = std::isfinite(n.confidence)
+                       ? std::clamp(n.confidence, 0.0f, 1.0f)
+                       : 1.0f;
+    if (n.instrument.empty()) n.instrument = default_instrument;
+
+    std::vector<overtone::core::PitchBendPoint> clean_bends;
+    clean_bends.reserve(n.pitch_bends.size());
+    for (const auto& pb : n.pitch_bends) {
+      if (!std::isfinite(pb.time_sec) || !std::isfinite(pb.cents)) continue;
+      clean_bends.push_back(overtone::core::PitchBendPoint{
+          std::clamp(pb.time_sec, n.start_sec, n.end_sec), pb.cents});
+    }
+    n.pitch_bends = std::move(clean_bends);
+    clean.push_back(std::move(n));
+  }
+
+  std::stable_sort(clean.begin(), clean.end(),
+                   [](const overtone::core::NoteEvent& a,
+                      const overtone::core::NoteEvent& b) {
+                     if (a.start_sec != b.start_sec) {
+                       return a.start_sec < b.start_sec;
+                     }
+                     return a.midi_pitch < b.midi_pitch;
+                   });
+  return clean;
+}
+
+std::vector<overtone::core::TabNote> SanitizeExplicitTabs(
+    const std::vector<overtone::core::TabNote>& raw_tabs,
+    const overtone::notation::Tuning& tuning) {
+  const std::size_t num_strings = tuning.open_midi.size();
+  // Last-write-wins deduplication keyed by (tick, string_number).
+  std::map<std::pair<int, int>, overtone::core::TabNote> by_slot;
+  for (const auto& raw_tn : raw_tabs) {
+    if (raw_tn.string_number < 1 ||
+        static_cast<std::size_t>(raw_tn.string_number) > num_strings) {
+      continue;
+    }
+    if (raw_tn.fret < 0 || raw_tn.fret > tuning.max_fret) continue;
+    if (raw_tn.tick < 0) continue;
+    overtone::core::TabNote tn = raw_tn;
+    tn.duration_ticks = std::max(1, tn.duration_ticks);
+    tn.midi_pitch = std::clamp(
+        tuning.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
+            tn.fret,
+        0, 127);
+    tn.velocity = std::isfinite(tn.velocity)
+                      ? std::clamp(tn.velocity, 0.0f, 1.0f)
+                      : 0.8f;
+    by_slot[{tn.tick, tn.string_number}] = tn;
+  }
+
+  std::vector<overtone::core::TabNote> out;
+  out.reserve(by_slot.size());
+  for (const auto& [slot, tn] : by_slot) {
+    (void)slot;
+    out.push_back(tn);
+  }
+  return out;
+}
+
+std::vector<overtone::core::TabNote> OverlayExplicitTabs(
+    std::vector<overtone::core::TabNote> solved,
+    const std::vector<overtone::core::TabNote>& raw_explicit,
+    const overtone::notation::Tuning& tuning) {
+  const auto explicit_tabs = SanitizeExplicitTabs(raw_explicit, tuning);
+  if (explicit_tabs.empty() || solved.empty()) return solved;
+
+  std::map<std::pair<int, int>, std::vector<std::size_t>> by_key;
+  for (std::size_t i = 0; i < solved.size(); ++i) {
+    by_key[{solved[i].tick, solved[i].midi_pitch}].push_back(i);
+  }
+
+  std::map<std::pair<int, int>, std::size_t> cursor;
+  std::vector<bool> has_pending(solved.size(), false);
+  std::vector<overtone::core::TabNote> pending_note(solved.size());
+
+  for (const auto& exp : explicit_tabs) {
+    const auto key = std::make_pair(exp.tick, exp.midi_pitch);
+    const auto it = by_key.find(key);
+    if (it == by_key.end()) continue;
+    std::size_t& idx_pos = cursor[key];
+    if (idx_pos >= it->second.size()) continue;
+    const std::size_t solved_idx = it->second[idx_pos++];
+    has_pending[solved_idx] = true;
+    pending_note[solved_idx] = exp;
+  }
+
+  // Revert any override colliding on (tick, string_number) until a fixed point.
+  std::set<std::pair<int, int>> occupied;
+  for (std::size_t i = 0; i < solved.size(); ++i) {
+    if (!has_pending[i]) {
+      occupied.insert({solved[i].tick, solved[i].string_number});
+    }
+  }
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (std::size_t i = 0; i < solved.size(); ++i) {
+      if (!has_pending[i]) continue;
+      const auto target_slot = std::make_pair(
+          pending_note[i].tick, pending_note[i].string_number);
+      if (occupied.find(target_slot) != occupied.end()) {
+        has_pending[i] = false;
+        occupied.insert({solved[i].tick, solved[i].string_number});
+        changed = true;
+      }
+    }
+  }
+
+  for (std::size_t i = 0; i < solved.size(); ++i) {
+    if (!has_pending[i]) continue;
+    solved[i].string_number = pending_note[i].string_number;
+    solved[i].fret = pending_note[i].fret;
+    solved[i].midi_pitch = pending_note[i].midi_pitch;
+  }
+  std::stable_sort(solved.begin(), solved.end(),
+                   [](const overtone::core::TabNote& a,
+                      const overtone::core::TabNote& b) {
+                     if (a.tick != b.tick) return a.tick < b.tick;
+                     return a.string_number < b.string_number;
+                   });
+  return solved;
+}
 
 float LinearToDbFs(float v) {
   if (!std::isfinite(v) || v <= 1e-5f) return kDbFloor;
@@ -189,9 +368,22 @@ void ComputeWindowFftMag(const std::vector<float>& win_samples,
 
 }  // namespace
 
+int ComputeMeasureTicks(int divisions,
+                        const overtone::core::TimeSignature& time_signature) {
+  const int safe_div = std::max(1, divisions);
+  const int safe_num = std::max(1, time_signature.numerator);
+  const int safe_den = std::max(1, time_signature.denominator);
+  return std::max(
+      1, static_cast<int>(std::llround(
+             static_cast<double>(safe_num) * 4.0 *
+             static_cast<double>(safe_div) / static_cast<double>(safe_den))));
+}
+
 LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
                            LiveAnalyzerConfig config)
-    : config_(std::move(config)), tuning_(ResolveTuning(config_.instrument)) {
+    : config_(std::move(config)),
+      mix_(std::move(mix)),
+      tuning_(ResolveTuning(config_.instrument)) {
   if (config_.fft_size <= 0 ||
       !overtone::core::IsPowerOfTwo(static_cast<std::size_t>(config_.fft_size))) {
     config_.fft_size = 2048;
@@ -201,8 +393,8 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
   if (config_.waveform_points < 16) config_.waveform_points = 16;
   if (config_.window_sec <= 0.02) config_.window_sec = 0.25;
 
-  duration_sec_ = mix.duration_sec();
-  mix_mono_ = EnsureMono(mix);
+  duration_sec_ = mix_.duration_sec();
+  mix_mono_ = EnsureMono(mix_);
   window_hann_ = overtone::core::MakeWindow(
       config_.fft_size, overtone::core::WindowType::kHann, true);
 
@@ -223,13 +415,14 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     auto separator = MakeSeparator(config_.separator_backend,
                                    config_.separator_model_path);
     separator_name_ = separator->Name();
-    stems_ = separator->Separate(mix);
+    stems_ = separator->Separate(mix_);
     stems_mono_.vocals = EnsureMono(stems_.vocals);
     stems_mono_.bass = EnsureMono(stems_.bass);
     stems_mono_.drums = EnsureMono(stems_.drums);
     stems_mono_.other = EnsureMono(stems_.other);
 
     beat_grid_ = overtone::notation::TrackBeats(mix_mono_);
+    sorted_beats_ = SortedFiniteBeats(beat_grid_.beats_sec);
     auto transcriber = MakeTranscriber(config_.transcriber_backend,
                                        config_.transcriber_model_path);
     transcriber_name_ = transcriber->Name();
@@ -255,56 +448,166 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
       target_notes_ = vocal_notes;
       fallback_note_ = "vocals";
     } else {
-      target_notes_ = transcriber->Transcribe(mix, config_.instrument);
+      target_notes_ = transcriber->Transcribe(mix_, config_.instrument);
       fallback_note_ = "mix";
     }
 
-    key_ = overtone::notation::EstimateKey(target_notes_);
-    if (target_notes_.empty()) {
-      key_ = overtone::notation::EstimateKeyFromAudio(mix_mono_);
-    }
-
-    overtone::notation::ChordEstimatorConfig chord_cfg;
-    chord_cfg.reference_a4_hz = reference_a4_hz_;
-    if (target_notes_.size() >= 3) {
-      chords_ =
-          overtone::notation::EstimateChords(target_notes_, beat_grid_, chord_cfg);
-    }
-    if (chords_.empty()) {
-      chords_ = overtone::notation::EstimateChordsFromAudio(
-          mix_mono_, beat_grid_, chord_cfg);
-    }
-
-    score_ = overtone::notation::QuantizeNotes(target_notes_, beat_grid_, key_);
-    tab_notes_ = overtone::notation::SolveTablature(score_, tuning_);
-
-    const int measure_ticks =
-        std::max(1, score_.divisions * score_.time_signature.numerator);
-    total_ticks_ = static_cast<int>(score_.measures.size()) * measure_ticks;
-    for (const auto& tn : tab_notes_) {
-      total_ticks_ = std::max(total_ticks_, tn.tick + tn.duration_ticks);
-    }
-
-    overtone::notation::MusicXmlOptions xml_opts;
-    xml_opts.title = config_.track_title;
-    xml_opts.part_name = tuning_.name;
-    xml_opts.include_tab = true;
-    xml_opts.tuning = tuning_;
-    xml_opts.include_chords = !chords_.empty();
-    xml_opts.chords = chords_;
-    musicxml_ =
-        overtone::notation::RenderMusicXml(score_, tab_notes_, xml_opts);
+    RebuildNotation(nullptr, /*resolve_tab=*/true, /*audio_fallback=*/true);
   }
 }
 
+void LiveAnalyzer::RebuildNotation(
+    const std::vector<overtone::core::TabNote>* explicit_tabs,
+    bool resolve_tab, bool audio_fallback) {
+  target_notes_ = SanitizeNotes(std::move(target_notes_), config_.instrument);
+
+  if (target_notes_.empty()) {
+    key_ = (audio_fallback && !mix_mono_.empty() && mix_mono_.sample_rate > 0)
+               ? overtone::notation::EstimateKeyFromAudio(mix_mono_)
+               : overtone::core::KeySignature{};
+  } else {
+    key_ = overtone::notation::EstimateKey(target_notes_);
+  }
+
+  overtone::notation::ChordEstimatorConfig chord_cfg;
+  chord_cfg.reference_a4_hz = reference_a4_hz_;
+  if (target_notes_.size() >= 3) {
+    chords_ =
+        overtone::notation::EstimateChords(target_notes_, beat_grid_, chord_cfg);
+  } else {
+    chords_.clear();
+  }
+  if (chords_.empty() && audio_fallback && !mix_mono_.empty() &&
+      mix_mono_.sample_rate > 0) {
+    chords_ = overtone::notation::EstimateChordsFromAudio(
+        mix_mono_, beat_grid_, chord_cfg);
+  }
+
+  score_ = overtone::notation::QuantizeNotes(target_notes_, beat_grid_, key_);
+
+  if (explicit_tabs == nullptr) {
+    if (resolve_tab) {
+      tab_notes_ = overtone::notation::SolveTablature(score_, tuning_);
+    } else {
+      tab_notes_.clear();
+    }
+  } else if (resolve_tab) {
+    tab_notes_ = OverlayExplicitTabs(
+        overtone::notation::SolveTablature(score_, tuning_), *explicit_tabs,
+        tuning_);
+  } else {
+    tab_notes_ = SanitizeExplicitTabs(*explicit_tabs, tuning_);
+  }
+
+  const int measure_ticks =
+      ComputeMeasureTicks(score_.divisions, score_.time_signature);
+  total_ticks_ = static_cast<int>(score_.measures.size()) * measure_ticks;
+  for (const auto& tn : tab_notes_) {
+    const long long end_ll = static_cast<long long>(tn.tick) +
+                             static_cast<long long>(tn.duration_ticks);
+    const int end_tick = static_cast<int>(
+        std::min<long long>(end_ll, std::numeric_limits<int>::max()));
+    total_ticks_ = std::max(total_ticks_, end_tick);
+  }
+
+  overtone::notation::MusicXmlOptions xml_opts;
+  xml_opts.title = config_.track_title;
+  xml_opts.part_name = tuning_.name;
+  xml_opts.include_tab = true;
+  xml_opts.tuning = tuning_;
+  xml_opts.include_chords = !chords_.empty();
+  xml_opts.chords = chords_;
+  musicxml_ =
+      overtone::notation::RenderMusicXml(score_, tab_notes_, xml_opts);
+}
+
 int LiveAnalyzer::SecToTick(double time_sec) const {
-  if (time_sec <= 0.0) return 0;
-  const double bpm =
-      (std::isfinite(beat_grid_.bpm) && beat_grid_.bpm > 1e-3) ? beat_grid_.bpm
-                                                               : 120.0;
-  const double beats = time_sec * (bpm / 60.0);
+  if (!std::isfinite(time_sec) || time_sec <= 0.0) return 0;
+  const double beats = SecToBeatImpl(time_sec, sorted_beats_, beat_grid_.bpm);
+  if (!std::isfinite(beats) || beats <= 0.0) return 0;
   const int divisions = std::max(1, score_.divisions);
-  return std::max(0, static_cast<int>(std::llround(beats * divisions)));
+  const double raw_ticks = beats * static_cast<double>(divisions);
+  if (!std::isfinite(raw_ticks) || raw_ticks <= 0.0) return 0;
+  if (raw_ticks >= static_cast<double>(std::numeric_limits<int>::max())) {
+    return std::numeric_limits<int>::max();
+  }
+  return std::max(0, static_cast<int>(std::llround(raw_ticks)));
+}
+
+double LiveAnalyzer::BeatToSec(double beat) const {
+  if (!std::isfinite(beat)) return 0.0;
+  const double beat_dur = 60.0 / SafeBpm(beat_grid_.bpm);
+  if (sorted_beats_.empty()) {
+    return std::max(0.0, beat * beat_dur);
+  }
+  if (sorted_beats_.size() == 1 || beat <= 0.0) {
+    return std::max(0.0, sorted_beats_.front() + beat * beat_dur);
+  }
+  const double last_idx = static_cast<double>(sorted_beats_.size() - 1);
+  if (beat >= last_idx) {
+    return std::max(0.0, sorted_beats_.back() + (beat - last_idx) * beat_dur);
+  }
+  const std::size_t idx = static_cast<std::size_t>(std::floor(beat));
+  const double frac = beat - static_cast<double>(idx);
+  const double seg = sorted_beats_[idx + 1] - sorted_beats_[idx];
+  return std::max(0.0, sorted_beats_[idx] + frac * seg);
+}
+
+double LiveAnalyzer::TickToSec(int tick) const {
+  const int safe_tick = std::max(0, tick);
+  const int divisions = std::max(1, score_.divisions);
+  return BeatToSec(static_cast<double>(safe_tick) /
+                   static_cast<double>(divisions));
+}
+
+std::vector<overtone::core::NoteEvent> LiveAnalyzer::TabNotesToNoteEvents(
+    const std::vector<overtone::core::TabNote>& tab_notes) const {
+  std::vector<overtone::core::NoteEvent> out;
+  out.reserve(tab_notes.size());
+  const std::size_t num_strings = tuning_.open_midi.size();
+  for (const auto& tn : tab_notes) {
+    if (tn.string_number < 1 ||
+        static_cast<std::size_t>(tn.string_number) > num_strings) {
+      continue;
+    }
+    if (tn.fret < 0 || tn.fret > tuning_.max_fret) continue;
+    const int safe_tick = std::max(0, tn.tick);
+    const long long end_tick_ll =
+        static_cast<long long>(safe_tick) +
+        static_cast<long long>(std::max(1, tn.duration_ticks));
+    const int end_tick = static_cast<int>(
+        std::min<long long>(end_tick_ll, std::numeric_limits<int>::max()));
+
+    overtone::core::NoteEvent ne;
+    ne.start_sec = TickToSec(safe_tick);
+    ne.end_sec = TickToSec(end_tick);
+    ne.midi_pitch = std::clamp(
+        tuning_.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
+            tn.fret,
+        0, 127);
+    ne.velocity = std::isfinite(tn.velocity)
+                      ? std::clamp(tn.velocity, 0.0f, 1.0f)
+                      : 0.8f;
+    ne.confidence = 1.0f;
+    ne.instrument = config_.instrument;
+    out.push_back(std::move(ne));
+  }
+  return out;
+}
+
+void LiveAnalyzer::ApplyEditedNotes(
+    std::vector<overtone::core::NoteEvent> notes,
+    const std::vector<overtone::core::TabNote>* explicit_tabs,
+    bool resolve_tab) {
+  target_notes_ = std::move(notes);
+  fallback_note_ = "edited";
+  RebuildNotation(explicit_tabs, resolve_tab, /*audio_fallback=*/false);
+}
+
+std::vector<std::uint8_t> LiveAnalyzer::RenderMidiBytes() const {
+  overtone::transcription::MidiWriteOptions opts;
+  opts.bpm = SafeBpm(beat_grid_.bpm);
+  return overtone::transcription::RenderMidiBytes(target_notes_, opts);
 }
 
 std::vector<float> LiveAnalyzer::ComputeLogBandSpectrumDb(

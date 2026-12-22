@@ -17,8 +17,15 @@ struct MidiWriteOptions {
   int pitch_bend_range_semitones = 2;
 };
 
-// Writes a Standard MIDI File (Format 0, single track) with tempo meta-event,
-// program change, Note On/Off, and optional Pitch Bend messages.
+// Renders a Standard MIDI File (Format 0, single track) into memory with a
+// tempo meta-event, program change, Note On/Off, and optional Pitch Bend
+// messages. Non-finite note/bend values are skipped and ticks are clamped to
+// [0, 0x0FFFFFFF].
+std::vector<uint8_t> RenderMidiBytes(
+    const std::vector<overtone::core::NoteEvent>& notes,
+    const MidiWriteOptions& options = {});
+
+// Writes RenderMidiBytes output to path.
 void WriteMidiFile(const std::string& path,
                    const std::vector<overtone::core::NoteEvent>& notes,
                    const MidiWriteOptions& options = {});

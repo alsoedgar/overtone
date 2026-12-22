@@ -4,8 +4,10 @@
 #include "overtone/test/check.h"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
+#include <vector>
 
 OVT_TEST(LiveAnalyzerSnapshotAndJson) {
   constexpr int kSampleRate = 16000;
@@ -70,6 +72,226 @@ OVT_TEST(LiveAnalyzerHandlesEmptyBuffer) {
   OVT_EXPECT_EQ(snap.decomposition.stems.size(), std::size_t{4});
   OVT_EXPECT_EQ(snap.rms, 0.0f);
   OVT_EXPECT_EQ(snap.chord.symbol, std::string("N/C"));
+}
+
+OVT_TEST(FullScoreToJsonAndRenderMidiBytes) {
+  constexpr int kSampleRate = 16000;
+  auto mono = overtone::core::SynthNotes(
+      {{0.0, 0.9, 60, 0.4f, 3},
+       {0.0, 0.9, 64, 0.4f, 3},
+       {0.0, 0.9, 67, 0.4f, 3},
+       {1.0, 1.9, 55, 0.4f, 3},
+       {1.0, 1.9, 59, 0.4f, 3},
+       {1.0, 1.9, 62, 0.4f, 3}},
+      kSampleRate, 2.0);
+  overtone::core::AudioBuffer stereo;
+  stereo.sample_rate = kSampleRate;
+  stereo.channels = 2;
+  stereo.samples.resize(mono.samples.size() * 2);
+  for (std::size_t i = 0; i < mono.samples.size(); ++i) {
+    stereo.samples[2 * i] = mono.samples[i];
+    stereo.samples[2 * i + 1] = mono.samples[i] * 0.5f;
+  }
+
+  overtone::analysis::LiveAnalyzerConfig cfg;
+  cfg.track_title = "Editable \"Score\"";
+  cfg.instrument = "guitar";
+  overtone::analysis::LiveAnalyzer analyzer(stereo, cfg);
+
+  OVT_EXPECT_EQ(analyzer.mix().channels, 2);
+  OVT_EXPECT_EQ(analyzer.mix().num_frames(), mono.num_frames());
+  OVT_EXPECT_EQ(analyzer.title(), std::string("Editable \"Score\""));
+  OVT_EXPECT_EQ(analyzer.config().instrument, std::string("guitar"));
+  OVT_EXPECT_EQ(analyzer.max_fret(), analyzer.tuning().max_fret);
+
+  const std::string json = overtone::analysis::FullScoreToJson(analyzer);
+  const std::vector<std::string> required_keys = {
+      "\"title\":\"Editable \\\"Score\\\"\"",
+      "\"separator_name\":",
+      "\"transcriber_name\":",
+      "\"fallback_note\":",
+      "\"duration_sec\":",
+      "\"tempo_bpm\":",
+      "\"divisions\":",
+      "\"beats_per_measure\":",
+      "\"beat_type\":",
+      "\"total_ticks\":",
+      "\"tuning_name\":",
+      "\"open_midi\":",
+      "\"max_fret\":",
+      "\"beats_sec\":",
+      "\"key\":",
+      "\"notes\":",
+      "\"note_name\":",
+      "\"pitch_bends\":",
+      "\"quantized_notes\":",
+      "\"tab_notes\":",
+      "\"chords\":",
+  };
+  for (const auto& key : required_keys) {
+    OVT_EXPECT_TRUE(json.find(key) != std::string::npos);
+  }
+
+  const auto midi = analyzer.RenderMidiBytes();
+  OVT_EXPECT_TRUE(midi.size() > 22);
+  OVT_EXPECT_EQ(std::string(midi.begin(), midi.begin() + 4),
+                std::string("MThd"));
+  OVT_EXPECT_EQ(std::string(midi.begin() + 14, midi.begin() + 18),
+                std::string("MTrk"));
+  const std::uint32_t track_len =
+      (static_cast<std::uint32_t>(midi[18]) << 24) |
+      (static_cast<std::uint32_t>(midi[19]) << 16) |
+      (static_cast<std::uint32_t>(midi[20]) << 8) |
+      static_cast<std::uint32_t>(midi[21]);
+  OVT_EXPECT_EQ(static_cast<std::size_t>(track_len), midi.size() - 22);
+  OVT_EXPECT_EQ(midi[midi.size() - 3], static_cast<std::uint8_t>(0xFF));
+  OVT_EXPECT_EQ(midi[midi.size() - 2], static_cast<std::uint8_t>(0x2F));
+  OVT_EXPECT_EQ(midi[midi.size() - 1], static_cast<std::uint8_t>(0x00));
+}
+
+OVT_TEST(TabNotesToNoteEventsPiecewiseRoundtrip) {
+  constexpr int kSampleRate = 16000;
+  // Non-uniform attack intervals encourage non-uniform beat positions.
+  const auto audio = overtone::core::SynthNotes(
+      {{0.05, 0.35, 60, 0.5f, 3},
+       {0.45, 0.75, 64, 0.5f, 3},
+       {0.90, 1.20, 67, 0.5f, 3},
+       {1.55, 1.85, 72, 0.5f, 3},
+       {2.25, 2.55, 67, 0.5f, 3},
+       {2.85, 3.15, 64, 0.5f, 3}},
+      kSampleRate, 3.3);
+  overtone::analysis::LiveAnalyzerConfig cfg;
+  cfg.instrument = "guitar";
+  overtone::analysis::LiveAnalyzer analyzer(audio, cfg);
+
+  const auto& beats = analyzer.beat_grid().beats_sec;
+  if (beats.size() >= 2) {
+    OVT_EXPECT_NEAR(analyzer.BeatToSec(0.5), 0.5 * (beats[0] + beats[1]), 1e-6);
+    OVT_EXPECT_NEAR(analyzer.BeatToSec(0.0), std::max(0.0, beats[0]), 1e-6);
+  }
+
+  const auto& open = analyzer.tuning().open_midi;
+  const std::vector<overtone::core::TabNote> tabs = {
+      {1, 3, 0, 2, 3, 0.75f},
+      {3, 2, 0, 6, 0, 0.5f},
+      {0, 2, 0, 0, 2, 0.5f},  // Invalid string number; skipped.
+      {1, -1, 0, 0, 2, 0.5f},  // Negative fret; skipped.
+      {1, analyzer.max_fret() + 1, 0, 0, 2, 0.5f},  // Out-of-range fret; skipped.
+  };
+
+  const auto events = analyzer.TabNotesToNoteEvents(tabs);
+  OVT_EXPECT_EQ(events.size(), std::size_t{2});
+
+  OVT_EXPECT_EQ(events[0].midi_pitch, open[0] + 3);
+  OVT_EXPECT_NEAR(events[0].confidence, 1.0f, 1e-6f);
+  OVT_EXPECT_EQ(events[0].instrument, std::string("guitar"));
+  OVT_EXPECT_NEAR(events[0].start_sec, analyzer.TickToSec(2), 1e-9);
+  OVT_EXPECT_NEAR(events[0].end_sec, analyzer.TickToSec(5), 1e-9);
+  OVT_EXPECT_EQ(analyzer.SecToTick(events[0].start_sec), 2);
+  OVT_EXPECT_EQ(analyzer.SecToTick(events[0].end_sec), 5);
+
+  OVT_EXPECT_EQ(events[1].midi_pitch, open[2] + 2);
+  OVT_EXPECT_NEAR(events[1].start_sec, analyzer.TickToSec(6), 1e-9);
+  OVT_EXPECT_NEAR(events[1].end_sec, analyzer.TickToSec(7), 1e-9);
+  OVT_EXPECT_EQ(analyzer.SecToTick(events[1].start_sec), 6);
+  OVT_EXPECT_EQ(analyzer.SecToTick(events[1].end_sec), 7);
+
+  // Empty analyzer falls back to 60.0 / 120.0 sec per beat.
+  overtone::core::AudioBuffer empty;
+  empty.sample_rate = kSampleRate;
+  empty.channels = 1;
+  overtone::analysis::LiveAnalyzer empty_analyzer(empty, cfg);
+  OVT_EXPECT_NEAR(empty_analyzer.BeatToSec(1.5), 0.75, 1e-9);
+  OVT_EXPECT_NEAR(empty_analyzer.TickToSec(4), 0.5, 1e-9);
+}
+
+OVT_TEST(ApplyEditedNotesModesAndChords) {
+  constexpr int kSampleRate = 16000;
+  const auto audio = overtone::core::SynthNotes(
+      {{0.0, 0.9, 60, 0.4f, 3},
+       {0.0, 0.9, 64, 0.4f, 3},
+       {0.0, 0.9, 67, 0.4f, 3}},
+      kSampleRate, 1.5);
+  overtone::analysis::LiveAnalyzerConfig cfg;
+  cfg.instrument = "guitar";
+  overtone::analysis::LiveAnalyzer analyzer(audio, cfg);
+  const double orig_duration = analyzer.duration_sec();
+  const auto& open = analyzer.tuning().open_midi;
+
+  // Explicit tab preservation with resolve_tab=false and last-write-wins dedupe.
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<overtone::core::NoteEvent> edited_notes = {
+      {nan, 0.5, 60, 0.5f, 0.5f, "", {}},
+      {0.0, 0.0, 62, 0.5f, 0.5f, "", {}},
+      {analyzer.TickToSec(0), analyzer.TickToSec(4), 64, 1.5f, -0.2f, "",
+       {{nan, 10.0}, {analyzer.TickToSec(8), 25.0}}},
+      {analyzer.TickToSec(0), analyzer.TickToSec(4), 59, 0.7f, 0.8f, "custom", {}},
+  };
+  const std::vector<overtone::core::TabNote> explicit_tabs = {
+      {2, 5, 0, 0, 4, 0.5f},   // Replaced by next entry at (0, string 2).
+      {2, 5, 99, 0, 0, 0.9f},  // midi_pitch recomputed to open[1]+5=64, dur>=1.
+      {3, 4, 0, 0, 4, 0.7f},   // midi_pitch = open[2]+4 = 59.
+      {9, 0, 0, 0, 4, 0.5f},   // Invalid string; dropped.
+  };
+  analyzer.ApplyEditedNotes(edited_notes, &explicit_tabs, false);
+  OVT_EXPECT_EQ(analyzer.fallback_note(), std::string("edited"));
+  OVT_EXPECT_NEAR(analyzer.duration_sec(), orig_duration, 1e-9);
+  OVT_EXPECT_EQ(analyzer.target_notes().size(), std::size_t{2});
+  OVT_EXPECT_EQ(analyzer.target_notes()[0].midi_pitch, 59);
+  OVT_EXPECT_EQ(analyzer.target_notes()[1].midi_pitch, 64);
+  OVT_EXPECT_NEAR(analyzer.target_notes()[1].velocity, 1.0f, 1e-6f);
+  OVT_EXPECT_NEAR(analyzer.target_notes()[1].confidence, 0.0f, 1e-6f);
+  OVT_EXPECT_EQ(analyzer.target_notes()[1].instrument, std::string("guitar"));
+  OVT_EXPECT_EQ(analyzer.target_notes()[1].pitch_bends.size(), std::size_t{1});
+  OVT_EXPECT_NEAR(analyzer.target_notes()[1].pitch_bends[0].time_sec,
+                  analyzer.target_notes()[1].end_sec, 1e-9);
+
+  OVT_EXPECT_EQ(analyzer.tab_notes().size(), std::size_t{2});
+  OVT_EXPECT_EQ(analyzer.tab_notes()[0].string_number, 2);
+  OVT_EXPECT_EQ(analyzer.tab_notes()[0].fret, 5);
+  OVT_EXPECT_EQ(analyzer.tab_notes()[0].midi_pitch, open[1] + 5);
+  OVT_EXPECT_EQ(analyzer.tab_notes()[0].duration_ticks, 1);
+  OVT_EXPECT_EQ(analyzer.tab_notes()[1].string_number, 3);
+  OVT_EXPECT_EQ(analyzer.tab_notes()[1].fret, 4);
+  OVT_EXPECT_EQ(analyzer.tab_notes()[1].midi_pitch, open[2] + 4);
+
+  // resolve_tab=true with explicit overlay matching (tick, midi_pitch).
+  const std::vector<overtone::core::TabNote> overlay = {
+      {2, 5, 64, 0, 4, 0.8f},
+      {3, 4, 59, 0, 4, 0.8f},
+  };
+  analyzer.ApplyEditedNotes(edited_notes, &overlay, true);
+  OVT_EXPECT_EQ(analyzer.tab_notes().size(), std::size_t{2});
+  OVT_EXPECT_EQ(analyzer.tab_notes()[0].string_number, 2);
+  OVT_EXPECT_EQ(analyzer.tab_notes()[0].fret, 5);
+  OVT_EXPECT_EQ(analyzer.tab_notes()[1].string_number, 3);
+  OVT_EXPECT_EQ(analyzer.tab_notes()[1].fret, 4);
+
+  // resolve_tab=false with nullptr clears tab_notes.
+  analyzer.ApplyEditedNotes(edited_notes, nullptr, false);
+  OVT_EXPECT_TRUE(analyzer.tab_notes().empty());
+
+  // Empty edit clears notes, tabs, chords (no audio fallback), and key.
+  analyzer.ApplyEditedNotes({}, nullptr, true);
+  OVT_EXPECT_EQ(analyzer.fallback_note(), std::string("edited"));
+  OVT_EXPECT_NEAR(analyzer.duration_sec(), orig_duration, 1e-9);
+  OVT_EXPECT_TRUE(analyzer.target_notes().empty());
+  OVT_EXPECT_TRUE(analyzer.score().measures.empty());
+  OVT_EXPECT_TRUE(analyzer.tab_notes().empty());
+  OVT_EXPECT_TRUE(analyzer.chords().empty());
+  OVT_EXPECT_EQ(analyzer.key().tonic_pitch_class, 0);
+  OVT_EXPECT_TRUE(!analyzer.key().is_minor);
+  OVT_EXPECT_EQ(analyzer.key().fifths, 0);
+  OVT_EXPECT_NEAR(analyzer.key().correlation, 0.0, 1e-9);
+  OVT_EXPECT_EQ(analyzer.total_ticks(), 0);
+}
+
+OVT_TEST(MeasureTicksSupportsCompoundMeters) {
+  OVT_EXPECT_EQ(overtone::analysis::ComputeMeasureTicks(4, {6, 8}), 12);
+  OVT_EXPECT_EQ(overtone::analysis::ComputeMeasureTicks(4, {3, 8}), 6);
+  OVT_EXPECT_EQ(overtone::analysis::ComputeMeasureTicks(4, {7, 8}), 14);
+  OVT_EXPECT_EQ(overtone::analysis::ComputeMeasureTicks(4, {4, 4}), 16);
+  OVT_EXPECT_EQ(overtone::analysis::ComputeMeasureTicks(12, {6, 8}), 36);
 }
 
 OVT_MAIN()

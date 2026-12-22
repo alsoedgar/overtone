@@ -1,0 +1,3 @@
+* text=auto eol=lf
+*.{bat,cmd,ps1} text eol=crlf
+*.{ovtmlw,ovtfpdb,wav,mp3,flac,ogg,opus,m4a,webm,mid,png,jpg,webp,ico,woff2,dll,exe} binary

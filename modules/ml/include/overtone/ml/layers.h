@@ -24,6 +24,7 @@ class Linear {
          const std::string& name_prefix = "linear");
 
   Tensor Forward(const Tensor& input);
+  void ForwardInference(const Tensor& input, Tensor& out) const;
   Tensor Backward(const Tensor& d_out);
 
   std::vector<Parameter*> Parameters();
@@ -57,6 +58,7 @@ class Conv2d {
          const std::string& name_prefix = "conv2d");
 
   Tensor Forward(const Tensor& input);
+  void ForwardInference(const Tensor& input, Tensor& out) const;
   Tensor Backward(const Tensor& d_out);
 
   std::vector<Parameter*> Parameters();
@@ -92,6 +94,7 @@ class Conv2d {
 class MaxPool2d2x2 {
  public:
   Tensor Forward(const Tensor& input);
+  void ForwardInference(const Tensor& input, Tensor& out) const;
   Tensor Backward(const Tensor& d_out);
 
  private:
@@ -110,6 +113,9 @@ class Upsample2dNearest {
  public:
   Tensor Forward(const Tensor& input);
   Tensor Forward(const Tensor& input, int target_h, int target_w);
+  void ForwardInference(const Tensor& input, Tensor& out) const;
+  void ForwardInference(const Tensor& input, int target_h, int target_w,
+                        Tensor& out) const;
   Tensor Backward(const Tensor& d_out);
 
  private:
@@ -131,6 +137,7 @@ void SplitChannelsGrad(const Tensor& d_out, int ch_a, Tensor& d_a, Tensor& d_b);
 class ReLu {
  public:
   Tensor Forward(const Tensor& input);
+  void ForwardInPlace(Tensor& x) const;
   Tensor Backward(const Tensor& d_out);
 
  private:
@@ -146,6 +153,7 @@ class LeakyReLu {
   explicit LeakyReLu(float alpha = 0.01f);
 
   Tensor Forward(const Tensor& input);
+  void ForwardInPlace(Tensor& x) const;
   Tensor Backward(const Tensor& d_out);
 
   float alpha() const { return alpha_; }
@@ -162,6 +170,7 @@ class LeakyReLu {
 class Sigmoid {
  public:
   Tensor Forward(const Tensor& input);
+  void ForwardInPlace(Tensor& x) const;
   Tensor Backward(const Tensor& d_out);
 
  private:
@@ -175,6 +184,7 @@ class Sigmoid {
 class Tanh {
  public:
   Tensor Forward(const Tensor& input);
+  void ForwardInPlace(Tensor& x) const;
   Tensor Backward(const Tensor& d_out);
 
  private:

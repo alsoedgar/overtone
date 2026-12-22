@@ -4,6 +4,7 @@
 #include "overtone/transcription/onset_detector.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +41,28 @@ bool IsLocalPeak(const std::vector<float>& spec, int bin) {
   return val >= left && val >= right;
 }
 
+struct HarmonicTemplate {
+  int sal_lo = 0;
+  int sal_hi = 0;
+  float weight = 0.0f;
+  bool in_salience = false;
+
+  int peel_lo = 0;
+  int peel_hi = 0;
+  float peel_scale = 0.0f;
+  // [floor(kh) - 2, ceil(kh) + 2] spans at most 6 bins.
+  static constexpr int kMaxPeelBins = 6;
+  std::array<float, kMaxPeelBins> peel_lobes{};
+};
+
+struct PitchTemplate {
+  bool valid = false;
+  int lo1 = 0;
+  int hi1 = 0;
+  std::array<float, 2> peak_lobes{1.0f, 1.0f};
+  std::vector<HarmonicTemplate> harmonics;
+};
+
 }  // namespace
 
 PolyphonicTranscriber::PolyphonicTranscriber() = default;
@@ -56,22 +79,27 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
     return {};
   }
 
-  const overtone::core::AudioBuffer mono_src =
-      audio.channels == 1 ? audio : audio.ToMono();
-  const overtone::core::AudioBuffer mono =
-      (mono_src.sample_rate == config_.target_sample_rate)
-          ? mono_src
-          : overtone::core::ResampleAudio(mono_src, config_.target_sample_rate);
-  if (mono.empty()) return {};
+  overtone::core::AudioBuffer owned_mono;
+  const overtone::core::AudioBuffer* mono_ptr = &audio;
+  if (audio.channels != 1) {
+    owned_mono = audio.ToMono();
+    mono_ptr = &owned_mono;
+  }
+  if (mono_ptr->sample_rate != config_.target_sample_rate) {
+    owned_mono =
+        overtone::core::ResampleAudio(*mono_ptr, config_.target_sample_rate);
+    mono_ptr = &owned_mono;
+  }
+  if (mono_ptr->empty()) return {};
 
   const overtone::core::Spectrogram spec =
-      overtone::core::Stft(mono, config_.fft_size, config_.hop_size);
+      overtone::core::Stft(*mono_ptr, config_.fft_size, config_.hop_size);
   if (spec.num_frames <= 0 || spec.num_bins <= 2) return {};
 
   const int num_frames = spec.num_frames;
   const int num_bins = spec.num_bins;
   const int num_pitches = config_.max_midi - config_.min_midi + 1;
-  const double sr = static_cast<double>(mono.sample_rate);
+  const double sr = static_cast<double>(mono_ptr->sample_rate);
   const double fft_over_sr = static_cast<double>(config_.fft_size) / sr;
   const double nyquist_bin = 0.48 * static_cast<double>(config_.fft_size);
 
@@ -83,6 +111,46 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
         config_.harmonic_decay;
   }
 
+  std::vector<PitchTemplate> templates(static_cast<std::size_t>(num_pitches));
+  for (int p = 0; p < num_pitches; ++p) {
+    const int midi = config_.min_midi + p;
+    const double k1 = overtone::core::MidiToHz(midi) * fft_over_sr;
+    if (k1 < 1.0 || k1 >= nyquist_bin) continue;
+
+    PitchTemplate& tpl = templates[static_cast<std::size_t>(p)];
+    tpl.valid = true;
+    tpl.lo1 = std::max(0, static_cast<int>(std::floor(k1)));
+    tpl.hi1 = std::min(num_bins - 1, static_cast<int>(std::ceil(k1)));
+    for (int b = tpl.lo1; b <= tpl.hi1; ++b) {
+      tpl.peak_lobes[static_cast<std::size_t>(b - tpl.lo1)] =
+          std::max(0.5f, HannMainLobe(b - k1));
+    }
+
+    tpl.harmonics.reserve(static_cast<std::size_t>(config_.num_harmonics));
+    for (int h = 1; h <= config_.num_harmonics; ++h) {
+      const double kh = static_cast<double>(h) * k1;
+      if (kh >= static_cast<double>(num_bins - 1)) break;
+
+      HarmonicTemplate ht;
+      ht.weight = harmonic_weights[static_cast<std::size_t>(h - 1)];
+      ht.in_salience = (kh < nyquist_bin);
+      if (h >= 2 && ht.in_salience) {
+        ht.sal_lo = std::max(0, static_cast<int>(std::floor(kh)) - 1);
+        ht.sal_hi =
+            std::min(num_bins - 1, static_cast<int>(std::ceil(kh)) + 1);
+      }
+      ht.peel_scale = (h == 1) ? 1.15f : (ht.weight * 1.05f);
+      ht.peel_lo = std::max(0, static_cast<int>(std::floor(kh)) - 2);
+      ht.peel_hi =
+          std::min(num_bins - 1, static_cast<int>(std::ceil(kh)) + 2);
+      for (int b = ht.peel_lo; b <= ht.peel_hi; ++b) {
+        ht.peel_lobes[static_cast<std::size_t>(b - ht.peel_lo)] =
+            HannMainLobe(b - kh);
+      }
+      tpl.harmonics.push_back(ht);
+    }
+  }
+
   const std::size_t mat_size = static_cast<std::size_t>(num_frames) *
                                static_cast<std::size_t>(num_pitches);
   std::vector<uint8_t> active(mat_size, 0);
@@ -91,13 +159,16 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
 
   std::vector<float> orig_mag(static_cast<std::size_t>(num_bins), 0.0f);
   std::vector<float> residual(static_cast<std::size_t>(num_bins), 0.0f);
+  std::vector<int> frame_candidates;
+  frame_candidates.reserve(static_cast<std::size_t>(num_pitches));
   std::vector<float> frame_peaks(static_cast<std::size_t>(num_frames), 0.0f);
   float global_max_frame_peak = 0.0f;
   for (int t = 0; t < num_frames; ++t) {
-    float peak = 0.0f;
+    float max_pow = 0.0f;
     for (int b = 0; b < num_bins; ++b) {
-      peak = std::max(peak, spec.Mag(t, b));
+      max_pow = std::max(max_pow, spec.Power(t, b));
     }
+    const float peak = std::sqrt(max_pow);
     frame_peaks[static_cast<std::size_t>(t)] = peak;
     if (peak > global_max_frame_peak) global_max_frame_peak = peak;
   }
@@ -108,14 +179,27 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   for (int t = 0; t < num_frames; ++t) {
     const float frame_peak = frame_peaks[static_cast<std::size_t>(t)];
     if (frame_peak <= active_frame_floor) continue;
-    for (int b = 0; b < num_bins; ++b) {
-      orig_mag[static_cast<std::size_t>(b)] = spec.Mag(t, b);
-    }
 
     const float inv_peak = 1.0f / frame_peak;
     for (int b = 0; b < num_bins; ++b) {
-      residual[static_cast<std::size_t>(b)] =
-          orig_mag[static_cast<std::size_t>(b)] * inv_peak;
+      const float m = spec.Mag(t, b);
+      orig_mag[static_cast<std::size_t>(b)] = m;
+      residual[static_cast<std::size_t>(b)] = m * inv_peak;
+    }
+
+    // Residual only decreases during peeling, so pitches below the fundamental
+    // ratio in the unpeeled frame can be skipped across all voice iterations.
+    frame_candidates.clear();
+    for (int p = 0; p < num_pitches; ++p) {
+      const PitchTemplate& tpl = templates[static_cast<std::size_t>(p)];
+      if (!tpl.valid) continue;
+      float band_peak = residual[static_cast<std::size_t>(tpl.lo1)];
+      for (int b = tpl.lo1 + 1; b <= tpl.hi1; ++b) {
+        band_peak = std::max(band_peak, residual[static_cast<std::size_t>(b)]);
+      }
+      if (band_peak >= kMinFundamentalRatio) {
+        frame_candidates.push_back(p);
+      }
     }
 
     const std::size_t row =
@@ -126,21 +210,14 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
       float best_sal = 0.0f;
       float best_fund_amp = 0.0f;
       int best_peak_bin = 0;
-      double best_k1 = 0.0;
 
-      for (int p = 0; p < num_pitches; ++p) {
+      for (int p : frame_candidates) {
         if (active[row + static_cast<std::size_t>(p)] != 0) continue;
 
-        const int midi = config_.min_midi + p;
-        const double k1 = overtone::core::MidiToHz(midi) * fft_over_sr;
-        if (k1 < 1.0 || k1 >= nyquist_bin) continue;
-
-        const int lo1 = std::max(0, static_cast<int>(std::floor(k1)));
-        const int hi1 =
-            std::min(num_bins - 1, static_cast<int>(std::ceil(k1)));
-        int peak_bin = lo1;
-        float fund_amp = residual[static_cast<std::size_t>(lo1)];
-        for (int b = lo1 + 1; b <= hi1; ++b) {
+        const PitchTemplate& tpl = templates[static_cast<std::size_t>(p)];
+        int peak_bin = tpl.lo1;
+        float fund_amp = residual[static_cast<std::size_t>(tpl.lo1)];
+        for (int b = tpl.lo1 + 1; b <= tpl.hi1; ++b) {
           const float v = residual[static_cast<std::size_t>(b)];
           if (v > fund_amp) {
             fund_amp = v;
@@ -155,19 +232,15 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
         // missing-fundamental sub-harmonic ghosts in polyphonic chords.
         float sal_sum = fund_amp;
         float w_sum = harmonic_weights[0];
-        for (int h = 2; h <= config_.num_harmonics; ++h) {
-          const double kh = static_cast<double>(h) * k1;
-          if (kh >= nyquist_bin) break;
-          const int lo = std::max(0, static_cast<int>(std::floor(kh)) - 1);
-          const int hi =
-              std::min(num_bins - 1, static_cast<int>(std::ceil(kh)) + 1);
+        for (std::size_t hi = 1; hi < tpl.harmonics.size(); ++hi) {
+          const HarmonicTemplate& ht = tpl.harmonics[hi];
+          if (!ht.in_salience) break;
           float amp_h = 0.0f;
-          for (int b = lo; b <= hi; ++b) {
+          for (int b = ht.sal_lo; b <= ht.sal_hi; ++b) {
             amp_h = std::max(amp_h, residual[static_cast<std::size_t>(b)]);
           }
-          const float w_h = harmonic_weights[static_cast<std::size_t>(h - 1)];
-          sal_sum += w_h * std::min(amp_h, kHarmonicCapFactor * fund_amp);
-          w_sum += w_h;
+          sal_sum += ht.weight * std::min(amp_h, kHarmonicCapFactor * fund_amp);
+          w_sum += ht.weight;
         }
 
         const float norm_sal = (w_sum > 0.0f) ? (sal_sum / w_sum) : 0.0f;
@@ -176,7 +249,6 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
           best_p = p;
           best_fund_amp = fund_amp;
           best_peak_bin = peak_bin;
-          best_k1 = k1;
         }
       }
 
@@ -190,20 +262,18 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
 
       // Peel the detected note's Hann main-lobe harmonic template from the
       // residual while leaving excess energy from colliding chord tones intact.
+      const PitchTemplate& best_tpl =
+          templates[static_cast<std::size_t>(best_p)];
       const float lobe_at_peak =
-          std::max(0.5f, HannMainLobe(best_peak_bin - best_k1));
+          best_tpl.peak_lobes[static_cast<std::size_t>(best_peak_bin -
+                                                       best_tpl.lo1)];
       const float est_fund_peak = best_fund_amp / lobe_at_peak;
-      for (int h = 1; h <= config_.num_harmonics; ++h) {
-        const double kh = static_cast<double>(h) * best_k1;
-        if (kh >= static_cast<double>(num_bins - 1)) break;
-        const float w_h = harmonic_weights[static_cast<std::size_t>(h - 1)];
-        const float peel_peak =
-            (h == 1) ? (est_fund_peak * 1.15f) : (est_fund_peak * w_h * 1.05f);
-        const int lo = std::max(0, static_cast<int>(std::floor(kh)) - 2);
-        const int hi =
-            std::min(num_bins - 1, static_cast<int>(std::ceil(kh)) + 2);
-        for (int b = lo; b <= hi; ++b) {
-          const float sub = peel_peak * HannMainLobe(b - kh);
+      for (const HarmonicTemplate& ht : best_tpl.harmonics) {
+        const float peel_peak = est_fund_peak * ht.peel_scale;
+        for (int b = ht.peel_lo; b <= ht.peel_hi; ++b) {
+          const float sub =
+              peel_peak *
+              ht.peel_lobes[static_cast<std::size_t>(b - ht.peel_lo)];
           residual[static_cast<std::size_t>(b)] =
               std::max(0.0f, residual[static_cast<std::size_t>(b)] - sub);
         }
@@ -251,7 +321,7 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
     }
   }
 
-  const double duration_sec = mono.duration_sec();
+  const double duration_sec = mono_ptr->duration_sec();
   const double half_fft_sec = 0.5 * static_cast<double>(config_.fft_size) / sr;
   const double hop_sec = static_cast<double>(config_.hop_size) / sr;
   std::vector<double> frame_times(static_cast<std::size_t>(num_frames), 0.0);
@@ -263,7 +333,7 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   std::vector<uint8_t> onset_before_frame(static_cast<std::size_t>(num_frames),
                                           0);
   if (config_.use_onset_retrigger) {
-    const std::vector<double> onsets = DetectOnsets(mono);
+    const std::vector<double> onsets = DetectOnsets(*mono_ptr);
     std::size_t oi = 0;
     for (int t = 1; t < num_frames; ++t) {
       while (oi < onsets.size() &&

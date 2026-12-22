@@ -256,4 +256,70 @@ OVT_TEST(ExtractRefinedPeaksRecoversCMajorTriad) {
   OVT_EXPECT_NEAR(est_freqs[2], overtone::core::MidiToHz(67.0), 2.0);
 }
 
+OVT_TEST(EstimateTuningCentsOffsetDetectsReferencePitch) {
+  constexpr int kSampleRate = 22050;
+  constexpr int kFftSize = 2048;
+  constexpr int kHopSize = 512;
+
+  OVT_EXPECT_NEAR(overtone::spectral::ComputeCentsError(440.0, 440.0), 0.0, 1e-9);
+  OVT_EXPECT_NEAR(overtone::spectral::ComputeCentsError(432.0, 440.0), -31.7667,
+                  1e-3);
+  OVT_EXPECT_NEAR(overtone::spectral::ComputeCentsError(446.0, 440.0), 23.4482,
+                  1e-3);
+  OVT_EXPECT_NEAR(overtone::spectral::ComputeCentsError(432.0, 432.0), 0.0, 1e-9);
+  OVT_EXPECT_EQ(overtone::spectral::ComputeCentsError(0.0), 0.0);
+
+  const auto spec_440 = overtone::core::Stft(
+      MakeSine(440.0, kSampleRate, 0.6, 0.8f), kFftSize, kHopSize,
+      overtone::core::WindowType::kHann);
+  OVT_EXPECT_NEAR(overtone::spectral::EstimateTuningCentsOffset(spec_440), 0.0,
+                  1.0);
+
+  const auto spec_432 = overtone::core::Stft(
+      MakeSine(432.0, kSampleRate, 0.6, 0.8f), kFftSize, kHopSize,
+      overtone::core::WindowType::kHann);
+  OVT_EXPECT_NEAR(overtone::spectral::EstimateTuningCentsOffset(spec_432),
+                  -31.7667, 1.0);
+
+  const auto spec_446 = overtone::core::Stft(
+      MakeSine(446.0, kSampleRate, 0.6, 0.8f), kFftSize, kHopSize,
+      overtone::core::WindowType::kHann);
+  OVT_EXPECT_NEAR(overtone::spectral::EstimateTuningCentsOffset(spec_446),
+                  23.4482, 1.0);
+
+  overtone::core::Spectrogram empty_spec;
+  OVT_EXPECT_EQ(overtone::spectral::EstimateTuningCentsOffset(empty_spec), 0.0);
+
+  overtone::core::Spectrogram silent_spec;
+  silent_spec.sample_rate = kSampleRate;
+  silent_spec.fft_size = kFftSize;
+  silent_spec.hop_size = kHopSize;
+  silent_spec.num_frames = 4;
+  silent_spec.num_bins = kFftSize / 2 + 1;
+  silent_spec.data.assign(static_cast<std::size_t>(silent_spec.num_frames) *
+                              static_cast<std::size_t>(silent_spec.num_bins),
+                          {0.0f, 0.0f});
+  OVT_EXPECT_EQ(overtone::spectral::EstimateTuningCentsOffset(silent_spec), 0.0);
+}
+
+OVT_TEST(CqtSubOctaveSpanHandlesRefBinsSafely) {
+  overtone::spectral::CqtConfig cfg;
+  cfg.sample_rate = 22050;
+  cfg.hop_size = 256;
+  cfg.min_midi = 60;
+  cfg.num_semitones = 7;
+  cfg.bins_per_semitone = 3;
+
+  const auto audio =
+      MakeSine(overtone::core::MidiToHz(64.0), cfg.sample_rate, 0.5, 0.8f);
+  const auto cqt = overtone::spectral::ComputeCqt(audio, cfg);
+  OVT_EXPECT_EQ(cqt.num_bins, 21);
+  OVT_EXPECT_TRUE(cqt.num_frames > 10);
+  const int mid_frame = cqt.num_frames / 2;
+  const int expected_bin = (64 - 60) * 3;
+  OVT_EXPECT_EQ(ArgMaxBin(cqt, mid_frame), expected_bin);
+  OVT_EXPECT_TRUE(PeakCentsError(cqt, mid_frame, overtone::core::MidiToHz(64.0)) <
+                  10.0);
+}
+
 OVT_MAIN()

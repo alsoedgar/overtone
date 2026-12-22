@@ -24,9 +24,13 @@ struct FingerprintConfig {
   float min_magnitude_db = -35.0f;
   int max_peaks_per_frame = 5;
   int fan_value = 10;
-  int min_time_delta = 1;
+  int min_time_delta = 3;
   int max_time_delta = 64;
   int max_freq_delta = 180;
+  bool use_log_band_peaks = true;
+  bool use_adaptive_threshold = true;
+  bool query_dt_neighbors = true;
+  int match_time_tolerance = 1;
 };
 
 struct SpectrogramPeak {

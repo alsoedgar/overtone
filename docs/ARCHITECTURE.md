@@ -1,49 +1,59 @@
-# MusicNoteAI Architecture & Shared Contracts
+# Overtone Architecture & Shared Contracts
 
 ## Module Boundaries (Conflict-Free Layout)
 
 ```text
-musicnoteai/
+overtone/
 ├── CMakeLists.txt              # Auto-discovers modules/<stage>/CMakeLists.txt
-├── core/                       # Shared C++20 DSP, WAV, types, interfaces, synth, test macros
-│   ├── include/mna/core/       # Public headers (types.h, wav.h, dsp.h, synth.h)
-│   ├── include/mna/test/       # Header-only test harness (check.h)
+├── core/                       # Shared C++20 DSP, WAV/audio I/O, streaming ring buffer, types, synth
+│   ├── include/overtone/core/  # types.h, wav.h, audio_io.h, audio_stream.h, dsp.h, synth.h
+│   ├── include/overtone/test/  # check.h
 │   ├── src/
 │   └── tests/
 ├── modules/
-│   ├── recognition/            # Branch: feat/stage1-recognition (target: mna_recognition)
-│   ├── separation/             # Branch: feat/stage2-separation  (target: mna_separation)
-│   ├── transcription/          # Branch: feat/stage3-transcription (target: mna_transcription)
-│   └── notation/               # Branch: feat/stage4-sheet-tabs  (target: mna_notation)
-├── cli/                        # Branch: feat/cli-integration    (target: musicnoteai)
+│   ├── spectral/               # target: ovt_spectral (CQT, harmonic CQT, IF/tuning refinement)
+│   ├── ml/                     # target: ovt_ml (Tensor, layers, losses, AdamW, OVTMLW01 I/O)
+│   ├── recognition/            # target: ovt_recognition (fingerprinting, OVTFPDB1 v1/v2 DB)
+│   ├── separation/             # target: ovt_separation (HPSS + diagnostics, optional ONNX Demucs)
+│   ├── unet_separator/         # target: ovt_unet_separator + train_unet + models/unet_synth.ovtmlw
+│   ├── transcription/          # target: ovt_transcription (onsets, YIN, poly, Basic Pitch, MIDI)
+│   ├── cnn_transcriber/        # target: ovt_cnn_transcriber + train_cqt_cnn + models/cqt_cnn_synth.ovtmlw
+│   ├── notation/               # target: ovt_notation (beats, chroma/key, chords, quantizer, tab, MusicXML 4.0)
+│   ├── analysis/               # target: ovt_analysis (AnalysisSnapshot, JSON writer, LiveAnalyzer)
+│   ├── terminal_viz/           # target: ovt_terminal_viz (optional ANSI/UTF-8 & plain live CLI view)
+│   └── web_ui/                 # target: ovt_web_ui (optional loopback HTTP/SSE browser UI, ws2_32 on WIN32)
+├── cli/                        # target: overtone + test_pipeline
 └── docs/
     ├── PLAN.md
     ├── ARCHITECTURE.md
     └── research/
 ```
 
-## Shared Domain Types (`mna::core`)
+## Shared Domain Types (`overtone::core`)
 
-- `AudioBuffer`: interleaved float32 PCM (`sample_rate`, `channels`, `samples`), helpers `num_frames()`, `duration_sec()`, `at(frame, ch)`, `ToMono()`, `Normalize()`, `Slice()`.
-- `Spectrogram`: row-major `[frame * num_bins + bin]` complex STFT matrix (`num_bins = fft_size / 2 + 1`), helpers `Mag()`, `Power()`, `BinToHz()`, `FrameToSec()`.
-- `StemSet`: `{ vocals, bass, drums, other }` (`AudioBuffer` each, matching input sample rate & frame count).
+- `AudioBuffer`: interleaved float32 PCM (`sample_rate`, `channels`, `samples`), helpers `num_frames()`, `duration_sec()`, `empty()`, `at(frame, ch)`, `ToMono()`, `Channel()`, `Slice()`, `Normalize()`, `PeakAbs()`, `Rms()`.
+- `Spectrogram`: row-major `[frame * num_bins + bin]` complex STFT matrix (`num_bins = fft_size / 2 + 1`), helpers `at()`, `Mag()`, `Power()`, `BinToHz()`, `FrameToSec()`.
+- `StemSet`: `{ vocals, bass, drums, other }`.
 - `NoteEvent`: `{ start_sec, end_sec, midi_pitch, velocity, confidence, instrument, pitch_bends }`.
 - `BeatGrid`: `{ bpm, time_signature, beats_sec, downbeats_sec }`.
 - `KeySignature`: `{ tonic_pitch_class (0=C..11=B), is_minor, fifths (-7..+7), correlation, Name() }`.
-- `TabNote`: `{ string_number (1=highest pitch .. N=lowest pitch, MusicXML 4.0 convention), fret, midi_pitch, tick, duration_ticks, velocity }`.
-- `Separator`: `StemSet Separate(const AudioBuffer& mix) const`.
-- `Transcriber`: `std::vector<NoteEvent> Transcribe(const AudioBuffer& audio, const std::string& instrument) const`.
+- `TabNote`: `{ string_number (1=highest pitch .. N=lowest pitch), fret, midi_pitch, tick, duration_ticks, velocity }`.
+- `Separator`, `Transcriber`, `AudioDecoder`, `AudioFrameSource`: pluggable abstract interfaces.
+- `AudioRingBuffer`: lock-free single-producer/single-consumer ring buffer for live audio capture (`miniaudio` / WASAPI loopback).
+- `FftPlan`: cached bit-reversal + float SoA twiddle tables with `Execute`, `ExecuteReal`, and `ExecuteInverseReal`.
 
-## CMake Build Option
+## CMake Build Options
 
-- `MUSICNOTEAI_USE_ONNXRUNTIME` (default `OFF`): Enables optional ONNX Runtime execution provider hooks in `separation` (HTDemucs) and `transcription` (Basic Pitch) when `ONNXRUNTIME_ROOT` is provided.
+- `OVERTONE_BUILD_TESTS` (default `ON`): Builds unit and integration test targets registered with `ctest`.
+- `OVERTONE_BUILD_WEB` (default `ON`): Builds `ovt_web_ui` (zero external libraries; links `ws2_32` on Windows) and enables `overtone serve`.
+- `OVERTONE_USE_ONNXRUNTIME` (default `OFF`): Enables optional ONNX Runtime hooks in `separation` (HTDemucs) and `transcription` (Basic Pitch) when `ONNXRUNTIME_ROOT` is provided.
 - Default build requires zero external libraries beyond a C++20 compiler and CMake.
 
 ## Coding Conventions (Google C++ Style Guide)
 
-- Headers use `.h` with `#ifndef MNA_<MODULE>_<FILE>_H_` include guards and 2-space indentation.
+- Headers use `.h` with `#ifndef OVT_<MODULE>_<FILE>_H_` include guards and 2-space indentation.
 - Types (`class`, `struct`, `enum class`) and functions use `PascalCase`; cheap inline accessors and local variables use `snake_case`; constants and enumerators use `kPascalCase`; private data members end with `_`.
-- Namespaces: `mna::core`, `mna::recognition`, `mna::separation`, `mna::transcription`, `mna::notation`.
-- Compiler flags: `-Wall -Wextra -Wpedantic`.
-- Comments explain non-obvious invariants, formulas, or design constraints rather than restating code.
-- Every module exposes public headers under `modules/<stage>/include/mna/<stage>/`, links `mna_core`, and registers a `ctest` target using `mna/test/check.h`.
+- Namespaces: `overtone::core`, `overtone::spectral`, `overtone::ml`, `overtone::recognition`, `overtone::separation`, `overtone::unet_separator`, `overtone::transcription`, `overtone::cnn_transcriber`, `overtone::notation`, `overtone::analysis`, `overtone::terminal_viz`, `overtone::web_ui`.
+- Compiler flags: `-Wall -Wextra -Wpedantic` (GNU/Clang) and `/W4 /permissive-` (MSVC) with strict ISO C++20 (`CMAKE_CXX_EXTENSIONS OFF`).
+- Comments explain non-obvious invariants, formulas, or contracts rather than restating code.
+- Every module exposes public headers under `modules/<stage>/include/overtone/<stage>/` and registers a `ctest` target using `overtone/test/check.h`.

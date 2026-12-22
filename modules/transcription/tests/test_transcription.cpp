@@ -1,0 +1,335 @@
+#include "overtone/core/synth.h"
+#include "overtone/test/check.h"
+#include "overtone/transcription/basic_pitch_decoder.h"
+#include "overtone/transcription/midi_writer.h"
+#include "overtone/transcription/onset_detector.h"
+#include "overtone/transcription/polyphonic_transcriber.h"
+#include "overtone/transcription/yin_tracker.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <numbers>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using overtone::core::AudioBuffer;
+using overtone::core::NoteEvent;
+using overtone::core::PitchBendPoint;
+using overtone::core::SynthNoteSpec;
+using overtone::core::SynthNotes;
+using overtone::transcription::BasicPitchConfig;
+using overtone::transcription::BasicPitchOutputs;
+using overtone::transcription::DecodeBasicPitchOutputs;
+using overtone::transcription::DetectOnsets;
+using overtone::transcription::EstimateYinPitch;
+using overtone::transcription::MidiWriteOptions;
+using overtone::transcription::OnnxBasicPitchTranscriber;
+using overtone::transcription::PolyphonicTranscriber;
+using overtone::transcription::WriteMidiFile;
+using overtone::transcription::YinTranscriber;
+
+AudioBuffer SynthHarmonicTone(double freq_hz, double duration_sec,
+                              int sample_rate = 44100, int num_harmonics = 4,
+                              float amplitude = 0.5f) {
+  AudioBuffer buf;
+  buf.sample_rate = sample_rate;
+  buf.channels = 1;
+  const std::size_t n = static_cast<std::size_t>(
+      std::llround(duration_sec * static_cast<double>(sample_rate)));
+  buf.samples.assign(n, 0.0f);
+
+  const double two_pi = 2.0 * std::numbers::pi_v<double>;
+  const double nyquist = 0.48 * static_cast<double>(sample_rate);
+  double wsum = 0.0;
+  for (int h = 1; h <= num_harmonics; ++h) {
+    if (freq_hz * h < nyquist) wsum += 1.0 / static_cast<double>(h);
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    const double t = static_cast<double>(i) / static_cast<double>(sample_rate);
+    double v = 0.0;
+    for (int h = 1; h <= num_harmonics; ++h) {
+      const double fh = freq_hz * static_cast<double>(h);
+      if (fh >= nyquist) break;
+      v += (1.0 / static_cast<double>(h)) * std::sin(two_pi * fh * t);
+    }
+    buf.samples[i] = static_cast<float>((v / wsum) * amplitude);
+  }
+  return buf;
+}
+
+double MedianCentsError(const std::vector<overtone::transcription::PitchFrame>& frames,
+                        double target_hz) {
+  std::vector<double> errors;
+  for (const auto& f : frames) {
+    if (f.voiced && f.freq_hz > 0.0) {
+      errors.push_back(std::abs(1200.0 * std::log2(f.freq_hz / target_hz)));
+    }
+  }
+  OVT_EXPECT_TRUE(!errors.empty());
+  std::sort(errors.begin(), errors.end());
+  return errors[errors.size() / 2];
+}
+
+uint16_t ReadUint16Be(const std::vector<uint8_t>& b, std::size_t off) {
+  return static_cast<uint16_t>((static_cast<uint16_t>(b[off]) << 8) |
+                               static_cast<uint16_t>(b[off + 1]));
+}
+
+uint32_t ReadUint32Be(const std::vector<uint8_t>& b, std::size_t off) {
+  return (static_cast<uint32_t>(b[off]) << 24) |
+         (static_cast<uint32_t>(b[off + 1]) << 16) |
+         (static_cast<uint32_t>(b[off + 2]) << 8) |
+         static_cast<uint32_t>(b[off + 3]);
+}
+
+uint32_t ReadVlq(const std::vector<uint8_t>& b, std::size_t& off) {
+  uint32_t val = 0;
+  for (int i = 0; i < 4; ++i) {
+    const uint8_t byte = b[off++];
+    val = (val << 7) | (byte & 0x7Fu);
+    if ((byte & 0x80u) == 0) break;
+  }
+  return val;
+}
+
+}  // namespace
+
+OVT_TEST(OnsetDetectorRecoversFourAttacks) {
+  const std::vector<double> expected = {0.25, 0.75, 1.25, 1.75};
+  const std::vector<SynthNoteSpec> specs = {
+      {0.25, 0.55, 60, 0.6f, 4},
+      {0.75, 1.05, 64, 0.6f, 4},
+      {1.25, 1.55, 67, 0.6f, 4},
+      {1.75, 2.05, 72, 0.6f, 4},
+  };
+  const AudioBuffer audio = SynthNotes(specs, 44100, 2.3);
+  const std::vector<double> onsets = DetectOnsets(audio);
+
+  OVT_EXPECT_EQ(onsets.size(), expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    OVT_EXPECT_NEAR(onsets[i], expected[i], 0.05);
+  }
+
+  AudioBuffer silence;
+  silence.sample_rate = 44100;
+  silence.channels = 1;
+  silence.samples.assign(44100, 0.0f);
+  OVT_EXPECT_TRUE(DetectOnsets(silence).empty());
+}
+
+OVT_TEST(YinTracksHarmonicRichTonesWithinFiveCents) {
+  const std::vector<double> freqs = {110.0, 220.0, 440.0, 659.25};
+  for (double freq : freqs) {
+    const AudioBuffer tone = SynthHarmonicTone(freq, 0.6, 44100, 4, 0.5f);
+    const auto frames = EstimateYinPitch(tone);
+    OVT_EXPECT_TRUE(!frames.empty());
+    const double cents_err = MedianCentsError(frames, freq);
+    OVT_EXPECT_TRUE(cents_err < 5.0);
+  }
+}
+
+OVT_TEST(YinTranscriberRecoversFourNoteMelody) {
+  const std::vector<SynthNoteSpec> specs = {
+      {0.05, 0.45, 60, 0.5f, 4},  // C4
+      {0.45, 0.85, 64, 0.5f, 4},  // E4
+      {0.85, 1.25, 67, 0.5f, 4},  // G4
+      {1.25, 1.65, 69, 0.5f, 4},  // A4
+  };
+  const AudioBuffer melody = SynthNotes(specs, 44100, 1.8);
+  const YinTranscriber transcriber;
+  const std::vector<NoteEvent> notes = transcriber.Transcribe(melody, "vocals");
+
+  OVT_EXPECT_EQ(notes.size(), specs.size());
+  for (std::size_t i = 0; i < specs.size(); ++i) {
+    OVT_EXPECT_EQ(notes[i].midi_pitch, specs[i].midi_pitch);
+    OVT_EXPECT_NEAR(notes[i].duration_sec(),
+                    specs[i].end_sec - specs[i].start_sec, 0.06);
+    OVT_EXPECT_EQ(notes[i].instrument, std::string("vocals"));
+  }
+
+  // Microtonal tone (+35 cents above A4 = 440 Hz) produces pitch bends.
+  const double sharp_a4 = 440.0 * std::pow(2.0, 35.0 / 1200.0);
+  const AudioBuffer bent = SynthHarmonicTone(sharp_a4, 0.4, 44100, 4, 0.5f);
+  const auto bent_notes = transcriber.Transcribe(bent, "vocals");
+  OVT_EXPECT_EQ(bent_notes.size(), static_cast<std::size_t>(1));
+  OVT_EXPECT_EQ(bent_notes[0].midi_pitch, 69);
+  OVT_EXPECT_TRUE(!bent_notes[0].pitch_bends.empty());
+  OVT_EXPECT_NEAR(bent_notes[0].pitch_bends[bent_notes[0].pitch_bends.size() / 2].cents,
+                  35.0, 5.0);
+}
+
+OVT_TEST(PolyphonicTranscriberDetectsTriads) {
+  const PolyphonicTranscriber transcriber;
+
+  const std::vector<SynthNoteSpec> c_major_specs = {
+      {0.1, 1.1, 60, 0.3f, 4},
+      {0.1, 1.1, 64, 0.3f, 4},
+      {0.1, 1.1, 67, 0.3f, 4},
+  };
+  const AudioBuffer c_major = SynthNotes(c_major_specs, 44100, 1.2);
+  const auto c_notes = transcriber.Transcribe(c_major, "other");
+  std::set<int> c_pitches;
+  for (const auto& n : c_notes) c_pitches.insert(n.midi_pitch);
+  const std::set<int> expected_c = {60, 64, 67};
+  OVT_EXPECT_EQ(c_pitches.size(), expected_c.size());
+  OVT_EXPECT_TRUE(c_pitches == expected_c);
+
+  const std::vector<SynthNoteSpec> a_minor_specs = {
+      {0.1, 1.1, 57, 0.3f, 4},
+      {0.1, 1.1, 60, 0.3f, 4},
+      {0.1, 1.1, 64, 0.3f, 4},
+  };
+  const AudioBuffer a_minor = SynthNotes(a_minor_specs, 44100, 1.2);
+  const auto a_notes = transcriber.Transcribe(a_minor, "other");
+  std::set<int> a_pitches;
+  for (const auto& n : a_notes) a_pitches.insert(n.midi_pitch);
+  const std::set<int> expected_a = {57, 60, 64};
+  OVT_EXPECT_EQ(a_pitches.size(), expected_a.size());
+  OVT_EXPECT_TRUE(a_pitches == expected_a);
+}
+
+OVT_TEST(BasicPitchDecoderParsesSyntheticTensors) {
+  BasicPitchConfig cfg;
+  const int num_frames = 40;
+  const int num_pitches = cfg.num_pitches;
+  const int contour_cols = num_pitches * cfg.contour_bins_per_semitone;
+
+  BasicPitchOutputs out;
+  out.num_frames = num_frames;
+  out.note.assign(static_cast<std::size_t>(num_frames * num_pitches), 0.0f);
+  out.onset.assign(static_cast<std::size_t>(num_frames * num_pitches), 0.0f);
+  out.contour.assign(static_cast<std::size_t>(num_frames * contour_cols), 0.0f);
+
+  // Note 1: MIDI 60 (index 39), frames [5, 20), bent +33.3 cents (bin 3*p + 2).
+  const int p1 = 60 - cfg.midi_offset;
+  out.onset[static_cast<std::size_t>(5 * num_pitches + p1)] = 0.9f;
+  for (int t = 5; t < 20; ++t) {
+    out.note[static_cast<std::size_t>(t * num_pitches + p1)] = 0.8f;
+    out.contour[static_cast<std::size_t>(t * contour_cols + 3 * p1 + 2)] = 1.0f;
+  }
+
+  // Note 2: MIDI 64 (index 43), frames [15, 30), flat (bin 3*p + 1).
+  const int p2 = 64 - cfg.midi_offset;
+  out.onset[static_cast<std::size_t>(15 * num_pitches + p2)] = 0.85f;
+  for (int t = 15; t < 30; ++t) {
+    out.note[static_cast<std::size_t>(t * num_pitches + p2)] = 0.75f;
+    out.contour[static_cast<std::size_t>(t * contour_cols + 3 * p2 + 1)] = 1.0f;
+  }
+
+  const auto notes = DecodeBasicPitchOutputs(out, cfg, "other");
+  OVT_EXPECT_EQ(notes.size(), static_cast<std::size_t>(2));
+
+  OVT_EXPECT_EQ(notes[0].midi_pitch, 60);
+  OVT_EXPECT_NEAR(notes[0].start_sec, 5.0 / cfg.frame_rate_hz, 1e-6);
+  OVT_EXPECT_NEAR(notes[0].end_sec, 20.0 / cfg.frame_rate_hz, 1e-6);
+  OVT_EXPECT_TRUE(!notes[0].pitch_bends.empty());
+  OVT_EXPECT_NEAR(notes[0].pitch_bends.front().cents, 100.0 / 3.0, 0.2);
+
+  OVT_EXPECT_EQ(notes[1].midi_pitch, 64);
+  OVT_EXPECT_NEAR(notes[1].start_sec, 15.0 / cfg.frame_rate_hz, 1e-6);
+  OVT_EXPECT_NEAR(notes[1].end_sec, 30.0 / cfg.frame_rate_hz, 1e-6);
+  OVT_EXPECT_TRUE(notes[1].pitch_bends.empty());
+
+  if (!OnnxBasicPitchTranscriber::IsAvailable()) {
+    bool threw = false;
+    try {
+      const OnnxBasicPitchTranscriber onnx("nonexistent.onnx", cfg);
+      AudioBuffer buf;
+      buf.sample_rate = 22050;
+      buf.samples.assign(2205, 0.0f);
+      (void)onnx.Transcribe(buf);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    OVT_EXPECT_TRUE(threw);
+  }
+}
+
+OVT_TEST(MidiWriterProducesValidSmfFormat0) {
+  const std::string path = "test_stage3_output.mid";
+  std::vector<NoteEvent> notes;
+  NoteEvent n1{0.0, 0.5, 60, 0.8f, 1.0f, "other", {PitchBendPoint{0.25, 50.0}}};
+  NoteEvent n2{0.5, 1.0, 64, 0.7f, 1.0f, "other", {}};
+  NoteEvent n3{0.5, 1.0, 67, 0.75f, 1.0f, "other", {}};
+  notes.push_back(n1);
+  notes.push_back(n2);
+  notes.push_back(n3);
+
+  MidiWriteOptions opts;
+  opts.bpm = 120.0;
+  opts.ticks_per_quarter = 480;
+  WriteMidiFile(path, notes, opts);
+
+  std::ifstream in(path, std::ios::binary);
+  OVT_EXPECT_TRUE(in.is_open());
+  const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+  in.close();
+  std::remove(path.c_str());
+
+  OVT_EXPECT_TRUE(bytes.size() > 22);
+  OVT_EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4),
+                std::string("MThd"));
+  OVT_EXPECT_EQ(ReadUint32Be(bytes, 4), static_cast<uint32_t>(6));
+  OVT_EXPECT_EQ(ReadUint16Be(bytes, 8), static_cast<uint16_t>(0));
+  OVT_EXPECT_EQ(ReadUint16Be(bytes, 10), static_cast<uint16_t>(1));
+  OVT_EXPECT_EQ(ReadUint16Be(bytes, 12), static_cast<uint16_t>(480));
+
+  OVT_EXPECT_EQ(std::string(bytes.begin() + 14, bytes.begin() + 18),
+                std::string("MTrk"));
+  const uint32_t track_len = ReadUint32Be(bytes, 18);
+  OVT_EXPECT_EQ(static_cast<std::size_t>(track_len), bytes.size() - 22);
+
+  // Verify end-of-track meta-event FF 2F 00.
+  OVT_EXPECT_EQ(bytes[bytes.size() - 3], static_cast<uint8_t>(0xFF));
+  OVT_EXPECT_EQ(bytes[bytes.size() - 2], static_cast<uint8_t>(0x2F));
+  OVT_EXPECT_EQ(bytes[bytes.size() - 1], static_cast<uint8_t>(0x00));
+
+  std::size_t pos = 22;
+  bool found_tempo = false;
+  int note_on_count = 0;
+  int note_off_count = 0;
+  int pitch_bend_count = 0;
+  bool found_eot = false;
+
+  while (pos < bytes.size()) {
+    (void)ReadVlq(bytes, pos);
+    const uint8_t status = bytes[pos++];
+    if (status == 0xFF) {
+      const uint8_t meta_type = bytes[pos++];
+      const uint32_t len = ReadVlq(bytes, pos);
+      if (meta_type == 0x51 && len == 3) {
+        const uint32_t us_per_q = (static_cast<uint32_t>(bytes[pos]) << 16) |
+                                  (static_cast<uint32_t>(bytes[pos + 1]) << 8) |
+                                  static_cast<uint32_t>(bytes[pos + 2]);
+        OVT_EXPECT_EQ(us_per_q, static_cast<uint32_t>(500000));
+        found_tempo = true;
+      } else if (meta_type == 0x2F && len == 0) {
+        found_eot = true;
+      }
+      pos += len;
+    } else if ((status & 0xF0) == 0xC0 || (status & 0xF0) == 0xD0) {
+      ++pos;
+    } else {
+      if ((status & 0xF0) == 0x90) ++note_on_count;
+      if ((status & 0xF0) == 0x80) ++note_off_count;
+      if ((status & 0xF0) == 0xE0) ++pitch_bend_count;
+      pos += 2;
+    }
+  }
+
+  OVT_EXPECT_TRUE(found_tempo);
+  OVT_EXPECT_TRUE(found_eot);
+  OVT_EXPECT_EQ(note_on_count, 3);
+  OVT_EXPECT_EQ(note_off_count, 3);
+  OVT_EXPECT_TRUE(pitch_bend_count >= 1);
+}
+
+OVT_MAIN()

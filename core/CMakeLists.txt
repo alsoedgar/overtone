@@ -5,6 +5,7 @@ add_library(ovt_core STATIC
     src/synth.cpp
     src/audio_io.cpp
     src/audio_stream.cpp
+    src/process.cpp
 )
 
 target_include_directories(ovt_core

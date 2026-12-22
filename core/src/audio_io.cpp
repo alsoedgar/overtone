@@ -1,6 +1,7 @@
 #include "overtone/core/audio_io.h"
 
 #include "overtone/core/dsp.h"
+#include "overtone/core/process.h"
 #include "overtone/core/wav.h"
 
 #include <algorithm>
@@ -17,29 +18,18 @@
 #include <string>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <cerrno>
-#include <csignal>
-#include <fcntl.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
-
 namespace overtone::core {
 namespace {
 
 constexpr std::size_t kSniffBytes = 512;
-constexpr std::size_t kPipeChunkBytes = 65536;
 constexpr std::size_t kMaxProbeBytes = 65536;
+constexpr int kVersionTimeoutMs = 5000;
+constexpr int kProbeTimeoutMs = 15000;
+
+bool HasWebmEbmlMagic(const std::uint8_t* data, std::size_t size) {
+  return data != nullptr && size >= 4 && data[0] == 0x1Au &&
+         data[1] == 0x45u && data[2] == 0xDFu && data[3] == 0xA3u;
+}
 
 std::string ToLowerAscii(std::string s) {
   for (char& c : s) {
@@ -57,6 +47,7 @@ AudioFormat DetectFormatFromExtension(const std::string& path) {
   if (ext == ".opus") return AudioFormat::kOpus;
   if (ext == ".mp3") return AudioFormat::kMp3;
   if (ext == ".m4a" || ext == ".mp4" || ext == ".aac") return AudioFormat::kM4a;
+  if (ext == ".webm") return AudioFormat::kUnknown;
   return AudioFormat::kUnknown;
 }
 
@@ -110,483 +101,14 @@ AudioBuffer ConvertChannels(const AudioBuffer& input, int target_channels) {
                            std::to_string(target_channels));
 }
 
-struct ProcessResult {
-  bool spawned = false;
-  bool limit_exceeded = false;
-  int exit_code = -1;
-  std::vector<std::uint8_t> stdout_bytes;
-};
-
-#if defined(_WIN32)
-
-class UniqueHandle {
- public:
-  UniqueHandle() = default;
-  explicit UniqueHandle(HANDLE h) : handle_(h) {}
-  ~UniqueHandle() { Reset(); }
-
-  UniqueHandle(const UniqueHandle&) = delete;
-  UniqueHandle& operator=(const UniqueHandle&) = delete;
-
-  HANDLE get() const { return handle_; }
-  bool valid() const {
-    return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
-  }
-
-  HANDLE* put() {
-    Reset();
-    return &handle_;
-  }
-
-  void Reset(HANDLE h = nullptr) {
-    if (valid()) {
-      CloseHandle(handle_);
-    }
-    handle_ = h;
-  }
-
- private:
-  HANDLE handle_ = nullptr;
-};
-
-std::wstring Utf8ToWide(const std::string& s) {
-  if (s.empty()) return {};
-  if (s.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-    throw std::runtime_error("Argument too long for Windows process launch");
-  }
-  const int needed =
-      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
-                          static_cast<int>(s.size()), nullptr, 0);
-  if (needed <= 0) {
-    throw std::runtime_error("Invalid UTF-8 string in process argument");
-  }
-  std::wstring out(static_cast<std::size_t>(needed), L'\0');
-  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
-                      static_cast<int>(s.size()), out.data(), needed);
-  return out;
-}
-
-// Follows CommandLineToArgvW quoting rules; no shell is invoked.
-std::wstring QuoteWindowsArg(const std::wstring& arg) {
-  const bool needs_quotes =
-      arg.empty() || arg.find_first_of(L" \t\n\v\"") != std::wstring::npos;
-  if (!needs_quotes) return arg;
-
-  std::wstring out;
-  out.push_back(L'"');
-  for (std::size_t i = 0; i < arg.size(); ++i) {
-    std::size_t backslashes = 0;
-    while (i < arg.size() && arg[i] == L'\\') {
-      ++backslashes;
-      ++i;
-    }
-    if (i == arg.size()) {
-      out.append(backslashes * 2, L'\\');
-      break;
-    }
-    if (arg[i] == L'"') {
-      out.append(backslashes * 2 + 1, L'\\');
-      out.push_back(L'"');
-    } else {
-      out.append(backslashes, L'\\');
-      out.push_back(arg[i]);
-    }
-  }
-  out.push_back(L'"');
-  return out;
-}
-
-std::wstring BuildWindowsCommandLine(const std::vector<std::string>& args) {
-  std::wstring cmd;
-  for (std::size_t i = 0; i < args.size(); ++i) {
-    if (i > 0) cmd.push_back(L' ');
-    cmd += QuoteWindowsArg(Utf8ToWide(args[i]));
-  }
-  return cmd;
-}
-
-ProcessResult RunProcessCaptureStdout(const std::vector<std::string>& args,
-                                      std::size_t max_bytes,
-                                      bool capture_stdout) {
-  ProcessResult result;
-  if (args.empty()) return result;
-
-  SECURITY_ATTRIBUTES sa{};
-  sa.nLength = sizeof(sa);
-  sa.lpSecurityDescriptor = nullptr;
-  sa.bInheritHandle = TRUE;
-
-  UniqueHandle stdin_nul(CreateFileW(L"NUL", GENERIC_READ,
-                                     FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                     nullptr));
-  UniqueHandle stderr_nul(CreateFileW(L"NUL", GENERIC_WRITE,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                      nullptr));
-  if (!stdin_nul.valid() || !stderr_nul.valid()) {
-    return result;
-  }
-
-  UniqueHandle stdout_read;
-  UniqueHandle stdout_write;
-  if (capture_stdout) {
-    HANDLE r = nullptr;
-    HANDLE w = nullptr;
-    if (!CreatePipe(&r, &w, &sa, 0)) {
-      return result;
-    }
-    stdout_read.Reset(r);
-    stdout_write.Reset(w);
-    SetHandleInformation(stdout_read.get(), HANDLE_FLAG_INHERIT, 0);
-  } else {
-    stdout_write.Reset(CreateFileW(L"NUL", GENERIC_WRITE,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                   nullptr));
-    if (!stdout_write.valid()) {
-      return result;
-    }
-  }
-
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = stdin_nul.get();
-  si.hStdOutput = stdout_write.get();
-  si.hStdError = stderr_nul.get();
-
-  PROCESS_INFORMATION pi{};
-  std::wstring cmdline = BuildWindowsCommandLine(args);
-  const BOOL ok = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr,
-                                 TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
-                                 &pi);
-  if (!ok) {
-    return result;
-  }
-
-  UniqueHandle proc_handle(pi.hProcess);
-  UniqueHandle thread_handle(pi.hThread);
-  // Release child ends so ReadFile observes EOF when the child exits.
-  stdout_write.Reset();
-  stdin_nul.Reset();
-  stderr_nul.Reset();
-  result.spawned = true;
-
-  if (capture_stdout) {
-    std::array<std::uint8_t, kPipeChunkBytes> buf{};
-    DWORD bytes_read = 0;
-    while (ReadFile(stdout_read.get(), buf.data(),
-                    static_cast<DWORD>(buf.size()), &bytes_read, nullptr) &&
-           bytes_read > 0) {
-      if (max_bytes > 0 &&
-          (bytes_read > max_bytes ||
-           result.stdout_bytes.size() > max_bytes - bytes_read)) {
-        result.limit_exceeded = true;
-        TerminateProcess(proc_handle.get(), 1);
-        break;
-      }
-      result.stdout_bytes.insert(result.stdout_bytes.end(), buf.data(),
-                                 buf.data() + bytes_read);
-    }
-    stdout_read.Reset();
-  }
-
-  WaitForSingleObject(proc_handle.get(), INFINITE);
-  DWORD code = 1;
-  if (GetExitCodeProcess(proc_handle.get(), &code)) {
-    result.exit_code = static_cast<int>(code);
-  }
-  return result;
-}
-
-ProcessResult RunProcessWithFloatStdin(const std::vector<std::string>& args,
-                                       const std::vector<float>& samples) {
-  ProcessResult result;
-  if (args.empty()) return result;
-
-  SECURITY_ATTRIBUTES sa{};
-  sa.nLength = sizeof(sa);
-  sa.lpSecurityDescriptor = nullptr;
-  sa.bInheritHandle = TRUE;
-
-  UniqueHandle stdout_nul(CreateFileW(L"NUL", GENERIC_WRITE,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                      nullptr));
-  UniqueHandle stderr_nul(CreateFileW(L"NUL", GENERIC_WRITE,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                      nullptr));
-  if (!stdout_nul.valid() || !stderr_nul.valid()) {
-    return result;
-  }
-
-  HANDLE r = nullptr;
-  HANDLE w = nullptr;
-  if (!CreatePipe(&r, &w, &sa, 0)) {
-    return result;
-  }
-  UniqueHandle stdin_read(r);
-  UniqueHandle stdin_write(w);
-  SetHandleInformation(stdin_write.get(), HANDLE_FLAG_INHERIT, 0);
-
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = stdin_read.get();
-  si.hStdOutput = stdout_nul.get();
-  si.hStdError = stderr_nul.get();
-
-  PROCESS_INFORMATION pi{};
-  std::wstring cmdline = BuildWindowsCommandLine(args);
-  const BOOL ok = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr,
-                                 TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
-                                 &pi);
-  if (!ok) {
-    return result;
-  }
-
-  UniqueHandle proc_handle(pi.hProcess);
-  UniqueHandle thread_handle(pi.hThread);
-  stdin_read.Reset();
-  stdout_nul.Reset();
-  stderr_nul.Reset();
-  result.spawned = true;
-
-  std::array<float, 4096> chunk{};
-  std::size_t offset = 0;
-  bool pipe_ok = true;
-  while (pipe_ok && offset < samples.size()) {
-    const std::size_t n = std::min(chunk.size(), samples.size() - offset);
-    for (std::size_t i = 0; i < n; ++i) {
-      const float s = samples[offset + i];
-      chunk[i] = std::isfinite(s) ? s : 0.0f;
-    }
-    const std::uint8_t* ptr = reinterpret_cast<const std::uint8_t*>(chunk.data());
-    std::size_t remaining = n * sizeof(float);
-    while (remaining > 0) {
-      DWORD written = 0;
-      if (!WriteFile(stdin_write.get(), ptr, static_cast<DWORD>(remaining),
-                     &written, nullptr) ||
-          written == 0) {
-        pipe_ok = false;
-        break;
-      }
-      ptr += written;
-      remaining -= written;
-    }
-    offset += n;
-  }
-  stdin_write.Reset();
-
-  WaitForSingleObject(proc_handle.get(), INFINITE);
-  DWORD code = 1;
-  if (GetExitCodeProcess(proc_handle.get(), &code)) {
-    result.exit_code = static_cast<int>(code);
-  }
-  return result;
-}
-
-#else
-
-class UniqueFd {
- public:
-  UniqueFd() = default;
-  explicit UniqueFd(int fd) : fd_(fd) {}
-  ~UniqueFd() { Reset(); }
-
-  UniqueFd(const UniqueFd&) = delete;
-  UniqueFd& operator=(const UniqueFd&) = delete;
-
-  int get() const { return fd_; }
-  bool valid() const { return fd_ >= 0; }
-
-  void Reset(int fd = -1) {
-    if (fd_ >= 0) {
-      close(fd_);
-    }
-    fd_ = fd;
-  }
-
- private:
-  int fd_ = -1;
-};
-
-int WaitChild(pid_t pid) {
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR) return -1;
-  }
-  if (WIFEXITED(status)) return WEXITSTATUS(status);
-  return -1;
-}
-
-ProcessResult RunProcessCaptureStdout(const std::vector<std::string>& args,
-                                      std::size_t max_bytes,
-                                      bool capture_stdout) {
-  ProcessResult result;
-  if (args.empty()) return result;
-
-  int pipe_fds[2] = {-1, -1};
-  if (capture_stdout && pipe(pipe_fds) != 0) {
-    return result;
-  }
-  UniqueFd stdout_read(pipe_fds[0]);
-  UniqueFd stdout_write(pipe_fds[1]);
-
-  std::vector<char*> argv;
-  argv.reserve(args.size() + 1);
-  for (const auto& arg : args) {
-    argv.push_back(const_cast<char*>(arg.c_str()));
-  }
-  argv.push_back(nullptr);
-
-  const pid_t pid = fork();
-  if (pid < 0) {
-    return result;
-  }
-  if (pid == 0) {
-    const int dev_null_in = open("/dev/null", O_RDONLY);
-    const int dev_null_out = open("/dev/null", O_WRONLY);
-    if (dev_null_in >= 0) {
-      dup2(dev_null_in, STDIN_FILENO);
-      close(dev_null_in);
-    }
-    if (dev_null_out >= 0) {
-      dup2(dev_null_out, STDERR_FILENO);
-      if (!capture_stdout) {
-        dup2(dev_null_out, STDOUT_FILENO);
-      }
-      close(dev_null_out);
-    }
-    if (capture_stdout) {
-      dup2(stdout_write.get(), STDOUT_FILENO);
-      stdout_read.Reset();
-      stdout_write.Reset();
-    }
-    execvp(argv[0], argv.data());
-    _exit(127);
-  }
-
-  stdout_write.Reset();
-  result.spawned = true;
-
-  if (capture_stdout) {
-    std::array<std::uint8_t, kPipeChunkBytes> buf{};
-    for (;;) {
-      const ssize_t n = read(stdout_read.get(), buf.data(), buf.size());
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        break;
-      }
-      if (n == 0) break;
-      const std::size_t count = static_cast<std::size_t>(n);
-      if (max_bytes > 0 &&
-          (count > max_bytes ||
-           result.stdout_bytes.size() > max_bytes - count)) {
-        result.limit_exceeded = true;
-        kill(pid, SIGKILL);
-        break;
-      }
-      result.stdout_bytes.insert(result.stdout_bytes.end(), buf.data(),
-                                 buf.data() + count);
-    }
-    stdout_read.Reset();
-  }
-
-  result.exit_code = WaitChild(pid);
-  if (result.exit_code == 127) {
-    result.spawned = false;
-  }
-  return result;
-}
-
-ProcessResult RunProcessWithFloatStdin(const std::vector<std::string>& args,
-                                       const std::vector<float>& samples) {
-  ProcessResult result;
-  if (args.empty()) return result;
-
-  int pipe_fds[2] = {-1, -1};
-  if (pipe(pipe_fds) != 0) {
-    return result;
-  }
-  UniqueFd stdin_read(pipe_fds[0]);
-  UniqueFd stdin_write(pipe_fds[1]);
-
-  std::vector<char*> argv;
-  argv.reserve(args.size() + 1);
-  for (const auto& arg : args) {
-    argv.push_back(const_cast<char*>(arg.c_str()));
-  }
-  argv.push_back(nullptr);
-
-  const pid_t pid = fork();
-  if (pid < 0) {
-    return result;
-  }
-  if (pid == 0) {
-    const int dev_null_out = open("/dev/null", O_WRONLY);
-    if (dev_null_out >= 0) {
-      dup2(dev_null_out, STDOUT_FILENO);
-      dup2(dev_null_out, STDERR_FILENO);
-      close(dev_null_out);
-    }
-    dup2(stdin_read.get(), STDIN_FILENO);
-    stdin_read.Reset();
-    stdin_write.Reset();
-    execvp(argv[0], argv.data());
-    _exit(127);
-  }
-
-  stdin_read.Reset();
-  result.spawned = true;
-
-  std::array<float, 4096> chunk{};
-  std::size_t offset = 0;
-  bool pipe_ok = true;
-  while (pipe_ok && offset < samples.size()) {
-    const std::size_t n = std::min(chunk.size(), samples.size() - offset);
-    for (std::size_t i = 0; i < n; ++i) {
-      const float s = samples[offset + i];
-      chunk[i] = std::isfinite(s) ? s : 0.0f;
-    }
-    const std::uint8_t* ptr = reinterpret_cast<const std::uint8_t*>(chunk.data());
-    std::size_t remaining = n * sizeof(float);
-    while (remaining > 0) {
-      const ssize_t written = write(stdin_write.get(), ptr, remaining);
-      if (written < 0) {
-        if (errno == EINTR) continue;
-        pipe_ok = false;
-        break;
-      }
-      if (written == 0) {
-        pipe_ok = false;
-        break;
-      }
-      ptr += static_cast<std::size_t>(written);
-      remaining -= static_cast<std::size_t>(written);
-    }
-    offset += n;
-  }
-  stdin_write.Reset();
-
-  result.exit_code = WaitChild(pid);
-  if (result.exit_code == 127) {
-    result.spawned = false;
-  }
-  return result;
-}
-
-#endif
-
 bool ProbeAudioStreamParams(const std::string& ffprobe_path,
                             const std::string& path, int& sample_rate,
                             int& channels) {
   const std::vector<std::string> args = {
-      ffprobe_path,
       "-v",
       "error",
+      "-protocol_whitelist",
+      "file,pipe",
       "-select_streams",
       "a:0",
       "-show_entries",
@@ -595,9 +117,14 @@ bool ProbeAudioStreamParams(const std::string& ffprobe_path,
       "default=noprint_wrappers=1:nokey=0",
       path,
   };
-  const ProcessResult res =
-      RunProcessCaptureStdout(args, kMaxProbeBytes, true);
-  if (!res.spawned || res.limit_exceeded || res.exit_code != 0) {
+  ProcessOptions opts;
+  opts.timeout_ms = kProbeTimeoutMs;
+  opts.max_stdout_bytes = kMaxProbeBytes;
+  opts.capture_stdout = true;
+  opts.capture_stderr = true;
+  const ProcessResult res = RunProcess(ffprobe_path, args, opts);
+  if (!res.spawned || res.timed_out || res.stdout_limit_exceeded ||
+      res.exit_code != 0) {
     return false;
   }
 
@@ -685,6 +212,10 @@ AudioFormat DetectAudioFormatFromBytes(const std::uint8_t* data,
       }
     }
   }
+  if (HasWebmEbmlMagic(data, size)) {
+    // AudioFormat has no kWebm enumerator; ReadAudio forwards kUnknown to ffmpeg.
+    return AudioFormat::kUnknown;
+  }
   return AudioFormat::kUnknown;
 }
 
@@ -700,15 +231,21 @@ AudioFormat DetectAudioFormat(const std::string& path) {
     if (sniffed != AudioFormat::kUnknown) {
       return sniffed;
     }
+    if (HasWebmEbmlMagic(header.data(), bytes_read)) {
+      return AudioFormat::kUnknown;
+    }
   }
   return DetectFormatFromExtension(path);
 }
 
 bool IsFfmpegAvailable(const std::string& ffmpeg_path) {
-  if (ffmpeg_path.empty()) return false;
-  const ProcessResult res =
-      RunProcessCaptureStdout({ffmpeg_path, "-version"}, 0, false);
-  return res.spawned && res.exit_code == 0;
+  if (ffmpeg_path.empty() || !IsExecutableAvailable(ffmpeg_path)) return false;
+  ProcessOptions opts;
+  opts.timeout_ms = kVersionTimeoutMs;
+  opts.capture_stdout = false;
+  opts.capture_stderr = false;
+  const ProcessResult res = RunProcess(ffmpeg_path, {"-version"}, opts);
+  return res.spawned && !res.timed_out && res.exit_code == 0;
 }
 
 AudioBuffer WavDecoder::Decode(const std::string& path,
@@ -752,10 +289,11 @@ AudioBuffer FfmpegDecoder::Decode(const std::string& path,
   }
 
   std::vector<std::string> args = {
-      options.ffmpeg_path,
       "-nostdin",
       "-v",
       "error",
+      "-protocol_whitelist",
+      "file,pipe",
       "-i",
       path,
       "-vn",
@@ -776,13 +314,21 @@ AudioBuffer FfmpegDecoder::Decode(const std::string& path,
   args.push_back("pcm_f32le");
   args.push_back("pipe:1");
 
-  const ProcessResult res =
-      RunProcessCaptureStdout(args, options.max_bytes, true);
+  ProcessOptions proc_opts;
+  proc_opts.max_stdout_bytes = options.max_bytes;
+  proc_opts.capture_stdout = true;
+  proc_opts.capture_stderr = true;
+  const ProcessResult res = RunProcess(options.ffmpeg_path, args, proc_opts);
   if (!res.spawned) {
     throw std::runtime_error(
         FormatMissingFfmpegError(format, path, options.ffmpeg_path, false));
   }
-  if (res.limit_exceeded) {
+  if (res.timed_out) {
+    throw std::runtime_error(
+        "ffmpeg timed out while decoding " +
+        std::string(AudioFormatName(format)) + " file '" + path + "'");
+  }
+  if (res.stdout_limit_exceeded) {
     throw std::runtime_error(
         "Decoded " + std::string(AudioFormatName(format)) + " audio from '" +
         path + "' exceeded max_bytes limit (" +
@@ -792,6 +338,7 @@ AudioBuffer FfmpegDecoder::Decode(const std::string& path,
     throw std::runtime_error(
         "ffmpeg failed to decode " + std::string(AudioFormatName(format)) +
         " file '" + path + "' (exit code " + std::to_string(res.exit_code) +
+        (res.stderr_text.empty() ? "" : ": " + res.stderr_text) +
         "). Convert the file to WAV or verify the input file is valid.");
   }
 
@@ -854,10 +401,11 @@ void WriteAudio(const std::string& path, const AudioBuffer& audio,
   }
 
   const std::vector<std::string> args = {
-      ffmpeg_path,
       "-y",
       "-v",
       "error",
+      "-protocol_whitelist",
+      "file,pipe",
       "-f",
       "f32le",
       "-ar",
@@ -868,15 +416,34 @@ void WriteAudio(const std::string& path, const AudioBuffer& audio,
       "pipe:0",
       path,
   };
-  const ProcessResult res = RunProcessWithFloatStdin(args, audio.samples);
+  std::vector<float> clean_samples(audio.samples.size());
+  for (std::size_t i = 0; i < audio.samples.size(); ++i) {
+    const float s = audio.samples[i];
+    clean_samples[i] = std::isfinite(s) ? s : 0.0f;
+  }
+  ProcessOptions proc_opts;
+  proc_opts.capture_stdout = false;
+  proc_opts.capture_stderr = true;
+  if (!clean_samples.empty()) {
+    proc_opts.stdin_data =
+        reinterpret_cast<const std::uint8_t*>(clean_samples.data());
+    proc_opts.stdin_size = clean_samples.size() * sizeof(float);
+  }
+  const ProcessResult res = RunProcess(ffmpeg_path, args, proc_opts);
   if (!res.spawned) {
     throw std::runtime_error(
         FormatMissingFfmpegError(format, path, ffmpeg_path, true));
+  }
+  if (res.timed_out) {
+    throw std::runtime_error(
+        "ffmpeg timed out while writing " +
+        std::string(AudioFormatName(format)) + " file '" + path + "'");
   }
   if (res.exit_code != 0) {
     throw std::runtime_error(
         "ffmpeg failed to write " + std::string(AudioFormatName(format)) +
         " file '" + path + "' (exit code " + std::to_string(res.exit_code) +
+        (res.stderr_text.empty() ? "" : ": " + res.stderr_text) +
         "). Export as WAV or check the output path.");
   }
 }

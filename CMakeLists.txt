@@ -39,7 +39,7 @@ endif()
 add_subdirectory(core)
 
 # Auto-discover independently developed feature modules (conflict-free merges).
-foreach(STAGE recognition separation transcription notation)
+foreach(STAGE spectral ml recognition separation transcription notation unet_separator cnn_transcriber)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/modules/${STAGE}/CMakeLists.txt")
         message(STATUS "Adding module: ${STAGE}")
         add_subdirectory("modules/${STAGE}")

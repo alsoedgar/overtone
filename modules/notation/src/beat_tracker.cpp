@@ -114,24 +114,32 @@ double EstimateTempoPeriodFrames(const std::vector<double>& env_zero_mean,
     return frame_rate * 60.0 / prior_bpm;
   }
 
-  std::vector<double> tps(static_cast<std::size_t>(lag_max - lag_min + 1), 0.0);
-  int best_idx = 0;
-  double best_val = -std::numeric_limits<double>::infinity();
-
-  for (int lag = lag_min; lag <= lag_max; ++lag) {
+  const int max_acf_lag = std::min(n - 1, lag_max * 2);
+  std::vector<double> acf_vals(static_cast<std::size_t>(max_acf_lag + 1), 0.0);
+  for (int lag = lag_min; lag <= max_acf_lag; ++lag) {
     double acf = 0.0;
     const int count = n - lag;
     for (int t = 0; t < count; ++t) {
       acf += env_zero_mean[static_cast<std::size_t>(t)] *
              env_zero_mean[static_cast<std::size_t>(t + lag)];
     }
-    // Unbiased autocorrelation avoids penalizing slower tempo lags.
-    acf /= static_cast<double>(count);
+    // Biased autocorrelation tapers noisy long-lag estimates on short clips.
+    acf_vals[static_cast<std::size_t>(lag)] = acf / static_cast<double>(n);
+  }
 
+  std::vector<double> tps(static_cast<std::size_t>(lag_max - lag_min + 1), 0.0);
+  int best_idx = 0;
+  double best_val = -std::numeric_limits<double>::infinity();
+
+  for (int lag = lag_min; lag <= lag_max; ++lag) {
+    double comb = acf_vals[static_cast<std::size_t>(lag)];
+    if (2 * lag < n) {
+      comb += 0.5 * std::max(0.0, acf_vals[static_cast<std::size_t>(2 * lag)]);
+    }
     const double bpm = 60.0 * frame_rate / static_cast<double>(lag);
     const double z = std::log2(bpm / prior_bpm) / sigma_oct;
     const double prior_w = std::exp(-0.5 * z * z);
-    const double weighted = acf * prior_w;
+    const double weighted = comb * prior_w;
     const int idx = lag - lag_min;
     tps[static_cast<std::size_t>(idx)] = weighted;
     if (weighted > best_val) {

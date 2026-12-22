@@ -336,6 +336,8 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   acfg.track_title = "Loopback Test";
   auto analyzer = std::make_shared<overtone::analysis::LiveAnalyzer>(audio, acfg);
 
+  OVT_EXPECT_TRUE(overtone::web_ui::WebServerConfig{}.allow_ytdlp);
+
   overtone::web_ui::WebServerConfig wcfg;
   wcfg.host = "127.0.0.1";
   wcfg.port = 0;
@@ -357,6 +359,11 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(status.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"track_title\":\"Loopback Test\"") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"curl_available\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"onnx_available\":false") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      status.find("\"onnx_sep_available\":false") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      status.find("\"onnx_transcribe_available\":false") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"supported_providers\":") != std::string::npos);
 
   const std::string snap = SendGet(port, "/api/snapshot?t=0.25");
@@ -461,11 +468,21 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
                                     "{\"input\":\"http://127.0.0.1:8080/secret\"}");
   OVT_EXPECT_TRUE(ssrf.find("400 Bad Request") != std::string::npos);
 
-  // Reanalyze switch.
+  // Reanalyze switch and ONNX unavailable/missing-model rejection.
   const std::string re = SendPost(port, "/api/reanalyze",
                                   "{\"instrument\":\"bass\",\"separator\":\"hpss\",\"transcriber\":\"yin\"}");
   OVT_EXPECT_TRUE(re.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(re.find("\"instrument\":\"bass\"") != std::string::npos);
+  const std::string re_onnx_sep = SendPost(
+      port, "/api/reanalyze",
+      "{\"instrument\":\"guitar\",\"separator\":\"onnx\","
+      "\"transcriber\":\"poly\"}");
+  OVT_EXPECT_TRUE(re_onnx_sep.find("400 Bad Request") != std::string::npos);
+  const std::string re_onnx_tr = SendPost(
+      port, "/api/reanalyze",
+      "{\"instrument\":\"guitar\",\"separator\":\"hpss\","
+      "\"transcriber\":\"onnx\"}");
+  OVT_EXPECT_TRUE(re_onnx_tr.find("400 Bad Request") != std::string::npos);
 
   const std::string nf = SendGet(port, "/../../etc/passwd");
   OVT_EXPECT_TRUE(nf.find("404 Not Found") != std::string::npos);

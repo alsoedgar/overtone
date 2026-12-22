@@ -31,8 +31,9 @@
 
       <div class="pipe-controls">
         <label class="sr-only" for="selInstrument">Instrument tuning</label>
-        <select id="selInstrument" name="instrument" title="Instrument tuning">
-          <option value="guitar">Guitar Standard</option>
+        <select id="selInstrument" name="instrument" title="Instrument or vocal focus">
+          <option value="vocals">Vocals</option>
+          <option value="guitar" selected>Guitar Standard</option>
           <option value="dropd">Guitar Drop D</option>
           <option value="bass">Bass 4-String</option>
           <option value="ukulele">Ukulele</option>
@@ -41,12 +42,14 @@
         <select id="selSeparator" name="separator" title="Stem separation engine">
           <option value="hpss">HPSS</option>
           <option value="unet">U-Net</option>
+          <option value="onnx">ONNX (HTDemucs)</option>
         </select>
         <label class="sr-only" for="selTranscriber">Note transcriber</label>
         <select id="selTranscriber" name="transcriber" title="Note transcription engine">
           <option value="poly">Polyphonic</option>
           <option value="yin">YIN</option>
           <option value="cnn">CQT CNN</option>
+          <option value="onnx">ONNX (Basic Pitch)</option>
         </select>
         <button id="btnReanalyze" class="btn-primary" type="button">Analyze</button>
       </div>
@@ -62,13 +65,20 @@
             </svg>
             <span>Load Audio</span>
           </button>
+          <label class="sr-only" for="selRecSource">Recording source</label>
+          <select id="selRecSource" name="recSource" class="rec-source-select" title="Recording audio source">
+            <option value="mic">Mic</option>
+            <option value="tab">Tab</option>
+          </select>
           <button id="btnRecord" type="button">
             <span class="rec-dot" aria-hidden="true"></span>
-            <span id="btnRecordLabel">Record Clip</span>
+            <span id="btnRecordLabel">Record</span>
           </button>
           <span id="recTimer" class="rec-timer mono hidden" aria-live="polite">00:00.0</span>
+          <button id="btnRecDiscard" type="button" class="btn-ghost btn-danger hidden" title="Abort recording and clear buffer">Clear</button>
           <button id="btnMic" type="button">Live Mic</button>
           <button id="btnTabAudio" type="button">Tab Audio</button>
+          <button id="btnMonitor" type="button" class="hidden" aria-pressed="false" title="Hear captured audio through speakers">Hear Audio</button>
         </div>
 
         <form id="urlForm" class="url-form" autocomplete="off">
@@ -80,7 +90,7 @@
             spellcheck="false"
             placeholder="YouTube, SoundCloud, Bandcamp, Vimeo, direct audio, Spotify link, or song title…"
           />
-          <label class="check-label">
+          <label class="check-label check-rights">
             <input id="chkRights" type="checkbox" name="confirm_rights" />
             <span>Rights confirmed</span>
           </label>
@@ -98,10 +108,26 @@
             <span>yt-dlp</span>
           </span>
           <span class="tool-sep" aria-hidden="true"></span>
-          <span class="tool-item" id="stUrlMode" title="URL import flag (--allow-ytdlp)">
+          <span class="tool-item" id="stUrlMode" title="URL import availability">
             <span class="status-dot" aria-hidden="true"></span>
-            <span id="stUrlModeLabel">url: off</span>
+            <span id="stUrlModeLabel">url: --</span>
           </span>
+        </div>
+      </div>
+
+      <p class="rights-note">Only import audio you own or have permission to analyze. For streaming tabs (e.g. Spotify), click <strong>Tab Audio</strong> or record with source set to <strong>Tab</strong>.</p>
+
+      <div id="recBar" class="rec-bar hidden" role="region" aria-label="Recorded clip">
+        <audio id="recPreviewAudio" preload="metadata" class="hidden"></audio>
+        <div class="rec-bar-info">
+          <span class="rec-bar-dot" aria-hidden="true"></span>
+          <span id="recBarSummary" class="mono">Recorded clip · 00:00.0</span>
+        </div>
+        <div class="rec-bar-actions">
+          <button id="btnRecPlay" type="button">Play Preview</button>
+          <button id="btnRecAnalyze" type="button" class="btn-primary">Analyze</button>
+          <a id="linkRecDownload" class="btn-link" download="recording.wav">Download WAV</a>
+          <button id="btnRecClear" type="button" class="btn-danger">Clear</button>
         </div>
       </div>
 
@@ -233,6 +259,40 @@
           <div id="activeNotes" class="active-notes mono" aria-live="off"></div>
         </section>
       </div>
+
+      <section id="livePanel" class="panel live-panel" aria-label="Live transcription">
+        <div class="live-head">
+          <div class="live-title-wrap">
+            <h2>Live Transcription</h2>
+            <span id="liveStatusMeta" class="meta mono">Idle</span>
+          </div>
+          <div class="live-controls">
+            <button id="btnLiveTranscribe" type="button" class="is-active" aria-pressed="true">Live Transcribe</button>
+            <button id="btnLiveSendScore" type="button" disabled title="Record a clip to generate full score and tab">Send to Score</button>
+            <button id="btnLiveClear" type="button" class="btn-ghost">Clear</button>
+          </div>
+        </div>
+
+        <div class="live-readout-row">
+          <div id="livePitchNote" class="live-pitch-note mono" aria-live="off">--</div>
+          <div class="live-readout-detail">
+            <div id="livePitchMeta" class="live-pitch-meta mono">Start Live Mic, Tab Audio, or Record to detect pitch in real time</div>
+            <div class="live-cents-wrap" aria-hidden="true">
+              <span class="mono live-cents-bound">-50c</span>
+              <div class="live-cents-track">
+                <div class="live-cents-center"></div>
+                <div id="liveCentsNeedle" class="live-cents-needle hidden"></div>
+              </div>
+              <span class="mono live-cents-bound">+50c</span>
+            </div>
+          </div>
+          <span id="liveSendHint" class="live-send-hint">Record a clip to send to Score &amp; Tab</span>
+        </div>
+
+        <div id="liveTranscriptStrip" class="live-transcript-strip mono" role="log" aria-live="polite" aria-label="Detected live notes">
+          <span id="liveStripEmpty" class="live-strip-empty">Detected notes appear here in real time (latest 40)</span>
+        </div>
+      </section>
 
       <section class="score-desk" id="scoreDesk" aria-label="Sheet music and tablature">
         <div class="score-head">

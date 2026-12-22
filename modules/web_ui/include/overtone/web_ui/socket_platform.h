@@ -47,7 +47,12 @@ SocketHandle AcceptClient(SocketHandle listen_sock, int timeout_ms);
 void CloseSocket(SocketHandle sock);
 bool SendAll(SocketHandle sock, const char* data, std::size_t len);
 int RecvSome(SocketHandle sock, char* buf, std::size_t cap, int timeout_ms);
+// Returns bytes read (>0), 0 on EOF, or -1 on timeout/error.
+// Sets *out_timed_out to true when -1 was caused by a timeout.
+int RecvSomeEx(SocketHandle sock, char* buf, std::size_t cap, int timeout_ms,
+               bool* out_timed_out);
 void SetSocketSendTimeout(SocketHandle sock, int timeout_ms);
+void SetSocketRecvTimeout(SocketHandle sock, int timeout_ms);
 
 }  // namespace overtone::web_ui
 

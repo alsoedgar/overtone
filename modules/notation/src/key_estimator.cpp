@@ -1,6 +1,6 @@
-#include "mna/notation/key_estimator.h"
+#include "overtone/notation/key_estimator.h"
 
-#include "mna/core/dsp.h"
+#include "overtone/core/dsp.h"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +8,7 @@
 #include <limits>
 #include <numeric>
 
-namespace mna::notation {
+namespace overtone::notation {
 namespace {
 
 // Krumhansl-Kessler (1990) probe-tone profiles rooted at C.
@@ -48,9 +48,9 @@ double PearsonCorrelationRotated(const std::array<double, 12>& profile,
   return denom > 1e-12 ? (cov / denom) : 0.0;
 }
 
-mna::core::KeySignature ScoreChromaProfile(
+overtone::core::KeySignature ScoreChromaProfile(
     const std::array<double, 12>& chroma) {
-  mna::core::KeySignature best;
+  overtone::core::KeySignature best;
   const double total = std::accumulate(chroma.begin(), chroma.end(), 0.0);
   if (total <= 1e-12) return best;
 
@@ -80,22 +80,22 @@ mna::core::KeySignature ScoreChromaProfile(
 
 }  // namespace
 
-mna::core::KeySignature EstimateKey(
-    const std::vector<mna::core::NoteEvent>& notes) {
+overtone::core::KeySignature EstimateKey(
+    const std::vector<overtone::core::NoteEvent>& notes) {
   std::array<double, 12> chroma{};
   for (const auto& note : notes) {
     const double weight =
         std::max(0.0, note.duration_sec()) *
         static_cast<double>(std::max(0.0f, note.velocity));
     if (weight <= 0.0) continue;
-    const int pc = mna::core::MidiToPitchClass(note.midi_pitch);
+    const int pc = overtone::core::MidiToPitchClass(note.midi_pitch);
     chroma[static_cast<std::size_t>(pc)] += weight;
   }
   return ScoreChromaProfile(chroma);
 }
 
-mna::core::KeySignature EstimateKeyFromAudio(
-    const mna::core::AudioBuffer& audio) {
+overtone::core::KeySignature EstimateKeyFromAudio(
+    const overtone::core::AudioBuffer& audio) {
   if (audio.empty() || audio.sample_rate <= 0) return {};
 
   constexpr int kFftSize = 4096;
@@ -106,8 +106,8 @@ mna::core::KeySignature EstimateKeyFromAudio(
   constexpr int kMaxMidi = 95;
   constexpr int kNumMidi = kMaxMidi - kMinMidi + 1;
 
-  const mna::core::Spectrogram spec =
-      mna::core::Stft(audio, kFftSize, kHopSize, mna::core::WindowType::kHann);
+  const overtone::core::Spectrogram spec =
+      overtone::core::Stft(audio, kFftSize, kHopSize, overtone::core::WindowType::kHann);
   std::array<double, 12> chroma{};
 
   // Average magnitude per MIDI semitone before octave folding so upper octaves
@@ -118,7 +118,7 @@ mna::core::KeySignature EstimateKeyFromAudio(
   for (int b = 1; b < spec.num_bins; ++b) {
     const double hz = spec.BinToHz(b);
     if (hz < kMinHz || hz > kMaxHz) continue;
-    const double midi_f = mna::core::HzToMidi(hz);
+    const double midi_f = overtone::core::HzToMidi(hz);
     const int midi = static_cast<int>(std::llround(midi_f));
     if (midi < kMinMidi || midi > kMaxMidi) continue;
     const double detune = midi_f - static_cast<double>(midi);
@@ -137,11 +137,11 @@ mna::core::KeySignature EstimateKeyFromAudio(
     if (midi_counts[static_cast<std::size_t>(i)] == 0) continue;
     const double avg = midi_energy[static_cast<std::size_t>(i)] /
                        static_cast<double>(midi_counts[static_cast<std::size_t>(i)]);
-    const int pc = mna::core::MidiToPitchClass(kMinMidi + i);
+    const int pc = overtone::core::MidiToPitchClass(kMinMidi + i);
     chroma[static_cast<std::size_t>(pc)] += avg;
   }
 
   return ScoreChromaProfile(chroma);
 }
 
-}  // namespace mna::notation
+}  // namespace overtone::notation

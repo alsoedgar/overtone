@@ -1,8 +1,8 @@
-# `mna_ml` — Pure C++20 Tensor & Neural Network Library
+# `ovt_ml` — Pure C++20 Tensor & Neural Network Library
 
-Zero-dependency C++20 CPU tensor, layer, loss, optimizer, and weight serialization library for `musicnoteai`.
+Zero-dependency C++20 CPU tensor, layer, loss, optimizer, and weight serialization library for `overtone`.
 
-## Components (`namespace mna::ml`)
+## Components (`namespace overtone::ml`)
 
 - **`tensor.h`**: Contiguous 4D NCHW `Tensor` (`data` and paired `grad` buffers) and named `Parameter`.
 - **`layers.h`**:
@@ -15,7 +15,7 @@ Zero-dependency C++20 CPU tensor, layer, loss, optimizer, and weight serializati
   - Parameterized layers expose `std::vector<Parameter*> Parameters()`.
 - **`losses.h`**: `MseLoss`, `L1Loss`, `BinaryCrossEntropyLoss`, and numerically stable `BinaryCrossEntropyWithLogitsLoss`.
 - **`optimizer.h`**: `AdamOptimizer` with `AdamConfig`, global L2 gradient clipping, bias correction, and decoupled weight decay (AdamW).
-- **`serialization.h`**: `SaveWeights` / `LoadWeights` using the little-endian `MNAMLW01` binary format with magic, version, count, name, and NCHW shape validation.
+- **`serialization.h`**: `SaveWeights` / `LoadWeights` using the little-endian `OVTMLW01` binary format with magic, version, count, name, and NCHW shape validation.
 
 ## Gradient Convention
 

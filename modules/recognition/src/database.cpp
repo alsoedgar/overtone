@@ -1,4 +1,4 @@
-#include "mna/recognition/database.h"
+#include "overtone/recognition/database.h"
 
 #include <algorithm>
 #include <array>
@@ -9,10 +9,10 @@
 #include <stdexcept>
 #include <utility>
 
-namespace mna::recognition {
+namespace overtone::recognition {
 namespace {
 
-constexpr std::array<char, 8> kDbMagic = {'M', 'N', 'A', 'F',
+constexpr std::array<char, 8> kDbMagic = {'O', 'V', 'T', 'F',
                                           'P', 'D', 'B', '1'};
 constexpr std::uint32_t kDbVersion = 1u;
 constexpr std::uint32_t kFnvOffsetBasis = 2166136261u;
@@ -105,7 +105,7 @@ FingerprintDatabase::FingerprintDatabase(FingerprintConfig config)
 }
 
 std::uint32_t FingerprintDatabase::AddTrack(
-    const std::string& title, const mna::core::AudioBuffer& audio) {
+    const std::string& title, const overtone::core::AudioBuffer& audio) {
   return AddTrackHashes(title, GenerateFingerprints(audio, config_));
 }
 
@@ -124,7 +124,7 @@ std::uint32_t FingerprintDatabase::AddTrackHashes(
 }
 
 std::vector<MatchResult> FingerprintDatabase::Match(
-    const mna::core::AudioBuffer& query, std::size_t max_results) const {
+    const overtone::core::AudioBuffer& query, std::size_t max_results) const {
   if (max_results == 0 || tracks_.empty() || query.empty()) {
     return {};
   }
@@ -391,4 +391,4 @@ void FingerprintDatabase::Load(const std::string& path) {
   num_hashes_ = static_cast<std::size_t>(actual_postings);
 }
 
-}  // namespace mna::recognition
+}  // namespace overtone::recognition

@@ -1,11 +1,11 @@
-#include "mna/separation/onnx_demucs_separator.h"
+#include "overtone/separation/onnx_demucs_separator.h"
 
 #include <cmath>
 #include <stdexcept>
 #include <utility>
 
-#ifdef MNA_USE_ONNXRUNTIME
-#include "mna/core/dsp.h"
+#ifdef OVT_USE_ONNXRUNTIME
+#include "overtone/core/dsp.h"
 
 #include <onnxruntime_cxx_api.h>
 
@@ -16,11 +16,11 @@
 #include <vector>
 #endif
 
-namespace mna::separation {
+namespace overtone::separation {
 
 struct OnnxDemucsSeparator::Impl {
-#ifdef MNA_USE_ONNXRUNTIME
-  Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "mna_demucs"};
+#ifdef OVT_USE_ONNXRUNTIME
+  Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "ovt_demucs"};
   Ort::SessionOptions session_options;
   Ort::Session session;
   std::vector<std::string> input_names;
@@ -86,7 +86,7 @@ OnnxDemucsSeparator& OnnxDemucsSeparator::operator=(
 }
 
 bool OnnxDemucsSeparator::IsAvailable() {
-#ifdef MNA_USE_ONNXRUNTIME
+#ifdef OVT_USE_ONNXRUNTIME
   return true;
 #else
   return false;
@@ -95,9 +95,9 @@ bool OnnxDemucsSeparator::IsAvailable() {
 
 std::string OnnxDemucsSeparator::Name() const { return "HTDemucs-ONNX"; }
 
-mna::core::StemSet OnnxDemucsSeparator::Separate(
-    const mna::core::AudioBuffer& mix) const {
-#ifdef MNA_USE_ONNXRUNTIME
+overtone::core::StemSet OnnxDemucsSeparator::Separate(
+    const overtone::core::AudioBuffer& mix) const {
+#ifdef OVT_USE_ONNXRUNTIME
   if (model_path_.empty()) {
     throw std::runtime_error("OnnxDemucsSeparator requires a valid model path");
   }
@@ -110,12 +110,12 @@ mna::core::StemSet OnnxDemucsSeparator::Separate(
 
   // HTDemucs expects stereo audio at config_.sample_rate (default 44.1 kHz).
   // Models exported via demucs-onnx externalize complex STFT/ISTFT so C++ code
-  // computes forward/inverse transforms using mna::core::Stft/Istft (4096-pt,
+  // computes forward/inverse transforms using overtone::core::Stft/Istft (4096-pt,
   // hop 1024, Hann window) and passes:
   //   - time input: [1, 2, segment_samples]
   //   - freq input: [1, 4, num_bins - 1, num_frames] (real/imag per L/R)
   // returning stems in Demucs order: [drums, bass, other, vocals].
-  mna::core::StemSet stems;
+  overtone::core::StemSet stems;
   if (mix.empty()) {
     stems.vocals.sample_rate = mix.sample_rate;
     stems.bass.sample_rate = mix.sample_rate;
@@ -124,10 +124,10 @@ mna::core::StemSet OnnxDemucsSeparator::Separate(
     return stems;
   }
 
-  const mna::core::AudioBuffer working =
+  const overtone::core::AudioBuffer working =
       (mix.sample_rate == config_.sample_rate)
           ? mix
-          : mna::core::ResampleAudio(mix, config_.sample_rate);
+          : overtone::core::ResampleAudio(mix, config_.sample_rate);
   const std::size_t in_frames = working.num_frames();
   const std::size_t seg_len = static_cast<std::size_t>(config_.segment_samples);
   const std::size_t step = std::max<std::size_t>(
@@ -163,11 +163,11 @@ mna::core::StemSet OnnxDemucsSeparator::Separate(
 
   // Placeholder execution check for the first chunk's externalized STFT shape.
   for (std::size_t start = 0; start < in_frames; start += step) {
-    mna::core::AudioBuffer seg_l;
+    overtone::core::AudioBuffer seg_l;
     seg_l.sample_rate = config_.sample_rate;
     seg_l.channels = 1;
     seg_l.samples.resize(seg_len, 0.0f);
-    mna::core::AudioBuffer seg_r = seg_l;
+    overtone::core::AudioBuffer seg_r = seg_l;
     for (std::size_t i = 0; i < seg_len; ++i) {
       const float l = stereo_at(start + i, 0);
       const float r = stereo_at(start + i, 1);
@@ -177,10 +177,10 @@ mna::core::StemSet OnnxDemucsSeparator::Separate(
       time_input[seg_len + i] = r;
     }
 
-    const mna::core::Spectrogram spec_l =
-        mna::core::Stft(seg_l, 4096, 1024, mna::core::WindowType::kHann);
-    const mna::core::Spectrogram spec_r =
-        mna::core::Stft(seg_r, 4096, 1024, mna::core::WindowType::kHann);
+    const overtone::core::Spectrogram spec_l =
+        overtone::core::Stft(seg_l, 4096, 1024, overtone::core::WindowType::kHann);
+    const overtone::core::Spectrogram spec_r =
+        overtone::core::Stft(seg_r, 4096, 1024, overtone::core::WindowType::kHann);
     const std::size_t num_frames = static_cast<std::size_t>(spec_l.num_frames);
     std::vector<float> freq_input(
         4 * static_cast<std::size_t>(expected_bins) * num_frames, 0.0f);
@@ -229,9 +229,9 @@ mna::core::StemSet OnnxDemucsSeparator::Separate(
   (void)mix;
   throw std::runtime_error(
       "OnnxDemucsSeparator is disabled in this build. Rebuild with "
-      "-DMUSICNOTEAI_USE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=<path> and supply "
+      "-DOVERTONE_USE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=<path> and supply "
       "an HTDemucs model exported via demucs-onnx.");
 #endif
 }
 
-}  // namespace mna::separation
+}  // namespace overtone::separation

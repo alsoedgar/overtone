@@ -1,23 +1,23 @@
-#ifndef MNA_UNET_SEPARATOR_DATASET_H_
-#define MNA_UNET_SEPARATOR_DATASET_H_
+#ifndef OVT_UNET_SEPARATOR_DATASET_H_
+#define OVT_UNET_SEPARATOR_DATASET_H_
 
-#include "mna/core/types.h"
-#include "mna/ml/tensor.h"
-#include "mna/unet_separator/spectral_unet.h"
+#include "overtone/core/types.h"
+#include "overtone/ml/tensor.h"
+#include "overtone/unet_separator/spectral_unet.h"
 
 #include <cstdint>
 #include <vector>
 
-namespace mna::unet_separator {
+namespace overtone::unet_separator {
 
 struct SyntheticClip {
-  mna::core::AudioBuffer mix;
-  mna::core::StemSet stems;
+  overtone::core::AudioBuffer mix;
+  overtone::core::StemSet stems;
 };
 
 struct SpectralPatchSample {
-  mna::ml::Tensor input;   // [1, 1, freq_bins, patch_frames]
-  mna::ml::Tensor target;  // [1, 4, freq_bins, patch_frames] ideal ratio masks
+  overtone::ml::Tensor input;   // [1, 1, freq_bins, patch_frames]
+  overtone::ml::Tensor target;  // [1, 4, freq_bins, patch_frames] ideal ratio masks
 };
 
 // Generates a deterministic synthetic 4-stem clip where mix == sum(stems):
@@ -34,6 +34,6 @@ std::vector<SpectralPatchSample> ExtractPatchesFromClips(
     const std::vector<SyntheticClip>& clips, const UNetConfig& config,
     const BandMapping& mapping, int stride_frames = 0);
 
-}  // namespace mna::unet_separator
+}  // namespace overtone::unet_separator
 
-#endif  // MNA_UNET_SEPARATOR_DATASET_H_
+#endif  // OVT_UNET_SEPARATOR_DATASET_H_

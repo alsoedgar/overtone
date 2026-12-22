@@ -1,8 +1,8 @@
 #include "dataset.h"
-#include "mna/ml/losses.h"
-#include "mna/ml/optimizer.h"
-#include "mna/test/check.h"
-#include "mna/unet_separator/spectral_unet.h"
+#include "overtone/ml/losses.h"
+#include "overtone/ml/optimizer.h"
+#include "overtone/test/check.h"
+#include "overtone/unet_separator/spectral_unet.h"
 
 #include <cmath>
 #include <cstddef>
@@ -12,28 +12,28 @@
 
 namespace {
 
-using mna::core::AudioBuffer;
-using mna::core::StemSet;
-using mna::ml::AdamConfig;
-using mna::ml::AdamOptimizer;
-using mna::ml::MseLoss;
-using mna::ml::Parameter;
-using mna::ml::Tensor;
-using mna::unet_separator::BandMapping;
-using mna::unet_separator::BuildBandMapping;
-using mna::unet_separator::EvaluateSdrDb;
-using mna::unet_separator::ExtractPatchesFromClips;
-using mna::unet_separator::GenerateSyntheticClip;
-using mna::unet_separator::kNumStems;
-using mna::unet_separator::kStemBass;
-using mna::unet_separator::kStemDrums;
-using mna::unet_separator::kStemOther;
-using mna::unet_separator::kStemVocals;
-using mna::unet_separator::SpectralPatchSample;
-using mna::unet_separator::SpectralUNet;
-using mna::unet_separator::SyntheticClip;
-using mna::unet_separator::UNetConfig;
-using mna::unet_separator::UNetSeparator;
+using overtone::core::AudioBuffer;
+using overtone::core::StemSet;
+using overtone::ml::AdamConfig;
+using overtone::ml::AdamOptimizer;
+using overtone::ml::MseLoss;
+using overtone::ml::Parameter;
+using overtone::ml::Tensor;
+using overtone::unet_separator::BandMapping;
+using overtone::unet_separator::BuildBandMapping;
+using overtone::unet_separator::EvaluateSdrDb;
+using overtone::unet_separator::ExtractPatchesFromClips;
+using overtone::unet_separator::GenerateSyntheticClip;
+using overtone::unet_separator::kNumStems;
+using overtone::unet_separator::kStemBass;
+using overtone::unet_separator::kStemDrums;
+using overtone::unet_separator::kStemOther;
+using overtone::unet_separator::kStemVocals;
+using overtone::unet_separator::SpectralPatchSample;
+using overtone::unet_separator::SpectralUNet;
+using overtone::unet_separator::SyntheticClip;
+using overtone::unet_separator::UNetConfig;
+using overtone::unet_separator::UNetSeparator;
 
 double GradL2Norm(const Tensor& t) {
   double sum = 0.0;
@@ -67,7 +67,7 @@ struct TempFileGuard {
 
 }  // namespace
 
-MNA_TEST(unet_shapes_and_finite_nonzero_gradients) {
+OVT_TEST(unet_shapes_and_finite_nonzero_gradients) {
   SpectralUNet model(123, 0.1f);
   Tensor input(2, 1, 16, 8);
   std::mt19937 rng(456);
@@ -75,13 +75,13 @@ MNA_TEST(unet_shapes_and_finite_nonzero_gradients) {
   for (float& v : input.data) v = dist(rng);
 
   const Tensor pred = model.Forward(input);
-  MNA_EXPECT_EQ(pred.n, 2);
-  MNA_EXPECT_EQ(pred.c, kNumStems);
-  MNA_EXPECT_EQ(pred.h, 16);
-  MNA_EXPECT_EQ(pred.w, 8);
+  OVT_EXPECT_EQ(pred.n, 2);
+  OVT_EXPECT_EQ(pred.c, kNumStems);
+  OVT_EXPECT_EQ(pred.h, 16);
+  OVT_EXPECT_EQ(pred.w, 8);
   for (float v : pred.data) {
-    MNA_EXPECT_TRUE(std::isfinite(v));
-    MNA_EXPECT_TRUE(v > 0.0f && v < 1.0f);
+    OVT_EXPECT_TRUE(std::isfinite(v));
+    OVT_EXPECT_TRUE(v > 0.0f && v < 1.0f);
   }
 
   Tensor target(2, kNumStems, 16, 8);
@@ -90,15 +90,15 @@ MNA_TEST(unet_shapes_and_finite_nonzero_gradients) {
   model.ZeroGrad();
   Tensor d_pred;
   const float loss = MseLoss(pred, target, d_pred);
-  MNA_EXPECT_TRUE(std::isfinite(loss) && loss > 0.0f);
+  OVT_EXPECT_TRUE(std::isfinite(loss) && loss > 0.0f);
 
   const Tensor d_in = model.Backward(d_pred);
-  MNA_EXPECT_TRUE(d_in.HasSameShape(input));
-  MNA_EXPECT_TRUE(AllFinite(d_in.data));
+  OVT_EXPECT_TRUE(d_in.HasSameShape(input));
+  OVT_EXPECT_TRUE(AllFinite(d_in.data));
 
   for (const Parameter* p : model.Parameters()) {
-    MNA_EXPECT_TRUE(AllFinite(p->value.grad));
-    MNA_EXPECT_TRUE(GradL2Norm(p->value) > 0.0);
+    OVT_EXPECT_TRUE(AllFinite(p->value.grad));
+    OVT_EXPECT_TRUE(GradL2Norm(p->value) > 0.0);
   }
 
   // Spot-check analytical gradient against central finite differences across
@@ -121,13 +121,13 @@ MNA_TEST(unet_shapes_and_finite_nonzero_gradients) {
     const double numerical = (fp - fm) / (2.0 * static_cast<double>(eps));
     const double tol = std::max(5e-4, 5e-2 * std::max(std::abs(analytical),
                                                       std::abs(numerical)));
-    MNA_EXPECT_NEAR(analytical, numerical, tol);
+    OVT_EXPECT_NEAR(analytical, numerical, tol);
   }
 }
 
-MNA_TEST(unet_weight_save_load_roundtrip) {
+OVT_TEST(unet_weight_save_load_roundtrip) {
   const std::filesystem::path tmp_path =
-      std::filesystem::temp_directory_path() / "mna_unet_roundtrip_test.mnamlw";
+      std::filesystem::temp_directory_path() / "ovt_unet_roundtrip_test.ovtmlw";
   TempFileGuard guard{tmp_path};
 
   SpectralUNet src(77, 0.1f);
@@ -142,13 +142,13 @@ MNA_TEST(unet_weight_save_load_roundtrip) {
   dst.LoadWeights(tmp_path.string());
   const Tensor actual = dst.Forward(input);
 
-  MNA_EXPECT_TRUE(actual.HasSameShape(expected));
+  OVT_EXPECT_TRUE(actual.HasSameShape(expected));
   for (std::size_t i = 0; i < expected.size(); ++i) {
-    MNA_EXPECT_NEAR(actual.data[i], expected.data[i], 0.0);
+    OVT_EXPECT_NEAR(actual.data[i], expected.data[i], 0.0);
   }
 }
 
-MNA_TEST(unet_short_training_decreases_loss_and_lifts_val_accuracy) {
+OVT_TEST(unet_short_training_decreases_loss_and_lifts_val_accuracy) {
   const UNetConfig config;
   const BandMapping mapping = BuildBandMapping(config);
   const std::vector<SyntheticClip> train_clips = {
@@ -164,8 +164,8 @@ MNA_TEST(unet_short_training_decreases_loss_and_lifts_val_accuracy) {
       ExtractPatchesFromClips(train_clips, config, mapping, config.patch_frames);
   const std::vector<SpectralPatchSample> val_patches =
       ExtractPatchesFromClips(val_clips, config, mapping, config.patch_frames);
-  MNA_EXPECT_TRUE(train_patches.size() >= 6);
-  MNA_EXPECT_TRUE(val_patches.size() >= 2);
+  OVT_EXPECT_TRUE(train_patches.size() >= 6);
+  OVT_EXPECT_TRUE(val_patches.size() >= 2);
 
   SpectralUNet model(42, config.leaky_alpha);
   auto eval_loss_and_acc = [&](const std::vector<SpectralPatchSample>& set) {
@@ -216,12 +216,12 @@ MNA_TEST(unet_short_training_decreases_loss_and_lifts_val_accuracy) {
   const auto after_train = eval_loss_and_acc(train_patches);
   const auto after_val = eval_loss_and_acc(val_patches);
 
-  MNA_EXPECT_TRUE(after_train.first < before_train.first);
-  MNA_EXPECT_TRUE(after_val.first < before_val.first);
-  MNA_EXPECT_TRUE(after_val.second > before_val.second);
+  OVT_EXPECT_TRUE(after_train.first < before_train.first);
+  OVT_EXPECT_TRUE(after_val.first < before_val.first);
+  OVT_EXPECT_TRUE(after_val.second > before_val.second);
 }
 
-MNA_TEST(unet_separator_partition_of_unity_and_trained_sdr_gain) {
+OVT_TEST(unet_separator_partition_of_unity_and_trained_sdr_gain) {
   const UNetConfig config;
   const SyntheticClip test_clip =
       GenerateSyntheticClip(250001, config.sample_rate, 1.4);
@@ -231,19 +231,19 @@ MNA_TEST(unet_separator_partition_of_unity_and_trained_sdr_gain) {
   const StemSet untrained_stems = untrained_sep.Separate(test_clip.mix);
   const double untrained_sdr = MeanSdrDb(test_clip.stems, untrained_stems);
 
-  MNA_EXPECT_TRUE(std::filesystem::exists(MNA_UNET_MODEL_PATH));
-  const UNetSeparator trained_sep(MNA_UNET_MODEL_PATH, config);
+  OVT_EXPECT_TRUE(std::filesystem::exists(OVT_UNET_MODEL_PATH));
+  const UNetSeparator trained_sep(OVT_UNET_MODEL_PATH, config);
   const StemSet stems = trained_sep.Separate(test_clip.mix);
 
   const std::size_t n = test_clip.mix.num_frames();
-  MNA_EXPECT_EQ(stems.vocals.num_frames(), n);
-  MNA_EXPECT_EQ(stems.bass.num_frames(), n);
-  MNA_EXPECT_EQ(stems.drums.num_frames(), n);
-  MNA_EXPECT_EQ(stems.other.num_frames(), n);
-  MNA_EXPECT_EQ(stems.vocals.sample_rate, test_clip.mix.sample_rate);
-  MNA_EXPECT_EQ(stems.bass.sample_rate, test_clip.mix.sample_rate);
-  MNA_EXPECT_EQ(stems.drums.sample_rate, test_clip.mix.sample_rate);
-  MNA_EXPECT_EQ(stems.other.sample_rate, test_clip.mix.sample_rate);
+  OVT_EXPECT_EQ(stems.vocals.num_frames(), n);
+  OVT_EXPECT_EQ(stems.bass.num_frames(), n);
+  OVT_EXPECT_EQ(stems.drums.num_frames(), n);
+  OVT_EXPECT_EQ(stems.other.num_frames(), n);
+  OVT_EXPECT_EQ(stems.vocals.sample_rate, test_clip.mix.sample_rate);
+  OVT_EXPECT_EQ(stems.bass.sample_rate, test_clip.mix.sample_rate);
+  OVT_EXPECT_EQ(stems.drums.sample_rate, test_clip.mix.sample_rate);
+  OVT_EXPECT_EQ(stems.other.sample_rate, test_clip.mix.sample_rate);
 
   // Partition-of-unity sum reconstructs the mixture cleanly.
   AudioBuffer sum;
@@ -255,10 +255,10 @@ MNA_TEST(unet_separator_partition_of_unity_and_trained_sdr_gain) {
                      stems.drums.samples[i] + stems.other.samples[i];
   }
   const double recon_sdr = EvaluateSdrDb(test_clip.mix, sum);
-  MNA_EXPECT_TRUE(recon_sdr > 40.0);
+  OVT_EXPECT_TRUE(recon_sdr > 40.0);
 
   const double trained_sdr = MeanSdrDb(test_clip.stems, stems);
-  MNA_EXPECT_TRUE(trained_sdr > untrained_sdr + 2.0);
+  OVT_EXPECT_TRUE(trained_sdr > untrained_sdr + 2.0);
 }
 
-MNA_MAIN()
+OVT_MAIN()

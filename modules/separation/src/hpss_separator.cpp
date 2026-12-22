@@ -1,6 +1,6 @@
-#include "mna/separation/hpss_separator.h"
+#include "overtone/separation/hpss_separator.h"
 
-#include "mna/core/dsp.h"
+#include "overtone/core/dsp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace mna::separation {
+namespace overtone::separation {
 namespace {
 
 constexpr double kWienerEpsilon = 1e-30;
@@ -19,14 +19,14 @@ constexpr float kMidSidePowerEpsilon = 1e-24f;
 constexpr float kVocalLowMinFadeHz = 100.0f;
 constexpr float kVocalHighMaxFadeHz = 400.0f;
 
-using mna::core::AudioBuffer;
-using mna::core::ComputeMedian;
-using mna::core::IsPowerOfTwo;
-using mna::core::Istft;
-using mna::core::Spectrogram;
-using mna::core::StemSet;
-using mna::core::Stft;
-using mna::core::WindowType;
+using overtone::core::AudioBuffer;
+using overtone::core::ComputeMedian;
+using overtone::core::IsPowerOfTwo;
+using overtone::core::Istft;
+using overtone::core::Spectrogram;
+using overtone::core::StemSet;
+using overtone::core::Stft;
+using overtone::core::WindowType;
 
 struct HpssAnalysis {
   std::vector<Spectrogram> specs;
@@ -386,4 +386,4 @@ StemSet HpssSeparator::Separate(const AudioBuffer& mix) const {
   return stems;
 }
 
-}  // namespace mna::separation
+}  // namespace overtone::separation

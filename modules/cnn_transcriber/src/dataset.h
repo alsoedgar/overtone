@@ -1,14 +1,14 @@
-#ifndef MNA_CNN_TRANSCRIBER_DATASET_H_
-#define MNA_CNN_TRANSCRIBER_DATASET_H_
+#ifndef OVT_CNN_TRANSCRIBER_DATASET_H_
+#define OVT_CNN_TRANSCRIBER_DATASET_H_
 
-#include "mna/cnn_transcriber/cqt_cnn.h"
-#include "mna/core/types.h"
-#include "mna/spectral/cqt.h"
+#include "overtone/cnn_transcriber/cqt_cnn.h"
+#include "overtone/core/types.h"
+#include "overtone/spectral/cqt.h"
 
 #include <cstdint>
 #include <vector>
 
-namespace mna::cnn_transcriber {
+namespace overtone::cnn_transcriber {
 
 struct DatasetNote {
   double start_sec = 0.0;
@@ -32,7 +32,7 @@ struct DatasetSpec {
 };
 
 std::vector<DatasetClip> GenerateSyntheticDataset(
-    const CqtCnnConfig& config, const mna::spectral::CqtKernelBank& bank,
+    const CqtCnnConfig& config, const overtone::spectral::CqtKernelBank& bank,
     const DatasetSpec& spec);
 
 // Evaluates frame-level and onset-level metrics at fixed probability thresholds
@@ -57,6 +57,6 @@ EvalMetrics EvaluateDataset(CqtPitchOnsetCnn& model,
                             float frame_pos_weight = 1.0f,
                             float onset_pos_weight = 1.0f);
 
-}  // namespace mna::cnn_transcriber
+}  // namespace overtone::cnn_transcriber
 
-#endif  // MNA_CNN_TRANSCRIBER_DATASET_H_
+#endif  // OVT_CNN_TRANSCRIBER_DATASET_H_

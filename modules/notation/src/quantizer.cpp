@@ -1,10 +1,10 @@
-#include "mna/notation/quantizer.h"
+#include "overtone/notation/quantizer.h"
 
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
-namespace mna::notation {
+namespace overtone::notation {
 namespace {
 
 double SecToBeat(double time_sec, const std::vector<double>& beats_sec,
@@ -30,9 +30,9 @@ double SecToBeat(double time_sec, const std::vector<double>& beats_sec,
 }  // namespace
 
 QuantizedScore QuantizeNotes(
-    const std::vector<mna::core::NoteEvent>& notes,
-    const mna::core::BeatGrid& grid,
-    const mna::core::KeySignature& key,
+    const std::vector<overtone::core::NoteEvent>& notes,
+    const overtone::core::BeatGrid& grid,
+    const overtone::core::KeySignature& key,
     const QuantizeConfig& config) {
   QuantizedScore score;
   score.key = key;
@@ -131,4 +131,4 @@ QuantizedScore QuantizeNotes(
   return score;
 }
 
-}  // namespace mna::notation
+}  // namespace overtone::notation

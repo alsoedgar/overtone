@@ -1,4 +1,4 @@
-#include "mna/core/wav.h"
+#include "overtone/core/wav.h"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace mna::core {
+namespace overtone::core {
 namespace {
 
 uint16_t ReadU16Le(const uint8_t* p) {
@@ -232,4 +232,4 @@ void WriteWavFloat32(const std::string& path, const AudioBuffer& audio) {
   }
 }
 
-}  // namespace mna::core
+}  // namespace overtone::core

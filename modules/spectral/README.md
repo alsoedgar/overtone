@@ -1,10 +1,10 @@
-# mna_spectral
+# ovt_spectral
 
-Musical frequency analysis library in pure C++20 built on top of `mna::core::FftInPlace` and `mna::core::Stft`.
+Musical frequency analysis library in pure C++20 built on top of `overtone::core::FftInPlace` and `overtone::core::Stft`.
 
 ## Components
 
-### Octave-Decimated Constant-Q Transform (`mna/spectral/cqt.h`)
+### Octave-Decimated Constant-Q Transform (`overtone/spectral/cqt.h`)
 
 Uses sparse spectral kernels (Brown 1991; Brown & Puckette 1992) combined with a single top-octave template and recursive 2× anti-aliased octave decimation (Schörkhuber & Klapuri 2010).
 
@@ -19,7 +19,7 @@ Uses sparse spectral kernels (Brown 1991; Brown & Puckette 1992) combined with a
 - **Anti-aliased decimation**:
   A 129-tap zero-phase Blackman-Harris windowed-sinc low-pass FIR filter (cutoff $0.225$ cycles/sample) decimates by $2\times$ per octave. Bins between the decimator passband limit ($0.40 f_s$) and Nyquist guard ($0.49 f_s$) are evaluated directly at octave 0; bins above the guard yield zero.
 
-#### Public API (`namespace mna::spectral`)
+#### Public API (`namespace overtone::spectral`)
 
 - `CqtConfig`: `sample_rate` (22050), `hop_size` (256), `min_midi` (21), `num_semitones` (88), `bins_per_semitone` (3), `sparsity_threshold` (0.005f), `window_type` (`kHann`).
 - `CqtSpectrogram`: row-major `[frame * num_bins + bin]` magnitude matrix with `frequencies_hz`, `mag(frame, bin)`, `FrameToSec(frame)`, `BinToMidi(bin)`, and `BinToHz(bin)`.
@@ -27,7 +27,7 @@ Uses sparse spectral kernels (Brown 1991; Brown & Puckette 1992) combined with a
 - `ComputeCqt(audio, config)`: computes a standard CQT spectrogram.
 - `ComputeHarmonicCqt(audio, harmonics, config)`: computes aligned CQT channels evaluated at $h \cdot f_k$ on a shared base pitch grid.
 
-### Spectral Peak Refinement (`mna/spectral/peak_refinement.h`)
+### Spectral Peak Refinement (`overtone/spectral/peak_refinement.h`)
 
 - `ParabolicInterpolatePeak(left, center, right)`: log-magnitude quadratic fit returning fractional offset $\delta \in [-0.5, 0.5]$.
 - `EstimateInstantaneousFrequencies(spec)`: phase-vocoder frequency estimation using wrapped phase deviation:

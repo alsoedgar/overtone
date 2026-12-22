@@ -1,4 +1,4 @@
-add_library(mna_transcription STATIC
+add_library(ovt_transcription STATIC
     src/onset_detector.cpp
     src/yin_tracker.cpp
     src/polyphonic_transcriber.cpp
@@ -6,22 +6,22 @@ add_library(mna_transcription STATIC
     src/midi_writer.cpp
 )
 
-target_include_directories(mna_transcription
+target_include_directories(ovt_transcription
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-target_link_libraries(mna_transcription
+target_link_libraries(ovt_transcription
     PUBLIC
-        mna_core
+        ovt_core
 )
 
-if(TARGET mna_onnxruntime)
-    target_link_libraries(mna_transcription PRIVATE mna_onnxruntime)
+if(TARGET ovt_onnxruntime)
+    target_link_libraries(ovt_transcription PRIVATE ovt_onnxruntime)
 endif()
 
-if(MUSICNOTEAI_BUILD_TESTS)
+if(OVERTONE_BUILD_TESTS)
     add_executable(test_transcription tests/test_transcription.cpp)
-    target_link_libraries(test_transcription PRIVATE mna_transcription)
+    target_link_libraries(test_transcription PRIVATE ovt_transcription)
     add_test(NAME transcription_unit_tests COMMAND test_transcription)
 endif()

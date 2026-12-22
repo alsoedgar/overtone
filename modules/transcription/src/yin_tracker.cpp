@@ -1,6 +1,6 @@
-#include "mna/transcription/yin_tracker.h"
+#include "overtone/transcription/yin_tracker.h"
 
-#include "mna/core/dsp.h"
+#include "overtone/core/dsp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace mna::transcription {
+namespace overtone::transcription {
 namespace {
 
 constexpr double kRefVelocityRms = 0.35;
@@ -27,15 +27,15 @@ double ComputeSegmentMedian(const std::vector<double>& values) {
   return 0.5 * (low + high);
 }
 
-mna::core::NoteEvent BuildNoteEvent(
-    const mna::core::AudioBuffer& mono, const std::vector<PitchFrame>& seg,
+overtone::core::NoteEvent BuildNoteEvent(
+    const overtone::core::AudioBuffer& mono, const std::vector<PitchFrame>& seg,
     const std::vector<double>& onsets, double hop_sec,
     bool include_pitch_bends, const std::string& instrument) {
   std::vector<double> midis;
   midis.reserve(seg.size());
   double conf_sum = 0.0;
   for (const auto& f : seg) {
-    midis.push_back(mna::core::HzToMidi(f.freq_hz));
+    midis.push_back(overtone::core::HzToMidi(f.freq_hz));
     conf_sum += static_cast<double>(f.confidence);
   }
 
@@ -64,14 +64,14 @@ mna::core::NoteEvent BuildNoteEvent(
     }
   }
 
-  const mna::core::AudioBuffer slice = mono.Slice(start_sec, end_sec);
+  const overtone::core::AudioBuffer slice = mono.Slice(start_sec, end_sec);
   const float velocity =
       std::clamp(static_cast<float>(slice.Rms() / kRefVelocityRms), 0.1f, 1.0f);
   const float confidence = std::clamp(
       static_cast<float>(conf_sum / static_cast<double>(seg.size())), 0.0f,
       1.0f);
 
-  mna::core::NoteEvent ev;
+  overtone::core::NoteEvent ev;
   ev.start_sec = start_sec;
   ev.end_sec = end_sec;
   ev.midi_pitch = midi_pitch;
@@ -93,7 +93,7 @@ mna::core::NoteEvent BuildNoteEvent(
         const double cents =
             (midis[i] - static_cast<double>(midi_pitch)) * 100.0;
         ev.pitch_bends.push_back(
-            mna::core::PitchBendPoint{seg[i].time_sec, cents});
+            overtone::core::PitchBendPoint{seg[i].time_sec, cents});
       }
     }
   }
@@ -102,7 +102,7 @@ mna::core::NoteEvent BuildNoteEvent(
 
 }  // namespace
 
-std::vector<PitchFrame> EstimateYinPitch(const mna::core::AudioBuffer& audio,
+std::vector<PitchFrame> EstimateYinPitch(const overtone::core::AudioBuffer& audio,
                                          const YinConfig& config) {
   if (audio.empty() || audio.sample_rate <= 0 || config.frame_size < 8 ||
       config.hop_size <= 0 || config.min_hz <= 0.0f ||
@@ -110,7 +110,7 @@ std::vector<PitchFrame> EstimateYinPitch(const mna::core::AudioBuffer& audio,
     return {};
   }
 
-  const mna::core::AudioBuffer mono =
+  const overtone::core::AudioBuffer mono =
       audio.channels == 1 ? audio : audio.ToMono();
   const int n_samples = static_cast<int>(mono.samples.size());
   const int frame_size = config.frame_size;
@@ -135,7 +135,7 @@ std::vector<PitchFrame> EstimateYinPitch(const mna::core::AudioBuffer& audio,
   // Zero-padded linear cross-correlation avoids circular wraparound for all
   // lag values in [0, tau_max].
   const std::size_t fft_n =
-      mna::core::NextPowerOfTwo(static_cast<std::size_t>(w_int + tau_max + 1));
+      overtone::core::NextPowerOfTwo(static_cast<std::size_t>(w_int + tau_max + 1));
   std::vector<std::complex<float>> fft_a(fft_n);
   std::vector<std::complex<float>> fft_b(fft_n);
   std::vector<double> diff(static_cast<std::size_t>(tau_max + 1), 0.0);
@@ -172,12 +172,12 @@ std::vector<PitchFrame> EstimateYinPitch(const mna::core::AudioBuffer& audio,
           mono.samples[static_cast<std::size_t>(start + j)], 0.0f};
     }
 
-    mna::core::FftInPlace(fft_a, false);
-    mna::core::FftInPlace(fft_b, false);
+    overtone::core::FftInPlace(fft_a, false);
+    overtone::core::FftInPlace(fft_b, false);
     for (std::size_t k = 0; k < fft_n; ++k) {
       fft_a[k] = std::conj(fft_a[k]) * fft_b[k];
     }
-    mna::core::FftInPlace(fft_a, true);
+    overtone::core::FftInPlace(fft_a, true);
 
     const double e0 = prefix_sq[static_cast<std::size_t>(start + w_int)] -
                       prefix_sq[static_cast<std::size_t>(start)];
@@ -257,11 +257,11 @@ YinTranscriber::YinTranscriber() = default;
 
 YinTranscriber::YinTranscriber(Config config) : config_(std::move(config)) {}
 
-std::vector<mna::core::NoteEvent> YinTranscriber::Transcribe(
-    const mna::core::AudioBuffer& audio, const std::string& instrument) const {
+std::vector<overtone::core::NoteEvent> YinTranscriber::Transcribe(
+    const overtone::core::AudioBuffer& audio, const std::string& instrument) const {
   if (audio.empty() || audio.sample_rate <= 0) return {};
 
-  const mna::core::AudioBuffer mono =
+  const overtone::core::AudioBuffer mono =
       audio.channels == 1 ? audio : audio.ToMono();
   const std::vector<PitchFrame> frames = EstimateYinPitch(mono, config_.yin);
   if (frames.empty()) return {};
@@ -272,14 +272,14 @@ std::vector<mna::core::NoteEvent> YinTranscriber::Transcribe(
   const double hop_sec = static_cast<double>(config_.yin.hop_size) /
                          static_cast<double>(mono.sample_rate);
 
-  std::vector<mna::core::NoteEvent> notes;
+  std::vector<overtone::core::NoteEvent> notes;
   std::vector<PitchFrame> seg;
   std::vector<double> seg_midis;
   std::size_t onset_idx = 0;
 
   auto flush_segment = [&]() {
     if (seg.empty()) return;
-    mna::core::NoteEvent ev = BuildNoteEvent(
+    overtone::core::NoteEvent ev = BuildNoteEvent(
         mono, seg, onsets, hop_sec, config_.include_pitch_bends, instrument);
     if (ev.duration_sec() >= config_.min_note_duration_sec) {
       notes.push_back(std::move(ev));
@@ -303,7 +303,7 @@ std::vector<mna::core::NoteEvent> YinTranscriber::Transcribe(
       continue;
     }
 
-    const double cur_midi = mna::core::HzToMidi(cur.freq_hz);
+    const double cur_midi = overtone::core::HzToMidi(cur.freq_hz);
     if (!seg.empty()) {
       const double ref_midi = ComputeSegmentMedian(seg_midis);
       const bool pitch_changed =
@@ -325,7 +325,7 @@ std::vector<mna::core::NoteEvent> YinTranscriber::Transcribe(
     }
   }
   notes.erase(std::remove_if(notes.begin(), notes.end(),
-                             [&](const mna::core::NoteEvent& ev) {
+                             [&](const overtone::core::NoteEvent& ev) {
                                return ev.duration_sec() <
                                       config_.min_note_duration_sec;
                              }),
@@ -333,4 +333,4 @@ std::vector<mna::core::NoteEvent> YinTranscriber::Transcribe(
   return notes;
 }
 
-}  // namespace mna::transcription
+}  // namespace overtone::transcription

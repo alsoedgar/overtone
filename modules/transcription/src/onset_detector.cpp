@@ -1,26 +1,26 @@
-#include "mna/transcription/onset_detector.h"
+#include "overtone/transcription/onset_detector.h"
 
-#include "mna/core/dsp.h"
+#include "overtone/core/dsp.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <vector>
 
-namespace mna::transcription {
+namespace overtone::transcription {
 
-std::vector<double> DetectOnsets(const mna::core::AudioBuffer& audio,
+std::vector<double> DetectOnsets(const overtone::core::AudioBuffer& audio,
                                  const OnsetConfig& config) {
   if (audio.empty() || audio.sample_rate <= 0 || config.fft_size <= 0 ||
       config.hop_size <= 0) {
     return {};
   }
 
-  const mna::core::Spectrogram spec =
-      mna::core::Stft(audio, config.fft_size, config.hop_size);
+  const overtone::core::Spectrogram spec =
+      overtone::core::Stft(audio, config.fft_size, config.hop_size);
   if (spec.num_frames < 2) return {};
 
   const std::vector<float> raw_flux =
-      mna::core::ComputeSpectralFlux(spec, true, 10.0f);
+      overtone::core::ComputeSpectralFlux(spec, true, 10.0f);
   const int n = static_cast<int>(raw_flux.size());
 
   // 3-frame triangular smoothing suppresses narrow sidelobe modulation ripples
@@ -62,7 +62,7 @@ std::vector<double> DetectOnsets(const mna::core::AudioBuffer& audio,
     for (int j = lo; j <= hi; ++j) {
       scratch.push_back(flux[static_cast<std::size_t>(j)]);
     }
-    const float med = mna::core::ComputeMedian(scratch);
+    const float med = overtone::core::ComputeMedian(scratch);
     threshold[static_cast<std::size_t>(i)] =
         config.threshold_scale * med + config.threshold_offset;
   }
@@ -117,4 +117,4 @@ std::vector<double> DetectOnsets(const mna::core::AudioBuffer& audio,
   return onsets;
 }
 
-}  // namespace mna::transcription
+}  // namespace overtone::transcription

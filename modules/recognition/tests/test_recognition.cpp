@@ -1,7 +1,7 @@
-#include "mna/core/synth.h"
-#include "mna/recognition/database.h"
-#include "mna/recognition/fingerprint.h"
-#include "mna/test/check.h"
+#include "overtone/core/synth.h"
+#include "overtone/recognition/database.h"
+#include "overtone/recognition/fingerprint.h"
+#include "overtone/test/check.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,20 +13,20 @@
 #include <string>
 #include <vector>
 
-using mna::core::AddDrumHit;
-using mna::core::AddWhiteNoiseSnr;
-using mna::core::AudioBuffer;
-using mna::core::Spectrogram;
-using mna::core::SynthNotes;
-using mna::core::SynthNoteSpec;
-using mna::recognition::ExtractPeaks;
-using mna::recognition::FingerprintConfig;
-using mna::recognition::FingerprintDatabase;
-using mna::recognition::GenerateFingerprints;
-using mna::recognition::HashEntry;
-using mna::recognition::MatchResult;
-using mna::recognition::PackHash;
-using mna::recognition::UnpackHash;
+using overtone::core::AddDrumHit;
+using overtone::core::AddWhiteNoiseSnr;
+using overtone::core::AudioBuffer;
+using overtone::core::Spectrogram;
+using overtone::core::SynthNotes;
+using overtone::core::SynthNoteSpec;
+using overtone::recognition::ExtractPeaks;
+using overtone::recognition::FingerprintConfig;
+using overtone::recognition::FingerprintDatabase;
+using overtone::recognition::GenerateFingerprints;
+using overtone::recognition::HashEntry;
+using overtone::recognition::MatchResult;
+using overtone::recognition::PackHash;
+using overtone::recognition::UnpackHash;
 
 namespace {
 
@@ -102,7 +102,7 @@ const CatalogFixture& GetCatalog() {
     for (std::uint32_t i = 0; i < 5; ++i) {
       AudioBuffer track = MakeCatalogTrack(1000u + i * 137u);
       const std::uint32_t tid = f.db.AddTrack("track_" + std::to_string(i), track);
-      MNA_EXPECT_EQ(tid, i);
+      OVT_EXPECT_EQ(tid, i);
       f.tracks.push_back(std::move(track));
     }
     return f;
@@ -112,7 +112,7 @@ const CatalogFixture& GetCatalog() {
 
 }  // namespace
 
-MNA_TEST(hash_pack_unpack_and_determinism) {
+OVT_TEST(hash_pack_unpack_and_determinism) {
   const int cases[][3] = {
       {0, 0, 0},
       {1, 512, 64},
@@ -125,23 +125,23 @@ MNA_TEST(hash_pack_unpack_and_determinism) {
     int f2 = -1;
     int dt = -1;
     UnpackHash(h, &f1, &f2, &dt);
-    MNA_EXPECT_EQ(f1, c[0]);
-    MNA_EXPECT_EQ(f2, c[1]);
-    MNA_EXPECT_EQ(dt, c[2]);
+    OVT_EXPECT_EQ(f1, c[0]);
+    OVT_EXPECT_EQ(f2, c[1]);
+    OVT_EXPECT_EQ(dt, c[2]);
   }
 
   const AudioBuffer track = MakeCatalogTrack(777u, 44100, 4.0);
   const auto h1 = GenerateFingerprints(track);
   const auto h2 = GenerateFingerprints(track);
-  MNA_EXPECT_TRUE(!h1.empty());
-  MNA_EXPECT_EQ(h1.size(), h2.size());
+  OVT_EXPECT_TRUE(!h1.empty());
+  OVT_EXPECT_EQ(h1.size(), h2.size());
   for (std::size_t i = 0; i < h1.size(); ++i) {
-    MNA_EXPECT_EQ(h1[i].hash, h2[i].hash);
-    MNA_EXPECT_EQ(h1[i].anchor_time_frame, h2[i].anchor_time_frame);
+    OVT_EXPECT_EQ(h1[i].hash, h2[i].hash);
+    OVT_EXPECT_EQ(h1[i].anchor_time_frame, h2[i].anchor_time_frame);
   }
 }
 
-MNA_TEST(extract_peaks_radius_and_frame_cap) {
+OVT_TEST(extract_peaks_radius_and_frame_cap) {
   Spectrogram spec;
   spec.sample_rate = 11025;
   spec.fft_size = 1024;
@@ -171,32 +171,32 @@ MNA_TEST(extract_peaks_radius_and_frame_cap) {
   cfg.max_peaks_per_frame = 2;
 
   const auto peaks = ExtractPeaks(spec, cfg);
-  MNA_EXPECT_EQ(peaks.size(), static_cast<std::size_t>(2));
-  MNA_EXPECT_EQ(peaks[0].time_frame, 5);
-  MNA_EXPECT_EQ(peaks[0].freq_bin, 8);
-  MNA_EXPECT_EQ(peaks[1].time_frame, 5);
-  MNA_EXPECT_EQ(peaks[1].freq_bin, 44);
+  OVT_EXPECT_EQ(peaks.size(), static_cast<std::size_t>(2));
+  OVT_EXPECT_EQ(peaks[0].time_frame, 5);
+  OVT_EXPECT_EQ(peaks[0].freq_bin, 8);
+  OVT_EXPECT_EQ(peaks[1].time_frame, 5);
+  OVT_EXPECT_EQ(peaks[1].freq_bin, 44);
 }
 
-MNA_TEST(exact_snippet_match_and_offset) {
+OVT_TEST(exact_snippet_match_and_offset) {
   const CatalogFixture& catalog = GetCatalog();
   constexpr double kStartSec = 4.30;
   constexpr double kEndSec = 7.80;
   const AudioBuffer snippet = catalog.tracks[2].Slice(kStartSec, kEndSec);
 
   const std::vector<MatchResult> results = catalog.db.Match(snippet, 5);
-  MNA_EXPECT_TRUE(!results.empty());
-  MNA_EXPECT_EQ(results[0].track_id, 2u);
-  MNA_EXPECT_EQ(results[0].title, std::string("track_2"));
-  MNA_EXPECT_NEAR(results[0].offset_sec, kStartSec, 0.15);
-  MNA_EXPECT_TRUE(results[0].confidence > 0.5);
+  OVT_EXPECT_TRUE(!results.empty());
+  OVT_EXPECT_EQ(results[0].track_id, 2u);
+  OVT_EXPECT_EQ(results[0].title, std::string("track_2"));
+  OVT_EXPECT_NEAR(results[0].offset_sec, kStartSec, 0.15);
+  OVT_EXPECT_TRUE(results[0].confidence > 0.5);
   if (results.size() > 1) {
-    MNA_EXPECT_TRUE(results[0].aligned_hits > results[1].aligned_hits * 3);
-    MNA_EXPECT_TRUE(results[0].confidence > results[1].confidence * 3.0);
+    OVT_EXPECT_TRUE(results[0].aligned_hits > results[1].aligned_hits * 3);
+    OVT_EXPECT_TRUE(results[0].confidence > results[1].confidence * 3.0);
   }
 }
 
-MNA_TEST(noisy_and_scaled_query_match) {
+OVT_TEST(noisy_and_scaled_query_match) {
   const CatalogFixture& catalog = GetCatalog();
   constexpr double kStartSec = 3.20;
   constexpr double kEndSec = 7.20;
@@ -209,73 +209,73 @@ MNA_TEST(noisy_and_scaled_query_match) {
                          900u + static_cast<std::uint32_t>(i)),
         0.25f);
     const std::vector<MatchResult> results = catalog.db.Match(noisy, 5);
-    MNA_EXPECT_TRUE(!results.empty());
-    MNA_EXPECT_EQ(results[0].track_id, 3u);
-    MNA_EXPECT_NEAR(results[0].offset_sec, kStartSec, 0.15);
+    OVT_EXPECT_TRUE(!results.empty());
+    OVT_EXPECT_EQ(results[0].track_id, 3u);
+    OVT_EXPECT_NEAR(results[0].offset_sec, kStartSec, 0.15);
     if (results.size() > 1) {
-      MNA_EXPECT_TRUE(results[0].aligned_hits > results[1].aligned_hits * 2);
-      MNA_EXPECT_TRUE(results[0].confidence > results[1].confidence * 2.0);
+      OVT_EXPECT_TRUE(results[0].aligned_hits > results[1].aligned_hits * 2);
+      OVT_EXPECT_TRUE(results[0].confidence > results[1].confidence * 2.0);
     }
   }
 }
 
-MNA_TEST(non_matching_audio_scores_lower) {
+OVT_TEST(non_matching_audio_scores_lower) {
   const CatalogFixture& catalog = GetCatalog();
   const AudioBuffer true_snippet = catalog.tracks[1].Slice(2.50, 6.00);
   const auto true_results = catalog.db.Match(true_snippet, 1);
-  MNA_EXPECT_TRUE(!true_results.empty());
+  OVT_EXPECT_TRUE(!true_results.empty());
   const MatchResult& true_match = true_results[0];
 
   const AudioBuffer unseen_track = MakeCatalogTrack(99999u, 44100, 4.0);
   const auto unseen_results = catalog.db.Match(unseen_track, 3);
   if (!unseen_results.empty()) {
-    MNA_EXPECT_TRUE(unseen_results[0].confidence * 4.0 < true_match.confidence);
-    MNA_EXPECT_TRUE(unseen_results[0].aligned_hits * 4 < true_match.aligned_hits);
+    OVT_EXPECT_TRUE(unseen_results[0].confidence * 4.0 < true_match.confidence);
+    OVT_EXPECT_TRUE(unseen_results[0].aligned_hits * 4 < true_match.aligned_hits);
   }
 
   const AudioBuffer white_noise = MakeWhiteNoise(4.0, 44100, 4242u);
   const auto noise_results = catalog.db.Match(white_noise, 3);
   if (!noise_results.empty()) {
-    MNA_EXPECT_TRUE(noise_results[0].confidence * 4.0 < true_match.confidence);
-    MNA_EXPECT_TRUE(noise_results[0].aligned_hits * 4 < true_match.aligned_hits);
+    OVT_EXPECT_TRUE(noise_results[0].confidence * 4.0 < true_match.confidence);
+    OVT_EXPECT_TRUE(noise_results[0].aligned_hits * 4 < true_match.aligned_hits);
   }
 }
 
-MNA_TEST(binary_save_load_roundtrip_and_validation) {
+OVT_TEST(binary_save_load_roundtrip_and_validation) {
   const CatalogFixture& catalog = GetCatalog();
   const FingerprintDatabase& db = catalog.db;
   const auto tmp_path =
-      (std::filesystem::temp_directory_path() / "mna_test_fpdb.bin").string();
+      (std::filesystem::temp_directory_path() / "ovt_test_fpdb.bin").string();
   db.Save(tmp_path);
 
   FingerprintDatabase loaded;
   loaded.Load(tmp_path);
-  MNA_EXPECT_EQ(loaded.num_tracks(), db.num_tracks());
-  MNA_EXPECT_EQ(loaded.num_hashes(), db.num_hashes());
-  MNA_EXPECT_EQ(loaded.config().target_sample_rate,
+  OVT_EXPECT_EQ(loaded.num_tracks(), db.num_tracks());
+  OVT_EXPECT_EQ(loaded.num_hashes(), db.num_hashes());
+  OVT_EXPECT_EQ(loaded.config().target_sample_rate,
                 db.config().target_sample_rate);
-  MNA_EXPECT_EQ(loaded.config().fft_size, db.config().fft_size);
-  MNA_EXPECT_EQ(loaded.config().hop_size, db.config().hop_size);
-  MNA_EXPECT_NEAR(loaded.config().min_magnitude_db,
+  OVT_EXPECT_EQ(loaded.config().fft_size, db.config().fft_size);
+  OVT_EXPECT_EQ(loaded.config().hop_size, db.config().hop_size);
+  OVT_EXPECT_NEAR(loaded.config().min_magnitude_db,
                   db.config().min_magnitude_db, 1e-6);
 
   const AudioBuffer snippet = catalog.tracks[4].Slice(2.00, 5.50);
   const auto expected = db.Match(snippet, 5);
   const auto actual = loaded.Match(snippet, 5);
-  MNA_EXPECT_EQ(actual.size(), expected.size());
+  OVT_EXPECT_EQ(actual.size(), expected.size());
   for (std::size_t i = 0; i < expected.size(); ++i) {
-    MNA_EXPECT_EQ(actual[i].track_id, expected[i].track_id);
-    MNA_EXPECT_EQ(actual[i].title, expected[i].title);
-    MNA_EXPECT_EQ(actual[i].aligned_hits, expected[i].aligned_hits);
-    MNA_EXPECT_EQ(actual[i].total_hash_hits, expected[i].total_hash_hits);
-    MNA_EXPECT_NEAR(actual[i].offset_sec, expected[i].offset_sec, 1e-9);
-    MNA_EXPECT_NEAR(actual[i].confidence, expected[i].confidence, 1e-9);
+    OVT_EXPECT_EQ(actual[i].track_id, expected[i].track_id);
+    OVT_EXPECT_EQ(actual[i].title, expected[i].title);
+    OVT_EXPECT_EQ(actual[i].aligned_hits, expected[i].aligned_hits);
+    OVT_EXPECT_EQ(actual[i].total_hash_hits, expected[i].total_hash_hits);
+    OVT_EXPECT_NEAR(actual[i].offset_sec, expected[i].offset_sec, 1e-9);
+    OVT_EXPECT_NEAR(actual[i].confidence, expected[i].confidence, 1e-9);
   }
 
   // Truncated file must fail without overwriting the loaded database.
   const auto file_size = std::filesystem::file_size(tmp_path);
   const auto trunc_path =
-      (std::filesystem::temp_directory_path() / "mna_test_fpdb_trunc.bin")
+      (std::filesystem::temp_directory_path() / "ovt_test_fpdb_trunc.bin")
           .string();
   std::filesystem::copy_file(tmp_path, trunc_path,
                              std::filesystem::copy_options::overwrite_existing);
@@ -286,9 +286,9 @@ MNA_TEST(binary_save_load_roundtrip_and_validation) {
   } catch (const std::runtime_error&) {
     trunc_threw = true;
   }
-  MNA_EXPECT_TRUE(trunc_threw);
-  MNA_EXPECT_EQ(loaded.num_tracks(), db.num_tracks());
-  MNA_EXPECT_EQ(loaded.num_hashes(), db.num_hashes());
+  OVT_EXPECT_TRUE(trunc_threw);
+  OVT_EXPECT_EQ(loaded.num_tracks(), db.num_tracks());
+  OVT_EXPECT_EQ(loaded.num_hashes(), db.num_hashes());
 
   // Corrupt magic header must fail without overwriting the loaded database.
   {
@@ -303,23 +303,23 @@ MNA_TEST(binary_save_load_roundtrip_and_validation) {
   } catch (const std::runtime_error&) {
     threw = true;
   }
-  MNA_EXPECT_TRUE(threw);
-  MNA_EXPECT_EQ(loaded.num_tracks(), db.num_tracks());
-  MNA_EXPECT_EQ(loaded.num_hashes(), db.num_hashes());
+  OVT_EXPECT_TRUE(threw);
+  OVT_EXPECT_EQ(loaded.num_tracks(), db.num_tracks());
+  OVT_EXPECT_EQ(loaded.num_hashes(), db.num_hashes());
 
   std::filesystem::remove(trunc_path);
   std::filesystem::remove(tmp_path);
 }
 
-MNA_TEST(empty_inputs_handled_gracefully) {
+OVT_TEST(empty_inputs_handled_gracefully) {
   FingerprintDatabase db;
   AudioBuffer empty;
-  MNA_EXPECT_TRUE(GenerateFingerprints(empty).empty());
-  MNA_EXPECT_TRUE(db.Match(empty).empty());
+  OVT_EXPECT_TRUE(GenerateFingerprints(empty).empty());
+  OVT_EXPECT_TRUE(db.Match(empty).empty());
 
   db.AddTrack("track_0", MakeCatalogTrack(123u, 44100, 2.0));
-  MNA_EXPECT_TRUE(db.Match(empty).empty());
-  MNA_EXPECT_TRUE(db.Match(MakeCatalogTrack(123u, 44100, 2.0), 0).empty());
+  OVT_EXPECT_TRUE(db.Match(empty).empty());
+  OVT_EXPECT_TRUE(db.Match(MakeCatalogTrack(123u, 44100, 2.0), 0).empty());
 }
 
-MNA_MAIN()
+OVT_MAIN()

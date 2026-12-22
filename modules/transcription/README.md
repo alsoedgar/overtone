@@ -1,7 +1,7 @@
-# Transcription Module (`mna_transcription`)
+# Transcription Module (`ovt_transcription`)
 
-Implements Stage 3 of the `musicnoteai` pipeline: converting audio buffers into
-timestamped `mna::core::NoteEvent` lists and exporting Standard MIDI Files
+Implements Stage 3 of the `overtone` pipeline: converting audio buffers into
+timestamped `overtone::core::NoteEvent` lists and exporting Standard MIDI Files
 (SMF Format 0).
 
 ## Components
@@ -13,7 +13,7 @@ timestamped `mna::core::NoteEvent` lists and exporting Standard MIDI Files
   Kawahara (2002) using FFT-accelerated difference computation, cumulative mean
   normalized difference (CMNDF), absolute-threshold valley search, and
   parabolic lag interpolation. `YinTranscriber` implements
-  `mna::core::Transcriber`, merging stable voiced frames with onset-aware
+  `overtone::core::Transcriber`, merging stable voiced frames with onset-aware
   segmentation and optional microtonal `pitch_bends`.
 - **Polyphonic salience transcriber (`polyphonic_transcriber.h`)**:
   `PolyphonicTranscriber` resamples to `22050 Hz` mono, computes a
@@ -27,7 +27,7 @@ timestamped `mna::core::NoteEvent` lists and exporting Standard MIDI Files
   into `NoteEvent`s with onset peak picking, region growing, and contour-based
   pitch-bend extraction (`3` bins/semitone, `±33.3` cents step).
   `OnnxBasicPitchTranscriber` wraps the decoder behind
-  `MUSICNOTEAI_USE_ONNXRUNTIME`.
+  `OVERTONE_USE_ONNXRUNTIME`.
 - **SMF Format 0 MIDI writer (`midi_writer.h`)**: Pure C++20 binary writer
   emitting `MThd`, `MTrk`, big-endian chunk headers, variable-length delta
   times, tempo meta-event (`FF 51 03`), optional RPN 0,0 pitch-bend range,
@@ -56,7 +56,7 @@ To run pretrained Basic Pitch weights via `OnnxBasicPitchTranscriber`:
 
    ```bash
    cmake -B build \
-     -DMUSICNOTEAI_USE_ONNXRUNTIME=ON \
+     -DOVERTONE_USE_ONNXRUNTIME=ON \
      -DONNXRUNTIME_ROOT=/path/to/onnxruntime
    cmake --build build
    ```

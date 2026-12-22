@@ -1,9 +1,9 @@
-#include "mna/core/dsp.h"
-#include "mna/core/synth.h"
-#include "mna/core/types.h"
-#include "mna/separation/hpss_separator.h"
-#include "mna/separation/onnx_demucs_separator.h"
-#include "mna/test/check.h"
+#include "overtone/core/dsp.h"
+#include "overtone/core/synth.h"
+#include "overtone/core/types.h"
+#include "overtone/separation/hpss_separator.h"
+#include "overtone/separation/onnx_demucs_separator.h"
+#include "overtone/test/check.h"
 
 #include <cmath>
 #include <cstddef>
@@ -11,16 +11,16 @@
 #include <stdexcept>
 #include <vector>
 
-using mna::core::AddDrumHit;
-using mna::core::AudioBuffer;
-using mna::core::MidiToHz;
-using mna::core::StemSet;
-using mna::core::SynthNotes;
-using mna::separation::DemucsConfig;
-using mna::separation::HpssConfig;
-using mna::separation::HpssResult;
-using mna::separation::HpssSeparator;
-using mna::separation::OnnxDemucsSeparator;
+using overtone::core::AddDrumHit;
+using overtone::core::AudioBuffer;
+using overtone::core::MidiToHz;
+using overtone::core::StemSet;
+using overtone::core::SynthNotes;
+using overtone::separation::DemucsConfig;
+using overtone::separation::HpssConfig;
+using overtone::separation::HpssResult;
+using overtone::separation::HpssSeparator;
+using overtone::separation::OnnxDemucsSeparator;
 
 namespace {
 
@@ -89,50 +89,50 @@ AudioBuffer MakeStereoTone(double freq_hz, double duration_sec, int sample_rate,
 
 }  // namespace
 
-MNA_TEST(empty_short_and_silent_buffers) {
+OVT_TEST(empty_short_and_silent_buffers) {
   const HpssSeparator sep;
 
   AudioBuffer empty;
   empty.sample_rate = 44100;
   empty.channels = 2;
   const HpssResult empty_hp = sep.SeparateHarmonicPercussive(empty);
-  MNA_EXPECT_EQ(empty_hp.harmonic.num_frames(), std::size_t{0});
-  MNA_EXPECT_EQ(empty_hp.percussive.num_frames(), std::size_t{0});
-  MNA_EXPECT_EQ(empty_hp.harmonic.sample_rate, 44100);
-  MNA_EXPECT_EQ(empty_hp.harmonic.channels, 2);
+  OVT_EXPECT_EQ(empty_hp.harmonic.num_frames(), std::size_t{0});
+  OVT_EXPECT_EQ(empty_hp.percussive.num_frames(), std::size_t{0});
+  OVT_EXPECT_EQ(empty_hp.harmonic.sample_rate, 44100);
+  OVT_EXPECT_EQ(empty_hp.harmonic.channels, 2);
 
   const StemSet empty_stems = sep.Separate(empty);
-  MNA_EXPECT_EQ(empty_stems.vocals.num_frames(), std::size_t{0});
-  MNA_EXPECT_EQ(empty_stems.bass.num_frames(), std::size_t{0});
-  MNA_EXPECT_EQ(empty_stems.drums.num_frames(), std::size_t{0});
-  MNA_EXPECT_EQ(empty_stems.other.num_frames(), std::size_t{0});
+  OVT_EXPECT_EQ(empty_stems.vocals.num_frames(), std::size_t{0});
+  OVT_EXPECT_EQ(empty_stems.bass.num_frames(), std::size_t{0});
+  OVT_EXPECT_EQ(empty_stems.drums.num_frames(), std::size_t{0});
+  OVT_EXPECT_EQ(empty_stems.other.num_frames(), std::size_t{0});
 
   // Shorter than default fft_size (2048).
   const AudioBuffer short_buf =
       SynthNotes({{0.0, 0.015, 69, 0.6f, 2}}, 44100, 0.015);
-  MNA_EXPECT_TRUE(short_buf.num_frames() < 2048);
+  OVT_EXPECT_TRUE(short_buf.num_frames() < 2048);
   const HpssResult short_hp = sep.SeparateHarmonicPercussive(short_buf);
-  MNA_EXPECT_EQ(short_hp.harmonic.num_frames(), short_buf.num_frames());
-  MNA_EXPECT_EQ(short_hp.percussive.num_frames(), short_buf.num_frames());
+  OVT_EXPECT_EQ(short_hp.harmonic.num_frames(), short_buf.num_frames());
+  OVT_EXPECT_EQ(short_hp.percussive.num_frames(), short_buf.num_frames());
 
   const StemSet short_stems = sep.Separate(short_buf);
-  MNA_EXPECT_EQ(short_stems.vocals.num_frames(), short_buf.num_frames());
-  MNA_EXPECT_EQ(short_stems.bass.num_frames(), short_buf.num_frames());
-  MNA_EXPECT_EQ(short_stems.drums.num_frames(), short_buf.num_frames());
-  MNA_EXPECT_EQ(short_stems.other.num_frames(), short_buf.num_frames());
+  OVT_EXPECT_EQ(short_stems.vocals.num_frames(), short_buf.num_frames());
+  OVT_EXPECT_EQ(short_stems.bass.num_frames(), short_buf.num_frames());
+  OVT_EXPECT_EQ(short_stems.drums.num_frames(), short_buf.num_frames());
+  OVT_EXPECT_EQ(short_stems.other.num_frames(), short_buf.num_frames());
 
   AudioBuffer silence;
   silence.sample_rate = 44100;
   silence.channels = 2;
   silence.samples.assign(4410 * 2, 0.0f);
   const StemSet silent_stems = sep.Separate(silence);
-  MNA_EXPECT_NEAR(silent_stems.vocals.PeakAbs(), 0.0, 1e-9);
-  MNA_EXPECT_NEAR(silent_stems.bass.PeakAbs(), 0.0, 1e-9);
-  MNA_EXPECT_NEAR(silent_stems.drums.PeakAbs(), 0.0, 1e-9);
-  MNA_EXPECT_NEAR(silent_stems.other.PeakAbs(), 0.0, 1e-9);
+  OVT_EXPECT_NEAR(silent_stems.vocals.PeakAbs(), 0.0, 1e-9);
+  OVT_EXPECT_NEAR(silent_stems.bass.PeakAbs(), 0.0, 1e-9);
+  OVT_EXPECT_NEAR(silent_stems.drums.PeakAbs(), 0.0, 1e-9);
+  OVT_EXPECT_NEAR(silent_stems.other.PeakAbs(), 0.0, 1e-9);
 }
 
-MNA_TEST(pure_harmonic_tone_routes_to_harmonic) {
+OVT_TEST(pure_harmonic_tone_routes_to_harmonic) {
   constexpr int kSampleRate = 44100;
   const AudioBuffer tone =
       SynthNotes({{0.05, 1.45, 69, 0.7f, 4}}, kSampleRate, 1.5);
@@ -140,12 +140,12 @@ MNA_TEST(pure_harmonic_tone_routes_to_harmonic) {
   const HpssResult hp = sep.SeparateHarmonicPercussive(tone);
 
   const double ratio_db = EnergyDbRatio(hp.harmonic, hp.percussive);
-  MNA_EXPECT_TRUE(ratio_db > 8.0);
+  OVT_EXPECT_TRUE(ratio_db > 8.0);
   const StemSet stems = sep.Separate(tone);
-  MNA_EXPECT_TRUE(EnergyDbRatio(stems.vocals, stems.drums) > 8.0);
+  OVT_EXPECT_TRUE(EnergyDbRatio(stems.vocals, stems.drums) > 8.0);
 }
 
-MNA_TEST(percussive_drums_route_to_percussive_and_drums_stem) {
+OVT_TEST(percussive_drums_route_to_percussive_and_drums_stem) {
   constexpr int kSampleRate = 44100;
   AudioBuffer drums;
   drums.sample_rate = kSampleRate;
@@ -159,14 +159,14 @@ MNA_TEST(percussive_drums_route_to_percussive_and_drums_stem) {
   const HpssSeparator sep;
   const HpssResult hp = sep.SeparateHarmonicPercussive(drums);
   const double hp_db = EnergyDbRatio(hp.percussive, hp.harmonic);
-  MNA_EXPECT_TRUE(hp_db > 6.0);
+  OVT_EXPECT_TRUE(hp_db > 6.0);
 
   const StemSet stems = sep.Separate(drums);
   const double drums_vs_vocals_db = EnergyDbRatio(stems.drums, stems.vocals);
-  MNA_EXPECT_TRUE(drums_vs_vocals_db > 6.0);
+  OVT_EXPECT_TRUE(drums_vs_vocals_db > 6.0);
 }
 
-MNA_TEST(mixed_signal_reconstruction_and_stem_routing) {
+OVT_TEST(mixed_signal_reconstruction_and_stem_routing) {
   constexpr int kSampleRate = 44100;
   constexpr double kDuration = 2.0;
 
@@ -184,18 +184,18 @@ MNA_TEST(mixed_signal_reconstruction_and_stem_routing) {
   const HpssSeparator sep;
   const StemSet stems = sep.Separate(mix);
 
-  MNA_EXPECT_EQ(stems.vocals.sample_rate, mix.sample_rate);
-  MNA_EXPECT_EQ(stems.bass.sample_rate, mix.sample_rate);
-  MNA_EXPECT_EQ(stems.drums.sample_rate, mix.sample_rate);
-  MNA_EXPECT_EQ(stems.other.sample_rate, mix.sample_rate);
-  MNA_EXPECT_EQ(stems.vocals.num_frames(), mix.num_frames());
-  MNA_EXPECT_EQ(stems.bass.num_frames(), mix.num_frames());
-  MNA_EXPECT_EQ(stems.drums.num_frames(), mix.num_frames());
-  MNA_EXPECT_EQ(stems.other.num_frames(), mix.num_frames());
+  OVT_EXPECT_EQ(stems.vocals.sample_rate, mix.sample_rate);
+  OVT_EXPECT_EQ(stems.bass.sample_rate, mix.sample_rate);
+  OVT_EXPECT_EQ(stems.drums.sample_rate, mix.sample_rate);
+  OVT_EXPECT_EQ(stems.other.sample_rate, mix.sample_rate);
+  OVT_EXPECT_EQ(stems.vocals.num_frames(), mix.num_frames());
+  OVT_EXPECT_EQ(stems.bass.num_frames(), mix.num_frames());
+  OVT_EXPECT_EQ(stems.drums.num_frames(), mix.num_frames());
+  OVT_EXPECT_EQ(stems.other.num_frames(), mix.num_frames());
 
   const AudioBuffer recon = SumStems(stems);
   const double rel_err = RelativeResidualRms(mix, recon);
-  MNA_EXPECT_TRUE(rel_err < 1e-3);
+  OVT_EXPECT_TRUE(rel_err < 1e-3);
 
   // Measure energy around the bass fundamental (E2) via slice + DFT tone
   // power check or use the pure bass window vs. stems.
@@ -214,16 +214,16 @@ MNA_TEST(mixed_signal_reconstruction_and_stem_routing) {
     return re * re + im * im;
   };
   const double e_bass = tone_power(stems.bass, bass_f0);
-  MNA_EXPECT_TRUE(e_bass > tone_power(stems.vocals, bass_f0));
-  MNA_EXPECT_TRUE(e_bass > tone_power(stems.drums, bass_f0));
-  MNA_EXPECT_TRUE(e_bass > tone_power(stems.other, bass_f0));
+  OVT_EXPECT_TRUE(e_bass > tone_power(stems.vocals, bass_f0));
+  OVT_EXPECT_TRUE(e_bass > tone_power(stems.drums, bass_f0));
+  OVT_EXPECT_TRUE(e_bass > tone_power(stems.other, bass_f0));
 
   // Verify the mid-band harmonic melody lands in vocals.
   const double mid_f0 = MidiToHz(69.0);
   const double e_vocal = tone_power(stems.vocals, mid_f0);
-  MNA_EXPECT_TRUE(e_vocal > tone_power(stems.bass, mid_f0));
-  MNA_EXPECT_TRUE(e_vocal > tone_power(stems.drums, mid_f0));
-  MNA_EXPECT_TRUE(e_vocal > tone_power(stems.other, mid_f0));
+  OVT_EXPECT_TRUE(e_vocal > tone_power(stems.bass, mid_f0));
+  OVT_EXPECT_TRUE(e_vocal > tone_power(stems.drums, mid_f0));
+  OVT_EXPECT_TRUE(e_vocal > tone_power(stems.other, mid_f0));
 
   // Verify broadband snare transient spikes strongly in drums relative to a
   // drum-free segment and dominates high-frequency residual energy across stems.
@@ -232,13 +232,13 @@ MNA_TEST(mixed_signal_reconstruction_and_stem_routing) {
   const AudioBuffer snare_v = stems.vocals.Slice(0.75, 0.82);
   const AudioBuffer snare_b = stems.bass.Slice(0.75, 0.82);
   const AudioBuffer snare_o = stems.other.Slice(0.75, 0.82);
-  MNA_EXPECT_TRUE(EnergyDbRatio(snare_d, quiet_d) > 8.0);
-  MNA_EXPECT_TRUE(Energy(snare_d) > Energy(snare_o));
+  OVT_EXPECT_TRUE(EnergyDbRatio(snare_d, quiet_d) > 8.0);
+  OVT_EXPECT_TRUE(Energy(snare_d) > Energy(snare_o));
   // Above the 440 Hz melody and 82.4 Hz bass fundamentals, broadband snare
   // energy (2-8 kHz) resides predominantly in drums rather than other stems.
   auto high_band_energy = [](const AudioBuffer& buf) {
     double e = 0.0;
-    const auto spec = mna::core::Stft(buf, 512, 256);
+    const auto spec = overtone::core::Stft(buf, 512, 256);
     for (int f = 0; f < spec.num_frames; ++f) {
       for (int b = 0; b < spec.num_bins; ++b) {
         const double hz = spec.BinToHz(b);
@@ -250,12 +250,12 @@ MNA_TEST(mixed_signal_reconstruction_and_stem_routing) {
     return e;
   };
   const double snare_hf_d = high_band_energy(snare_d);
-  MNA_EXPECT_TRUE(snare_hf_d > high_band_energy(snare_v));
-  MNA_EXPECT_TRUE(snare_hf_d > high_band_energy(snare_b));
-  MNA_EXPECT_TRUE(snare_hf_d > high_band_energy(snare_o));
+  OVT_EXPECT_TRUE(snare_hf_d > high_band_energy(snare_v));
+  OVT_EXPECT_TRUE(snare_hf_d > high_band_energy(snare_b));
+  OVT_EXPECT_TRUE(snare_hf_d > high_band_energy(snare_o));
 }
 
-MNA_TEST(stereo_center_vs_side_vocal_routing) {
+OVT_TEST(stereo_center_vs_side_vocal_routing) {
   constexpr int kSampleRate = 44100;
   constexpr double kDuration = 1.5;
 
@@ -275,9 +275,9 @@ MNA_TEST(stereo_center_vs_side_vocal_routing) {
   const StemSet hard_stems = sep.Separate(hard_left);
 
   // Center harmonic melody strongly favors vocals over other.
-  MNA_EXPECT_TRUE(EnergyDbRatio(center_stems.vocals, center_stems.other) > 10.0);
+  OVT_EXPECT_TRUE(EnergyDbRatio(center_stems.vocals, center_stems.other) > 10.0);
   // Pure side harmonic component strongly favors other over vocals.
-  MNA_EXPECT_TRUE(EnergyDbRatio(side_stems.other, side_stems.vocals) > 10.0);
+  OVT_EXPECT_TRUE(EnergyDbRatio(side_stems.other, side_stems.vocals) > 10.0);
   // Hard-panned routes substantially more energy to other than center does.
   const double center_v_frac =
       Energy(center_stems.vocals) /
@@ -285,7 +285,7 @@ MNA_TEST(stereo_center_vs_side_vocal_routing) {
   const double hard_v_frac =
       Energy(hard_stems.vocals) /
       (Energy(hard_stems.vocals) + Energy(hard_stems.other));
-  MNA_EXPECT_TRUE(center_v_frac > hard_v_frac + 0.35);
+  OVT_EXPECT_TRUE(center_v_frac > hard_v_frac + 0.35);
 
   // Stereo reconstruction residual stays small on combined stereo mix.
   AudioBuffer stereo_mix = center;
@@ -293,16 +293,16 @@ MNA_TEST(stereo_center_vs_side_vocal_routing) {
     stereo_mix.samples[i] += side.samples[i];
   }
   const StemSet mix_stems = sep.Separate(stereo_mix);
-  MNA_EXPECT_EQ(mix_stems.vocals.channels, 2);
-  MNA_EXPECT_EQ(mix_stems.other.channels, 2);
-  MNA_EXPECT_TRUE(RelativeResidualRms(stereo_mix, SumStems(mix_stems)) < 1e-3);
+  OVT_EXPECT_EQ(mix_stems.vocals.channels, 2);
+  OVT_EXPECT_EQ(mix_stems.other.channels, 2);
+  OVT_EXPECT_TRUE(RelativeResidualRms(stereo_mix, SumStems(mix_stems)) < 1e-3);
 }
 
-MNA_TEST(onnx_demucs_availability_matches_build_flag) {
-#ifdef MNA_USE_ONNXRUNTIME
-  MNA_EXPECT_TRUE(OnnxDemucsSeparator::IsAvailable());
+OVT_TEST(onnx_demucs_availability_matches_build_flag) {
+#ifdef OVT_USE_ONNXRUNTIME
+  OVT_EXPECT_TRUE(OnnxDemucsSeparator::IsAvailable());
 #else
-  MNA_EXPECT_TRUE(!OnnxDemucsSeparator::IsAvailable());
+  OVT_EXPECT_TRUE(!OnnxDemucsSeparator::IsAvailable());
   const OnnxDemucsSeparator sep("models/htdemucs.onnx", DemucsConfig{});
   AudioBuffer buf;
   buf.sample_rate = 44100;
@@ -313,10 +313,10 @@ MNA_TEST(onnx_demucs_availability_matches_build_flag) {
     (void)sep.Separate(buf);
   } catch (const std::runtime_error& e) {
     const std::string msg = e.what();
-    threw = msg.find("MUSICNOTEAI_USE_ONNXRUNTIME=ON") != std::string::npos;
+    threw = msg.find("OVERTONE_USE_ONNXRUNTIME=ON") != std::string::npos;
   }
-  MNA_EXPECT_TRUE(threw);
+  OVT_EXPECT_TRUE(threw);
 #endif
 }
 
-MNA_MAIN()
+OVT_MAIN()

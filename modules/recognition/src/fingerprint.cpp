@@ -1,13 +1,13 @@
-#include "mna/recognition/fingerprint.h"
+#include "overtone/recognition/fingerprint.h"
 
-#include "mna/core/dsp.h"
+#include "overtone/core/dsp.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
 
-namespace mna::recognition {
+namespace overtone::recognition {
 namespace {
 
 constexpr float kMinAbsoluteMagnitude = 1e-7f;
@@ -19,7 +19,7 @@ void ValidateFingerprintConfig(const FingerprintConfig& config) {
     throw std::invalid_argument("target_sample_rate must be positive");
   }
   if (config.fft_size <= 0 ||
-      !mna::core::IsPowerOfTwo(static_cast<std::size_t>(config.fft_size))) {
+      !overtone::core::IsPowerOfTwo(static_cast<std::size_t>(config.fft_size))) {
     throw std::invalid_argument("fft_size must be a positive power of two");
   }
   if (config.hop_size <= 0) {
@@ -45,7 +45,7 @@ void ValidateFingerprintConfig(const FingerprintConfig& config) {
   }
 }
 
-std::vector<SpectrogramPeak> ExtractPeaks(const mna::core::Spectrogram& spec,
+std::vector<SpectrogramPeak> ExtractPeaks(const overtone::core::Spectrogram& spec,
                                           const FingerprintConfig& config) {
   ValidateFingerprintConfig(config);
   if (spec.num_frames <= 0 || spec.num_bins <= 1 || spec.data.empty()) {
@@ -55,7 +55,7 @@ std::vector<SpectrogramPeak> ExtractPeaks(const mna::core::Spectrogram& spec,
     return {};
   }
 
-  const std::vector<float> mags = mna::core::ComputeMagnitudeSpectrogram(spec);
+  const std::vector<float> mags = overtone::core::ComputeMagnitudeSpectrogram(spec);
   const int num_bins = spec.num_bins;
   const int num_frames = spec.num_frames;
 
@@ -191,25 +191,25 @@ std::vector<HashEntry> PairPeaksIntoHashes(
   return hashes;
 }
 
-std::vector<HashEntry> GenerateFingerprints(const mna::core::AudioBuffer& audio,
+std::vector<HashEntry> GenerateFingerprints(const overtone::core::AudioBuffer& audio,
                                             const FingerprintConfig& config) {
   ValidateFingerprintConfig(config);
   if (audio.empty() || audio.sample_rate <= 0) {
     return {};
   }
 
-  const mna::core::AudioBuffer mono =
+  const overtone::core::AudioBuffer mono =
       audio.channels == 1 ? audio : audio.ToMono();
-  const mna::core::AudioBuffer resampled =
-      mna::core::ResampleAudio(mono, config.target_sample_rate);
+  const overtone::core::AudioBuffer resampled =
+      overtone::core::ResampleAudio(mono, config.target_sample_rate);
   if (resampled.empty()) {
     return {};
   }
 
-  const mna::core::Spectrogram spec = mna::core::Stft(
-      resampled, config.fft_size, config.hop_size, mna::core::WindowType::kHann);
+  const overtone::core::Spectrogram spec = overtone::core::Stft(
+      resampled, config.fft_size, config.hop_size, overtone::core::WindowType::kHann);
   const std::vector<SpectrogramPeak> peaks = ExtractPeaks(spec, config);
   return PairPeaksIntoHashes(peaks, config);
 }
 
-}  // namespace mna::recognition
+}  // namespace overtone::recognition

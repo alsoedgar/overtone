@@ -1,20 +1,20 @@
-#include "mna/cnn_transcriber/cqt_cnn.h"
-#include "mna/core/synth.h"
-#include "mna/core/types.h"
-#include "mna/core/wav.h"
-#include "mna/notation/ascii_tab.h"
-#include "mna/notation/beat_tracker.h"
-#include "mna/notation/key_estimator.h"
-#include "mna/notation/musicxml_writer.h"
-#include "mna/notation/quantizer.h"
-#include "mna/notation/tab_solver.h"
-#include "mna/recognition/database.h"
-#include "mna/separation/hpss_separator.h"
-#include "mna/test/check.h"
-#include "mna/transcription/midi_writer.h"
-#include "mna/transcription/polyphonic_transcriber.h"
-#include "mna/transcription/yin_tracker.h"
-#include "mna/unet_separator/spectral_unet.h"
+#include "overtone/cnn_transcriber/cqt_cnn.h"
+#include "overtone/core/synth.h"
+#include "overtone/core/types.h"
+#include "overtone/core/wav.h"
+#include "overtone/notation/ascii_tab.h"
+#include "overtone/notation/beat_tracker.h"
+#include "overtone/notation/key_estimator.h"
+#include "overtone/notation/musicxml_writer.h"
+#include "overtone/notation/quantizer.h"
+#include "overtone/notation/tab_solver.h"
+#include "overtone/recognition/database.h"
+#include "overtone/separation/hpss_separator.h"
+#include "overtone/test/check.h"
+#include "overtone/transcription/midi_writer.h"
+#include "overtone/transcription/polyphonic_transcriber.h"
+#include "overtone/transcription/yin_tracker.h"
+#include "overtone/unet_separator/spectral_unet.h"
 
 #include <cmath>
 #include <filesystem>
@@ -22,28 +22,28 @@
 #include <set>
 #include <string>
 
-using mna::cnn_transcriber::CqtCnnTranscriber;
-using mna::core::AddDrumHit;
-using mna::core::AddWhiteNoiseSnr;
-using mna::core::AudioBuffer;
-using mna::core::SynthNotes;
-using mna::notation::EstimateKey;
-using mna::notation::GuitarStandardTuning;
-using mna::notation::MusicXmlOptions;
-using mna::notation::QuantizeNotes;
-using mna::notation::RenderAsciiTab;
-using mna::notation::RenderMusicXml;
-using mna::notation::SolveTablature;
-using mna::notation::TrackBeats;
-using mna::recognition::FingerprintDatabase;
-using mna::separation::HpssSeparator;
-using mna::transcription::MidiWriteOptions;
-using mna::transcription::PolyphonicTranscriber;
-using mna::transcription::WriteMidiFile;
-using mna::transcription::YinTranscriber;
-using mna::unet_separator::UNetSeparator;
+using overtone::cnn_transcriber::CqtCnnTranscriber;
+using overtone::core::AddDrumHit;
+using overtone::core::AddWhiteNoiseSnr;
+using overtone::core::AudioBuffer;
+using overtone::core::SynthNotes;
+using overtone::notation::EstimateKey;
+using overtone::notation::GuitarStandardTuning;
+using overtone::notation::MusicXmlOptions;
+using overtone::notation::QuantizeNotes;
+using overtone::notation::RenderAsciiTab;
+using overtone::notation::RenderMusicXml;
+using overtone::notation::SolveTablature;
+using overtone::notation::TrackBeats;
+using overtone::recognition::FingerprintDatabase;
+using overtone::separation::HpssSeparator;
+using overtone::transcription::MidiWriteOptions;
+using overtone::transcription::PolyphonicTranscriber;
+using overtone::transcription::WriteMidiFile;
+using overtone::transcription::YinTranscriber;
+using overtone::unet_separator::UNetSeparator;
 
-MNA_TEST(end_to_end_pipeline_all_four_stages) {
+OVT_TEST(end_to_end_pipeline_all_four_stages) {
   constexpr int kSampleRate = 16000;
   constexpr double kDurationSec = 4.0;
 
@@ -94,39 +94,39 @@ MNA_TEST(end_to_end_pipeline_all_four_stages) {
   db.AddTrack("TargetSong", mix);
   const AudioBuffer query = AddWhiteNoiseSnr(mix.Slice(0.75, 3.25), 5.0, 123);
   const auto matches = db.Match(query, 2);
-  MNA_EXPECT_TRUE(!matches.empty());
-  MNA_EXPECT_EQ(matches[0].title, std::string("TargetSong"));
-  MNA_EXPECT_NEAR(matches[0].offset_sec, 0.75, 0.20);
+  OVT_EXPECT_TRUE(!matches.empty());
+  OVT_EXPECT_EQ(matches[0].title, std::string("TargetSong"));
+  OVT_EXPECT_NEAR(matches[0].offset_sec, 0.75, 0.20);
 
   // Stage 2: HPSS baseline and trained U-Net stem separation.
   const auto hpss_stems = HpssSeparator().Separate(mix);
-  MNA_EXPECT_EQ(hpss_stems.vocals.num_frames(), mix.num_frames());
-  UNetSeparator unet(MNA_DEFAULT_UNET_MODEL);
+  OVT_EXPECT_EQ(hpss_stems.vocals.num_frames(), mix.num_frames());
+  UNetSeparator unet(OVT_DEFAULT_UNET_MODEL);
   const auto unet_stems = unet.Separate(mix);
-  MNA_EXPECT_EQ(unet_stems.vocals.num_frames(), mix.num_frames());
-  MNA_EXPECT_EQ(unet_stems.bass.num_frames(), mix.num_frames());
-  MNA_EXPECT_EQ(unet_stems.drums.num_frames(), mix.num_frames());
-  MNA_EXPECT_EQ(unet_stems.other.num_frames(), mix.num_frames());
+  OVT_EXPECT_EQ(unet_stems.vocals.num_frames(), mix.num_frames());
+  OVT_EXPECT_EQ(unet_stems.bass.num_frames(), mix.num_frames());
+  OVT_EXPECT_EQ(unet_stems.drums.num_frames(), mix.num_frames());
+  OVT_EXPECT_EQ(unet_stems.other.num_frames(), mix.num_frames());
 
   // Stage 3: YIN, polyphonic salience, and trained CQT CNN transcription.
   const auto yin_notes = YinTranscriber().Transcribe(melody, "vocals");
-  MNA_EXPECT_TRUE(yin_notes.size() >= 6);
+  OVT_EXPECT_TRUE(yin_notes.size() >= 6);
 
   const auto poly_notes = PolyphonicTranscriber().Transcribe(chord, "guitar");
   std::set<int> poly_pcs;
   for (const auto& n : poly_notes) poly_pcs.insert(n.midi_pitch % 12);
-  MNA_EXPECT_TRUE(poly_pcs.count(0) > 0 && poly_pcs.count(4) > 0 &&
+  OVT_EXPECT_TRUE(poly_pcs.count(0) > 0 && poly_pcs.count(4) > 0 &&
                   poly_pcs.count(7) > 0);
 
-  CqtCnnTranscriber cnn(MNA_DEFAULT_CNN_MODEL);
+  CqtCnnTranscriber cnn(OVT_DEFAULT_CNN_MODEL);
   const auto cnn_notes = cnn.Transcribe(melody, "vocals");
-  MNA_EXPECT_TRUE(cnn_notes.size() >= 5);
+  OVT_EXPECT_TRUE(cnn_notes.size() >= 5);
 
   const auto midi_path =
-      (std::filesystem::temp_directory_path() / "mna_pipeline_test.mid")
+      (std::filesystem::temp_directory_path() / "ovt_pipeline_test.mid")
           .string();
   WriteMidiFile(midi_path, poly_notes, MidiWriteOptions{});
-  MNA_EXPECT_TRUE(std::filesystem::file_size(midi_path) > 20);
+  OVT_EXPECT_TRUE(std::filesystem::file_size(midi_path) > 20);
   std::filesystem::remove(midi_path);
 
   // Stage 4: Beat tracking, key estimation, quantization, Viterbi tab, XML.
@@ -134,19 +134,19 @@ MNA_TEST(end_to_end_pipeline_all_four_stages) {
   const auto grid = TrackBeats(mix);
   const bool tempo_matches =
       std::abs(grid.bpm - 120.0) <= 5.0 || std::abs(grid.bpm - 60.0) <= 3.0;
-  MNA_EXPECT_TRUE(tempo_matches);
+  OVT_EXPECT_TRUE(tempo_matches);
 
   // The C-E-G-C-G-E-C melody resolves unambiguously to C major.
   const auto key = EstimateKey(yin_notes);
-  MNA_EXPECT_EQ(key.tonic_pitch_class, 0);
-  MNA_EXPECT_TRUE(!key.is_minor);
+  OVT_EXPECT_EQ(key.tonic_pitch_class, 0);
+  OVT_EXPECT_TRUE(!key.is_minor);
 
   const auto score = QuantizeNotes(poly_notes, grid, key);
   const auto tuning = GuitarStandardTuning();
   const auto tab_notes = SolveTablature(score, tuning);
-  MNA_EXPECT_TRUE(!tab_notes.empty());
+  OVT_EXPECT_TRUE(!tab_notes.empty());
   for (const auto& tn : tab_notes) {
-    MNA_EXPECT_EQ(tuning.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
+    OVT_EXPECT_EQ(tuning.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
                       tn.fret,
                   tn.midi_pitch);
   }
@@ -155,14 +155,14 @@ MNA_TEST(end_to_end_pipeline_all_four_stages) {
   xml_opts.title = "Pipeline Integration";
   xml_opts.tuning = tuning;
   const std::string xml = RenderMusicXml(score, tab_notes, xml_opts);
-  MNA_EXPECT_TRUE(xml.find("version=\"4.0\"") != std::string::npos);
-  MNA_EXPECT_TRUE(xml.find("<staff-details lines=\"6\">") != std::string::npos);
-  MNA_EXPECT_TRUE(xml.find("<fret>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml.find("version=\"4.0\"") != std::string::npos);
+  OVT_EXPECT_TRUE(xml.find("<staff-details lines=\"6\">") != std::string::npos);
+  OVT_EXPECT_TRUE(xml.find("<fret>") != std::string::npos);
 
   const std::string ascii =
       RenderAsciiTab(tab_notes, tuning, score.divisions, 4);
-  MNA_EXPECT_TRUE(ascii.find("e|") != std::string::npos);
-  MNA_EXPECT_TRUE(ascii.find("E|") != std::string::npos);
+  OVT_EXPECT_TRUE(ascii.find("e|") != std::string::npos);
+  OVT_EXPECT_TRUE(ascii.find("E|") != std::string::npos);
 }
 
-MNA_MAIN()
+OVT_MAIN()

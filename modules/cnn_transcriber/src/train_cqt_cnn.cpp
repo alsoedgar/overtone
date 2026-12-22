@@ -1,6 +1,6 @@
 #include "dataset.h"
-#include "mna/cnn_transcriber/cqt_cnn.h"
-#include "mna/ml/optimizer.h"
+#include "overtone/cnn_transcriber/cqt_cnn.h"
+#include "overtone/ml/optimizer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -28,7 +28,7 @@ struct TrainOptions {
   float onset_pos_weight = 12.0f;
   float onset_loss_weight = 1.5f;
   std::uint32_t seed = 42;
-  std::string output_path = "modules/cnn_transcriber/models/cqt_cnn_synth.mnamlw";
+  std::string output_path = "modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw";
 };
 
 std::string RequireValue(int& i, int argc, char** argv, const char* flag) {
@@ -68,7 +68,7 @@ TrainOptions ParseArgs(int argc, char** argv) {
           << "Usage: train_cqt_cnn [--epochs N] [--train-clips N] [--val-clips N]\n"
           << "                     [--batch-size N] [--lr F] [--seed N]\n"
           << "                     [--frame-pos-weight F] [--onset-pos-weight F]\n"
-          << "                     [--output <path.mnamlw>]\n";
+          << "                     [--output <path.ovtmlw>]\n";
       std::exit(0);
     } else {
       throw std::invalid_argument("Unknown argument: " + arg);
@@ -89,27 +89,27 @@ int main(int argc, char** argv) {
     const TrainOptions opts = ParseArgs(argc, argv);
     const auto t0 = std::chrono::steady_clock::now();
 
-    mna::cnn_transcriber::CqtCnnConfig config;
-    const mna::spectral::CqtKernelBank bank(
-        mna::cnn_transcriber::MakeCqtConfig(config), 1.0);
+    overtone::cnn_transcriber::CqtCnnConfig config;
+    const overtone::spectral::CqtKernelBank bank(
+        overtone::cnn_transcriber::MakeCqtConfig(config), 1.0);
 
     std::cout << "Generating synthetic dataset (train=" << opts.train_clips
               << ", val=" << opts.val_clips
               << ", duration=" << opts.clip_duration_sec << "s)...\n";
-    mna::cnn_transcriber::DatasetSpec train_spec;
+    overtone::cnn_transcriber::DatasetSpec train_spec;
     train_spec.num_clips = opts.train_clips;
     train_spec.clip_duration_sec = opts.clip_duration_sec;
     train_spec.seed = opts.seed * 1009u + 17u;
 
-    mna::cnn_transcriber::DatasetSpec val_spec;
+    overtone::cnn_transcriber::DatasetSpec val_spec;
     val_spec.num_clips = opts.val_clips;
     val_spec.clip_duration_sec = opts.clip_duration_sec;
     val_spec.seed = opts.seed * 2027u + 911u;
 
-    const std::vector<mna::cnn_transcriber::DatasetClip> train_clips =
-        mna::cnn_transcriber::GenerateSyntheticDataset(config, bank, train_spec);
-    const std::vector<mna::cnn_transcriber::DatasetClip> val_clips =
-        mna::cnn_transcriber::GenerateSyntheticDataset(config, bank, val_spec);
+    const std::vector<overtone::cnn_transcriber::DatasetClip> train_clips =
+        overtone::cnn_transcriber::GenerateSyntheticDataset(config, bank, train_spec);
+    const std::vector<overtone::cnn_transcriber::DatasetClip> val_clips =
+        overtone::cnn_transcriber::GenerateSyntheticDataset(config, bank, val_spec);
 
     std::vector<FrameSample> samples;
     for (std::size_t ci = 0; ci < train_clips.size(); ++ci) {
@@ -118,14 +118,14 @@ int main(int argc, char** argv) {
       }
     }
 
-    mna::cnn_transcriber::CqtPitchOnsetCnn model(config, opts.seed);
+    overtone::cnn_transcriber::CqtPitchOnsetCnn model(config, opts.seed);
     std::cout << "Model params: " << model.NumParameters()
               << " | Train frames: " << samples.size()
               << " | pos_w(frame=" << opts.frame_pos_weight
               << ", onset=" << opts.onset_pos_weight << ")\n";
 
-    const mna::cnn_transcriber::EvalMetrics init_val =
-        mna::cnn_transcriber::EvaluateDataset(
+    const overtone::cnn_transcriber::EvalMetrics init_val =
+        overtone::cnn_transcriber::EvaluateDataset(
             model, val_clips, config, opts.frame_pos_weight,
             opts.onset_pos_weight);
     std::cout << std::fixed << std::setprecision(4)
@@ -135,18 +135,18 @@ int main(int argc, char** argv) {
               << " | onset_frm F1=" << init_val.onset_f1
               << " | note_on F1=" << init_val.note_onset_f1 << "\n";
 
-    mna::ml::AdamConfig adam_cfg;
+    overtone::ml::AdamConfig adam_cfg;
     adam_cfg.learning_rate = opts.lr;
     adam_cfg.weight_decay = opts.weight_decay;
     adam_cfg.grad_clip_norm = 5.0f;
-    mna::ml::AdamOptimizer optimizer(model.Parameters(), adam_cfg);
+    overtone::ml::AdamOptimizer optimizer(model.Parameters(), adam_cfg);
 
     std::mt19937 rng(opts.seed + 777u);
     const int p_count = config.num_pitches;
     const int half = config.context_frames / 2;
 
     double best_score = -1.0;
-    mna::cnn_transcriber::EvalMetrics best_metrics = init_val;
+    overtone::cnn_transcriber::EvalMetrics best_metrics = init_val;
     int best_epoch = 0;
 
     const std::filesystem::path out_path(opts.output_path);
@@ -166,9 +166,9 @@ int main(int argc, char** argv) {
             samples.size(), start + static_cast<std::size_t>(opts.batch_size));
         const int n = static_cast<int>(end - start);
 
-        mna::ml::Tensor x(n, 3, p_count, config.context_frames);
-        mna::ml::Tensor y_frame(n, p_count, 1, 1);
-        mna::ml::Tensor y_onset(n, p_count, 1, 1);
+        overtone::ml::Tensor x(n, 3, p_count, config.context_frames);
+        overtone::ml::Tensor y_frame(n, p_count, 1, 1);
+        overtone::ml::Tensor y_onset(n, p_count, 1, 1);
 
         for (int bi = 0; bi < n; ++bi) {
           const FrameSample s = samples[start + static_cast<std::size_t>(bi)];
@@ -196,13 +196,13 @@ int main(int argc, char** argv) {
         }
 
         optimizer.ZeroGrad();
-        const mna::cnn_transcriber::CnnLogits logits = model.Forward(x);
+        const overtone::cnn_transcriber::CnnLogits logits = model.Forward(x);
 
-        mna::ml::Tensor d_frame;
-        mna::ml::Tensor d_onset;
-        const float f_loss = mna::cnn_transcriber::WeightedBceWithLogitsLoss(
+        overtone::ml::Tensor d_frame;
+        overtone::ml::Tensor d_onset;
+        const float f_loss = overtone::cnn_transcriber::WeightedBceWithLogitsLoss(
             logits.frame_logits, y_frame, d_frame, opts.frame_pos_weight);
-        const float o_loss = mna::cnn_transcriber::WeightedBceWithLogitsLoss(
+        const float o_loss = overtone::cnn_transcriber::WeightedBceWithLogitsLoss(
             logits.onset_logits, y_onset, d_onset, opts.onset_pos_weight);
         for (float& g : d_onset.data) {
           g *= opts.onset_loss_weight;
@@ -217,8 +217,8 @@ int main(int argc, char** argv) {
       }
 
       const double b_denom = (batches > 0) ? static_cast<double>(batches) : 1.0;
-      const mna::cnn_transcriber::EvalMetrics val =
-          mna::cnn_transcriber::EvaluateDataset(
+      const overtone::cnn_transcriber::EvalMetrics val =
+          overtone::cnn_transcriber::EvaluateDataset(
               model, val_clips, config, opts.frame_pos_weight,
               opts.onset_pos_weight);
 

@@ -1,4 +1,4 @@
-#include "mna/notation/ascii_tab.h"
+#include "overtone/notation/ascii_tab.h"
 
 #include <algorithm>
 #include <cctype>
@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace mna::notation {
+namespace overtone::notation {
 namespace {
 
 std::vector<std::string> BuildStringLabels(const Tuning& tuning) {
@@ -15,7 +15,7 @@ std::vector<std::string> BuildStringLabels(const Tuning& tuning) {
   std::size_t max_len = 1;
 
   for (std::size_t i = 0; i < n; ++i) {
-    labels[i] = mna::core::PitchClassName(tuning.open_midi[i], false);
+    labels[i] = overtone::core::PitchClassName(tuning.open_midi[i], false);
     // Lowercase high E4 (or the higher octave of duplicate string letters) to
     // match conventional guitar tablature labels (e, B, G, D, A, E).
     const bool high_e = (i == 0 && tuning.open_midi[i] >= 64 &&
@@ -23,7 +23,7 @@ std::vector<std::string> BuildStringLabels(const Tuning& tuning) {
     bool has_lower_duplicate = false;
     for (std::size_t j = 0; j < n; ++j) {
       if (j == i) continue;
-      if (mna::core::PitchClassName(tuning.open_midi[j], false) == labels[i] &&
+      if (overtone::core::PitchClassName(tuning.open_midi[j], false) == labels[i] &&
           tuning.open_midi[j] < tuning.open_midi[i]) {
         has_lower_duplicate = true;
         break;
@@ -44,7 +44,7 @@ std::vector<std::string> BuildStringLabels(const Tuning& tuning) {
 
 }  // namespace
 
-std::string RenderAsciiTab(const std::vector<mna::core::TabNote>& tab_notes,
+std::string RenderAsciiTab(const std::vector<overtone::core::TabNote>& tab_notes,
                            const Tuning& tuning, int divisions,
                            int beats_per_measure, int chars_per_measure) {
   const std::size_t num_strings = tuning.open_midi.size();
@@ -108,4 +108,4 @@ std::string RenderAsciiTab(const std::vector<mna::core::TabNote>& tab_notes,
   return out.str();
 }
 
-}  // namespace mna::notation
+}  // namespace overtone::notation

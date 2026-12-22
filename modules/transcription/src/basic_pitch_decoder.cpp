@@ -1,6 +1,6 @@
-#include "mna/transcription/basic_pitch_decoder.h"
+#include "overtone/transcription/basic_pitch_decoder.h"
 
-#include "mna/core/dsp.h"
+#include "overtone/core/dsp.h"
 
 #include <algorithm>
 #include <array>
@@ -12,13 +12,13 @@
 #include <utility>
 #include <vector>
 
-#ifdef MNA_USE_ONNXRUNTIME
+#ifdef OVT_USE_ONNXRUNTIME
 #include <onnxruntime_cxx_api.h>
 #endif
 
-namespace mna::transcription {
+namespace overtone::transcription {
 
-std::vector<mna::core::NoteEvent> DecodeBasicPitchOutputs(
+std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
     const BasicPitchOutputs& out, const BasicPitchConfig& config,
     const std::string& instrument) {
   if (out.num_frames <= 0 || config.num_pitches <= 0 ||
@@ -50,7 +50,7 @@ std::vector<mna::core::NoteEvent> DecodeBasicPitchOutputs(
   const int p_count = config.num_pitches;
   const int half_contour_win = std::max(1, bins_per_semi / 2);
 
-  std::vector<mna::core::NoteEvent> notes;
+  std::vector<overtone::core::NoteEvent> notes;
 
   for (int p = 0; p < p_count; ++p) {
     std::vector<int> onset_frames;
@@ -114,7 +114,7 @@ std::vector<mna::core::NoteEvent> DecodeBasicPitchOutputs(
           out.onset[static_cast<std::size_t>(t_start) * num_pitches +
                     static_cast<std::size_t>(p)];
 
-      mna::core::NoteEvent ev;
+      overtone::core::NoteEvent ev;
       ev.start_sec = start_sec;
       ev.end_sec = end_sec;
       ev.midi_pitch = config.midi_offset + p;
@@ -131,7 +131,7 @@ std::vector<mna::core::NoteEvent> DecodeBasicPitchOutputs(
                                     center_bin + half_contour_win);
         const double cents_per_bin = 100.0 / static_cast<double>(bins_per_semi);
 
-        std::vector<mna::core::PitchBendPoint> bends;
+        std::vector<overtone::core::PitchBendPoint> bends;
         bends.reserve(static_cast<std::size_t>(t_end - t_start));
         bool any_nonzero = false;
 
@@ -151,7 +151,7 @@ std::vector<mna::core::NoteEvent> DecodeBasicPitchOutputs(
             const double cents =
                 static_cast<double>(best_bin - center_bin) * cents_per_bin;
             if (std::abs(cents) > 1e-6) any_nonzero = true;
-            bends.push_back(mna::core::PitchBendPoint{
+            bends.push_back(overtone::core::PitchBendPoint{
                 static_cast<double>(t) * frame_dur_sec, cents});
           }
         }
@@ -165,7 +165,7 @@ std::vector<mna::core::NoteEvent> DecodeBasicPitchOutputs(
   }
 
   std::sort(notes.begin(), notes.end(),
-            [](const mna::core::NoteEvent& a, const mna::core::NoteEvent& b) {
+            [](const overtone::core::NoteEvent& a, const overtone::core::NoteEvent& b) {
               if (a.start_sec != b.start_sec) return a.start_sec < b.start_sec;
               return a.midi_pitch < b.midi_pitch;
             });
@@ -177,21 +177,21 @@ OnnxBasicPitchTranscriber::OnnxBasicPitchTranscriber(std::string model_path,
     : model_path_(std::move(model_path)), config_(std::move(config)) {}
 
 bool OnnxBasicPitchTranscriber::IsAvailable() {
-#ifdef MNA_USE_ONNXRUNTIME
+#ifdef OVT_USE_ONNXRUNTIME
   return true;
 #else
   return false;
 #endif
 }
 
-std::vector<mna::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
-    const mna::core::AudioBuffer& audio, const std::string& instrument) const {
-#ifndef MNA_USE_ONNXRUNTIME
+std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
+    const overtone::core::AudioBuffer& audio, const std::string& instrument) const {
+#ifndef OVT_USE_ONNXRUNTIME
   (void)audio;
   (void)instrument;
   throw std::runtime_error(
       "OnnxBasicPitchTranscriber is disabled; rebuild with "
-      "-DMUSICNOTEAI_USE_ONNXRUNTIME=ON and -DONNXRUNTIME_ROOT=<path>");
+      "-DOVERTONE_USE_ONNXRUNTIME=ON and -DONNXRUNTIME_ROOT=<path>");
 #else
   if (model_path_.empty() || !std::filesystem::exists(model_path_)) {
     throw std::runtime_error("Basic Pitch ONNX model not found: " +
@@ -200,15 +200,15 @@ std::vector<mna::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
   if (audio.empty() || audio.sample_rate <= 0) return {};
 
   constexpr int kBasicPitchSampleRate = 22050;
-  const mna::core::AudioBuffer mono_src =
+  const overtone::core::AudioBuffer mono_src =
       audio.channels == 1 ? audio : audio.ToMono();
-  const mna::core::AudioBuffer mono =
+  const overtone::core::AudioBuffer mono =
       (mono_src.sample_rate == kBasicPitchSampleRate)
           ? mono_src
-          : mna::core::ResampleAudio(mono_src, kBasicPitchSampleRate);
+          : overtone::core::ResampleAudio(mono_src, kBasicPitchSampleRate);
   if (mono.empty()) return {};
 
-  Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "mna_basic_pitch");
+  Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ovt_basic_pitch");
   Ort::SessionOptions opts;
   opts.SetIntraOpNumThreads(1);
 #ifdef _WIN32
@@ -285,4 +285,4 @@ std::vector<mna::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
 #endif
 }
 
-}  // namespace mna::transcription
+}  // namespace overtone::transcription

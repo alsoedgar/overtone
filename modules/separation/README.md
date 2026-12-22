@@ -1,22 +1,22 @@
-# Stage 2: Instrument / Stem Separation (`mna_separation`)
+# Stage 2: Instrument / Stem Separation (`ovt_separation`)
 
-Implements the `mna::core::Separator` interface with two backends:
+Implements the `overtone::core::Separator` interface with two backends:
 
 1. **`HpssSeparator`** — Zero-dependency ground-up DSP baseline based on D. FitzGerald, *"Harmonic/Percussive Separation Using Median Filtering"* (DAFx 2010), extended with Wiener soft masks, smooth frequency crossovers, and stereo mid/side vocal routing.
-2. **`OnnxDemucsSeparator`** — Optional HTDemucs (Demucs v4) execution wrapper guarded by `MUSICNOTEAI_USE_ONNXRUNTIME` / `MNA_USE_ONNXRUNTIME`.
+2. **`OnnxDemucsSeparator`** — Optional HTDemucs (Demucs v4) execution wrapper guarded by `OVERTONE_USE_ONNXRUNTIME` / `OVT_USE_ONNXRUNTIME`.
 
 ## HPSS / Wiener Baseline
 
 `HpssSeparator` provides both:
 
 - `SeparateHarmonicPercussive(const AudioBuffer& mix)` returning `{ harmonic, percussive }` for direct preprocessing (for example, feeding clean harmonic audio to transcription or percussive audio to onset/beat tracking).
-- `Separate(const AudioBuffer& mix)` returning `mna::core::StemSet { vocals, bass, drums, other }`.
+- `Separate(const AudioBuffer& mix)` returning `overtone::core::StemSet { vocals, bass, drums, other }`.
 
 ### Signal Flow & Invariants
 
-1. **STFT analysis**: Periodic Hann window (`fft_size = 2048`, `hop_size = 512`), analyzed per channel via `mna::core::Stft`.
+1. **STFT analysis**: Periodic Hann window (`fft_size = 2048`, `hop_size = 512`), analyzed per channel via `overtone::core::Stft`.
 2. **Joint magnitude estimate**: For multichannel inputs, computes $\sqrt{\frac{1}{C}\sum_c |X_c|^2}$ so out-of-phase stereo material retains full energy in the median filter estimates.
-3. **Median filtering**: Horizontal median across time (`harmonic_kernel = 17`) yields $H$, and vertical median across frequency (`percussive_kernel = 17`) yields $P$, using `mna::core::ComputeMedian` with a single reusable scratch buffer and truncated boundary windows.
+3. **Median filtering**: Horizontal median across time (`harmonic_kernel = 17`) yields $H$, and vertical median across frequency (`percussive_kernel = 17`) yields $P$, using `overtone::core::ComputeMedian` with a single reusable scratch buffer and truncated boundary windows.
 4. **Wiener soft masks** ($p = 2.0$):
    $$m_h = \frac{H^p}{H^p + P^p}, \qquad m_p = 1 - m_h$$
    ensuring exact partition of unity ($m_h + m_p = 1$).
@@ -49,7 +49,7 @@ Standard PyTorch HTDemucs contains ops that break direct ONNX tracing (`torch.st
    pip install "git+https://github.com/HRSadeghi/demucs-onnx.git#subdirectory=python"
    ```
 2. Export your target HTDemucs variant (`htdemucs`, `htdemucs_ft`, or `htdemucs_6s`) using the package's exporter so STFT/ISTFT remain outside the graph (matching `segment_samples = 343980` at `44100 Hz`, `overlap = 0.25`) and fused multi-head attention, `Fraction`, and `randrange` ops are removed.
-3. Expected externalized I/O contract (matched against `mna::core::Stft`/`Istft` with `fft_size = 4096`, `hop_size = 1024`, periodic Hann window, Nyquist bin dropped):
+3. Expected externalized I/O contract (matched against `overtone::core::Stft`/`Istft` with `fft_size = 4096`, `hop_size = 1024`, periodic Hann window, Nyquist bin dropped):
    - Time branch input: `[1, 2, segment_samples]` (`float32`)
    - Frequency branch input: `[1, 4, 2048, num_frames]` (`float32`, ordered `L_re, L_im, R_re, R_im`)
    - Output stems order: `[drums, bass, other, vocals]`
@@ -57,9 +57,9 @@ Standard PyTorch HTDemucs contains ops that break direct ONNX tracing (`torch.st
 ### Building with ONNX Runtime
 
 ```bash
-cmake -B build -DMUSICNOTEAI_USE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=/path/to/onnxruntime
+cmake -B build -DOVERTONE_USE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=/path/to/onnxruntime
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-When enabled, `mna_separation` links `mna_onnxruntime` (defining `MNA_USE_ONNXRUNTIME=1`), `OnnxDemucsSeparator::IsAvailable()` returns `true`, and `OnnxDemucsSeparator` initializes `Ort::Env` / `Ort::Session` with `mna::core::ResampleAudio`, `Stft`, and `Istft` handling externalized transforms. Finish wiring the output-tensor post-processing/overlap-add loop to match the exact output signature emitted by your exported graph revision.
+When enabled, `ovt_separation` links `ovt_onnxruntime` (defining `OVT_USE_ONNXRUNTIME=1`), `OnnxDemucsSeparator::IsAvailable()` returns `true`, and `OnnxDemucsSeparator` initializes `Ort::Env` / `Ort::Session` with `overtone::core::ResampleAudio`, `Stft`, and `Istft` handling externalized transforms. Finish wiring the output-tensor post-processing/overlap-add loop to match the exact output signature emitted by your exported graph revision.

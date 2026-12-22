@@ -1,11 +1,11 @@
-#include "mna/ml/tensor.h"
+#include "overtone/ml/tensor.h"
 
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
-namespace mna::ml {
+namespace overtone::ml {
 namespace {
 
 std::size_t ComputeElementCount(int n_dim, int c_dim, int h_dim, int w_dim) {
@@ -79,4 +79,4 @@ void Tensor::Fill(float value) {
   std::fill(data.begin(), data.end(), value);
 }
 
-}  // namespace mna::ml
+}  // namespace overtone::ml

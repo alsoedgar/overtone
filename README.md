@@ -49,9 +49,16 @@ overtone transcribe song.wav out.mid --backend yin|poly|cnn [--model path]
 overtone score song.wav score.musicxml --instrument guitar|dropd|bass|ukulele --backend yin|poly|cnn [--chords]
 overtone pipeline mix.wav out\ --instrument guitar --sep hpss|unet --transcribe yin|poly|cnn [--sep-model path] [--transcribe-model path] [--chords]
 overtone live song.wav [--viz ansi|plain] [--no-color] [--no-tab] [--fps 12] [--loop] [--json-out stream.ndjson|-]
-overtone serve song.wav [--host 127.0.0.1] [--port 8765] [--no-open] [--sep hpss|unet] [--transcribe yin|poly|cnn]
+overtone serve [song.wav] [--host 127.0.0.1] [--port 8765] [--no-open] [--allow-ytdlp] [--sep hpss|unet] [--transcribe yin|poly|cnn]
 overtone demo out\demo
 ```
+
+### Interactive Studio Web UI (`overtone serve`)
+- Starts with your audio file or the built-in demo riff when no file is passed.
+- **Upload & Record**: drag-and-drop or browse WAV/MP3/FLAC/OGG/M4A files (up to 64 MB), or record a riff straight from your mic (`Record Clip` encodes mono PCM16 WAV in-browser for zero-dependency analysis).
+- **Audio Replay & Stem Audition**: real `<audio>` playback synced to the playhead via HTTP `Range` (`206`), switch between `Mix` / `Vocals` / `Bass` / `Drums` / `Other`, adjust speed (`0.5x–2.0x`), click any note/fret/measure to seek, and loop `[A..B]` regions.
+- **Interactive Note & Tab Editor**: select notes/frets with mouse or `←`/`→`, adjust pitch `±1`/`±12` (`↑`/`↓`), shift strings preserving pitch, edit fret numbers directly (`0..24`), nudge start/duration, add/delete notes, undo/redo (`Ctrl+Z`/`Ctrl+Y`), preview with the built-in Web Audio plucked synth (`Preview Tone` / `Play Edited`), run `Auto-Fret (Viterbi)`, save edits back to C++, and export updated **MusicXML 4.0** and **SMF MIDI**.
+- **URL / Search Bar**: song names return safe YouTube/Spotify search links; Spotify URLs clearly report DRM protection and link to `Tab Audio` live capture; YouTube URLs require explicit `--allow-ytdlp` plus user-installed `yt-dlp` and `ffmpeg` on `PATH` and permission confirmation (no cookies or bypass flags).
 
 ### Audio Input Notes
 - **Local files**: WAV (`PCM 8/16/24/32` and `IEEE float32`) decodes natively with zero external dependencies. MP3, FLAC, OGG, Opus, and M4A decode automatically through `ffmpeg` if installed on `PATH`.

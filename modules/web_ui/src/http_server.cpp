@@ -1,86 +1,480 @@
-#include "assets_html.h"
 #include "overtone/web_ui/http_server.h"
 
+#include "assets_html.h"
+#include "json_parser.h"
 #include "overtone/analysis/json_writer.h"
+#include "overtone/core/audio_io.h"
+#include "overtone/core/process.h"
+#include "overtone/core/wav.h"
+#include "url_guard.h"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <chrono>
-#include <cstdlib>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <random>
 #include <sstream>
+#include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace overtone::web_ui {
 namespace {
 
-constexpr int kMaxClients = 16;
-constexpr std::size_t kMaxRequestBytes = 16384;
+constexpr int kMaxClients = 32;
+constexpr std::size_t kMaxHeaderBytes = 16384;
+constexpr std::size_t kMaxJsonBodyBytes = 1024u * 1024u;
+constexpr int kHeaderTimeoutMs = 5000;
+constexpr int kBodyIdleTimeoutMs = 5000;
+constexpr int kAudioSendTimeoutMs = 15000;
+constexpr std::size_t kIoChunkBytes = 65536;
+constexpr int kYtdlpTimeoutMs = 90000;
+constexpr std::uint64_t kMaxDecodedBytes = 256ULL * 1024ULL * 1024ULL;
 
-std::string ExtractJsonStringField(const std::string& body,
-                                   const std::string& key) {
-  const std::string needle = "\"" + key + "\"";
-  const auto pos = body.find(needle);
-  if (pos == std::string::npos) return {};
-  const auto colon = body.find(':', pos + needle.size());
-  if (colon == std::string::npos) return {};
-  const auto q1 = body.find('"', colon + 1);
-  if (q1 == std::string::npos) return {};
-  const auto q2 = body.find('"', q1 + 1);
-  if (q2 == std::string::npos) return {};
-  return body.substr(q1 + 1, q2 - q1 - 1);
+namespace fs = std::filesystem;
+
+std::string ToLowerAscii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    out.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return out;
 }
 
-bool ExtractJsonNumberField(const std::string& body, const std::string& key,
-                            double* out_value) {
-  const std::string needle = "\"" + key + "\"";
-  const auto pos = body.find(needle);
-  if (pos == std::string::npos) return false;
-  const auto colon = body.find(':', pos + needle.size());
-  if (colon == std::string::npos) return false;
-  std::size_t idx = colon + 1;
-  while (idx < body.size() && (body[idx] == ' ' || body[idx] == '\t')) ++idx;
-  char* end_ptr = nullptr;
-  const double v = std::strtod(body.c_str() + idx, &end_ptr);
-  if (end_ptr == body.c_str() + idx) return false;
-  *out_value = v;
+std::string TrimAscii(std::string_view s) {
+  std::size_t lo = 0;
+  std::size_t hi = s.size();
+  while (lo < hi && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r')) ++lo;
+  while (hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == '\t' || s[hi - 1] == '\r')) {
+    --hi;
+  }
+  return std::string(s.substr(lo, hi - lo));
+}
+
+bool ParseUint64Strict(std::string_view s, std::uint64_t* out) {
+  if (s.empty()) return false;
+  for (unsigned char c : s) {
+    if (c < '0' || c > '9') return false;
+  }
+  std::uint64_t v = 0;
+  const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+  if (res.ec != std::errc() || res.ptr != s.data() + s.size()) return false;
+  *out = v;
   return true;
 }
 
-std::string BuildHttpResponse(int status_code, const std::string& status_text,
-                              const std::string& content_type,
-                              const std::string& body,
-                              const std::string& extra_headers = {}) {
+std::string RandomHex32() {
+  std::random_device rd;
+  std::mt19937_64 gen(rd());
+  std::uniform_int_distribution<std::uint64_t> dist;
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(32);
+  for (int i = 0; i < 2; ++i) {
+    const std::uint64_t v = dist(gen);
+    for (int b = 60; b >= 0; b -= 4) {
+      out.push_back(kHex[(v >> b) & 0xFu]);
+    }
+  }
+  return out;
+}
+
+struct ScopedTempFile {
+  fs::path path;
+  ~ScopedTempFile() {
+    if (!path.empty()) {
+      std::error_code ec;
+      fs::remove(path, ec);
+    }
+  }
+};
+
+struct ScopedTempDir {
+  fs::path path;
+  ~ScopedTempDir() {
+    if (!path.empty()) {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  }
+};
+
+struct ExclusiveFile {
+#ifdef _WIN32
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  bool valid() const { return handle != INVALID_HANDLE_VALUE; }
+  bool WriteAll(const void* data, std::size_t len) {
+    const auto* ptr = static_cast<const unsigned char*>(data);
+    std::size_t off = 0;
+    while (off < len) {
+      const DWORD chunk = static_cast<DWORD>(
+          std::min<std::size_t>(len - off, 1u << 20));
+      DWORD written = 0;
+      if (!WriteFile(handle, ptr + off, chunk, &written, nullptr) ||
+          written == 0) {
+        return false;
+      }
+      off += written;
+    }
+    return true;
+  }
+  ~ExclusiveFile() {
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+  }
+#else
+  int fd = -1;
+  bool valid() const { return fd >= 0; }
+  bool WriteAll(const void* data, std::size_t len) {
+    const auto* ptr = static_cast<const unsigned char*>(data);
+    std::size_t off = 0;
+    while (off < len) {
+      const ssize_t n = write(fd, ptr + off, len - off);
+      if (n <= 0) return false;
+      off += static_cast<std::size_t>(n);
+    }
+    return true;
+  }
+  ~ExclusiveFile() {
+    if (fd >= 0) close(fd);
+  }
+#endif
+};
+
+ExclusiveFile OpenExclusiveTempFile(const fs::path& p) {
+  ExclusiveFile f;
+#ifdef _WIN32
+  f.handle = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
+  f.fd = open(p.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
+#endif
+  return f;
+}
+
+bool SendHttpRaw(SocketHandle sock, int status_code,
+                 const std::string& status_text,
+                 const std::string& content_type, const void* data,
+                 std::size_t len, const std::string& extra_headers = {},
+                 bool send_body = true) {
   std::ostringstream oss;
   oss << "HTTP/1.1 " << status_code << ' ' << status_text << "\r\n"
       << "Content-Type: " << content_type << "\r\n"
-      << "Content-Length: " << body.size() << "\r\n"
+      << "Content-Length: " << len << "\r\n"
       << "Cache-Control: no-store\r\n"
+      << "X-Content-Type-Options: nosniff\r\n"
       << "Connection: close\r\n"
-      << extra_headers << "\r\n"
-      << body;
-  return oss.str();
+      << extra_headers << "\r\n";
+  const std::string head = oss.str();
+  if (!SendAll(sock, head.data(), head.size())) return false;
+  if (send_body && len > 0) {
+    return SendAll(sock, static_cast<const char*>(data), len);
+  }
+  return true;
 }
 
-}  // namespace
+bool SendHttpString(SocketHandle sock, int status_code,
+                    const std::string& status_text,
+                    const std::string& content_type, const std::string& body,
+                    const std::string& extra_headers = {}) {
+  return SendHttpRaw(sock, status_code, status_text, content_type, body.data(),
+                     body.size(), extra_headers, true);
+}
 
-bool ParseHttpRequest(const std::string& raw, HttpRequest* out_req) {
-  if (!out_req) return false;
-  const auto line_end = raw.find("\r\n");
-  if (line_end == std::string::npos) return false;
-  std::istringstream line(raw.substr(0, line_end));
+bool SendJsonError(SocketHandle sock, int status_code,
+                   const std::string& status_text, const std::string& message,
+                   const std::string& code = {}) {
+  std::string body = "{\"ok\":false,\"error\":\"" +
+                     overtone::analysis::EscapeJsonString(message) + "\"";
+  if (!code.empty()) {
+    body += ",\"code\":\"" + overtone::analysis::EscapeJsonString(code) + "\"";
+  }
+  body += "}";
+  return SendHttpString(sock, status_code, status_text,
+                        "application/json; charset=utf-8", body);
+}
+
+bool IsMissingFfmpegError(const std::string& msg) {
+  return msg.find("ffmpeg") != std::string::npos ||
+         msg.find("ffprobe") != std::string::npos;
+}
+
+bool ParseRequestHeaders(const std::string& header_block, HttpRequest* out_req) {
+  out_req->headers.clear();
+  const auto first_end = header_block.find("\r\n");
+  if (first_end == std::string::npos) return false;
+
+  std::istringstream line(header_block.substr(0, first_end));
   std::string version;
   if (!(line >> out_req->method >> out_req->path >> version)) return false;
 
   const auto qpos = out_req->path.find('?');
   if (qpos != std::string::npos) {
+    out_req->query = out_req->path.substr(qpos + 1);
     out_req->path.resize(qpos);
+  } else {
+    out_req->query.clear();
   }
+
+  std::size_t pos = first_end + 2;
+  while (pos < header_block.size()) {
+    auto next = header_block.find("\r\n", pos);
+    const std::size_t end = (next == std::string::npos) ? header_block.size() : next;
+    const std::string_view hline(header_block.data() + pos, end - pos);
+    if (!hline.empty()) {
+      const auto colon = hline.find(':');
+      if (colon == std::string_view::npos) return false;
+      std::string key = ToLowerAscii(TrimAscii(hline.substr(0, colon)));
+      std::string val = TrimAscii(hline.substr(colon + 1));
+      if (key == "content-length") {
+        auto existing = out_req->headers.find(key);
+        if (existing != out_req->headers.end() && existing->second != val) {
+          return false;
+        }
+      }
+      out_req->headers[std::move(key)] = std::move(val);
+    }
+    if (next == std::string::npos) break;
+    pos = next + 2;
+  }
+  return true;
+}
+
+bool ReadExactBodyToString(SocketHandle sock, std::uint64_t content_len,
+                           std::string* body, int timeout_ms) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  body->reserve(static_cast<std::size_t>(content_len));
+  char buf[8192];
+  while (body->size() < content_len) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    const std::size_t want = static_cast<std::size_t>(
+        std::min<std::uint64_t>(sizeof(buf), content_len - body->size()));
+    bool timed_out = false;
+    const int n = RecvSomeEx(sock, buf, want, timeout_ms, &timed_out);
+    if (n <= 0) return false;
+    body->append(buf, static_cast<std::size_t>(n));
+  }
+  return true;
+}
+
+bool IsValidStemName(const std::string& stem) {
+  return stem == "mix" || stem == "vocals" || stem == "bass" ||
+         stem == "drums" || stem == "other";
+}
+
+bool IsValidInstrument(const std::string& s) {
+  return s == "guitar" || s == "dropd" || s == "bass" || s == "ukulele";
+}
+
+bool IsValidSeparator(const std::string& s) {
+  return s == "hpss" || s == "unet";
+}
+
+bool IsValidTranscriber(const std::string& s) {
+  return s == "yin" || s == "poly" || s == "cnn";
+}
+
+std::string SafeJsonString(const JsonValue* obj, const char* key,
+                           const std::string& fallback = {}) {
+  const JsonValue* v = obj ? obj->Find(key) : nullptr;
+  return (v && v->IsString()) ? v->str_val : fallback;
+}
+
+bool ParseTabNotesArray(const JsonValue& arr, int num_strings, int max_fret,
+                        const std::vector<int>& open_midi,
+                        std::vector<overtone::core::TabNote>* out,
+                        std::string* out_err) {
+  if (!arr.IsArray()) {
+    *out_err = "tab_notes must be an array";
+    return false;
+  }
+  out->clear();
+  out->reserve(arr.arr_val.size());
+  for (std::size_t i = 0; i < arr.arr_val.size(); ++i) {
+    const JsonValue& item = arr.arr_val[i];
+    if (!item.IsObject()) {
+      *out_err = "tab_notes element must be an object";
+      return false;
+    }
+    const JsonValue* js = item.Find("string_number");
+    const JsonValue* jf = item.Find("fret");
+    const JsonValue* jt = item.Find("tick");
+    const JsonValue* jd = item.Find("duration_ticks");
+    const JsonValue* jv = item.Find("velocity");
+    if (!js || !js->IsNumber() || !jf || !jf->IsNumber() || !jt ||
+        !jt->IsNumber() || !jd || !jd->IsNumber()) {
+      *out_err = "tab_notes element missing numeric fields";
+      return false;
+    }
+    const int s_num = static_cast<int>(std::llround(js->num_val));
+    const int fret = static_cast<int>(std::llround(jf->num_val));
+    const int tick = static_cast<int>(std::llround(jt->num_val));
+    const int dur = static_cast<int>(std::llround(jd->num_val));
+    if (s_num < 1 || s_num > num_strings) {
+      *out_err = "string_number out of range";
+      return false;
+    }
+    if (fret < 0 || fret > max_fret) {
+      *out_err = "fret out of range";
+      return false;
+    }
+    if (tick < 0 || dur < 1) {
+      *out_err = "tick must be >= 0 and duration_ticks >= 1";
+      return false;
+    }
+    overtone::core::TabNote tn;
+    tn.string_number = s_num;
+    tn.fret = fret;
+    tn.midi_pitch = open_midi[static_cast<std::size_t>(s_num - 1)] + fret;
+    tn.tick = tick;
+    tn.duration_ticks = dur;
+    tn.velocity = (jv && jv->IsNumber())
+                      ? std::clamp(static_cast<float>(jv->num_val), 0.0f, 1.0f)
+                      : 0.8f;
+    out->push_back(tn);
+  }
+  return true;
+}
+
+std::string SanitizeShortStderr(const std::string& raw) {
+  std::string out;
+  out.reserve(std::min<std::size_t>(raw.size(), 240));
+  for (unsigned char c : raw) {
+    if (out.size() >= 240) break;
+    if (c == '\r' || c == '\n' || c == '\t') {
+      out.push_back(' ');
+    } else if (c >= 0x20 && c < 0x7F) {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  return TrimAscii(out);
+}
+
+struct ScopedFlagReset {
+  std::atomic<bool>& flag;
+  ~ScopedFlagReset() { flag.store(false); }
+};
+
+}  // namespace
+
+std::string HttpRequest::Header(const std::string& lower_key) const {
+  const auto it = headers.find(lower_key);
+  return (it == headers.end()) ? std::string() : it->second;
+}
+
+std::string HttpRequest::QueryParam(const std::string& key) const {
+  std::size_t pos = 0;
+  while (pos < query.size()) {
+    const auto amp = query.find('&', pos);
+    const std::size_t end = (amp == std::string::npos) ? query.size() : amp;
+    const std::string_view pair(query.data() + pos, end - pos);
+    const auto eq = pair.find('=');
+    if (eq != std::string_view::npos) {
+      if (UrlDecode(pair.substr(0, eq)) == key) {
+        return UrlDecode(pair.substr(eq + 1));
+      }
+    } else if (UrlDecode(pair) == key) {
+      return {};
+    }
+    if (amp == std::string::npos) break;
+    pos = amp + 1;
+  }
+  return {};
+}
+
+bool ParseHttpRequest(const std::string& raw, HttpRequest* out_req) {
+  if (!out_req) return false;
   const auto body_sep = raw.find("\r\n\r\n");
+  const std::string header_block =
+      (body_sep == std::string::npos) ? raw : raw.substr(0, body_sep + 2);
+  if (!ParseRequestHeaders(header_block, out_req)) return false;
   if (body_sep != std::string::npos) {
     out_req->body = raw.substr(body_sep + 4);
   } else {
     out_req->body.clear();
   }
   return true;
+}
+
+ByteRange ParseHttpByteRange(const std::string& range_header,
+                             std::uint64_t total_len) {
+  ByteRange res;
+  if (range_header.empty()) return res;
+  if (range_header.size() < 6 ||
+      ToLowerAscii(std::string_view(range_header).substr(0, 6)) != "bytes=") {
+    return res;
+  }
+  const std::string_view spec(range_header.data() + 6, range_header.size() - 6);
+  if (spec.find(',') != std::string_view::npos) return res;
+  const auto dash = spec.find('-');
+  if (dash == std::string_view::npos) return res;
+
+  const std::string_view s_part = spec.substr(0, dash);
+  const std::string_view e_part = spec.substr(dash + 1);
+  if (s_part.empty() && e_part.empty()) return res;
+
+  res.has_range = true;
+  if (total_len == 0) {
+    res.satisfiable = false;
+    return res;
+  }
+
+  if (s_part.empty()) {
+    std::uint64_t suffix = 0;
+    if (!ParseUint64Strict(e_part, &suffix)) {
+      res.has_range = false;
+      return res;
+    }
+    if (suffix == 0) {
+      res.satisfiable = false;
+      return res;
+    }
+    const std::uint64_t len = std::min(suffix, total_len);
+    res.start = total_len - len;
+    res.end = total_len - 1;
+    return res;
+  }
+
+  std::uint64_t start = 0;
+  if (!ParseUint64Strict(s_part, &start)) {
+    res.has_range = false;
+    return res;
+  }
+  if (start >= total_len) {
+    res.satisfiable = false;
+    return res;
+  }
+  if (e_part.empty()) {
+    res.start = start;
+    res.end = total_len - 1;
+    return res;
+  }
+  std::uint64_t end = 0;
+  if (!ParseUint64Strict(e_part, &end) || end < start) {
+    res.has_range = false;
+    return res;
+  }
+  res.start = start;
+  res.end = std::min(end, total_len - 1);
+  return res;
 }
 
 std::string FormatSseEvent(const std::string& data,
@@ -95,24 +489,37 @@ std::string FormatSseEvent(const std::string& data,
 
 WebServer::WebServer(const overtone::analysis::LiveAnalyzer& analyzer,
                      WebServerConfig config)
-    : analyzer_(analyzer), config_(std::move(config)) {
+    : WebServer(std::shared_ptr<overtone::analysis::LiveAnalyzer>(
+                    std::shared_ptr<void>{},
+                    const_cast<overtone::analysis::LiveAnalyzer*>(&analyzer)),
+                std::move(config)) {}
+
+WebServer::WebServer(std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer,
+                     WebServerConfig config)
+    : config_(std::move(config)), active_analyzer_(std::move(analyzer)) {
   config_.stream_fps = std::clamp(config_.stream_fps, 2, 30);
   playing_ = config_.autoplay;
-  latest_snapshot_json_ =
-      overtone::analysis::SnapshotToJson(analyzer_.AnalyzeFrame(0.0, 0));
+  if (active_analyzer_) {
+    latest_snapshot_json_ =
+        overtone::analysis::SnapshotToJson(active_analyzer_->AnalyzeFrame(0.0, 0));
+  }
 }
 
 WebServer::~WebServer() { Stop(); }
 
 bool WebServer::Start(std::string* out_error) {
   if (running_.load()) return true;
+  if (!active_analyzer_) {
+    if (out_error) *out_error = "No analyzer session provided";
+    return false;
+  }
   if (!runtime_.ok()) {
     if (out_error) *out_error = "Socket runtime initialization failed";
     return false;
   }
 
-  listen_sock_ = ListenLoopbackTcp(config_.host, config_.port, &bound_port_,
-                                   out_error);
+  listen_sock_ =
+      ListenLoopbackTcp(config_.host, config_.port, &bound_port_, out_error);
   if (listen_sock_ == kInvalidSocket) return false;
 
   running_.store(true);
@@ -130,7 +537,7 @@ void WebServer::Stop() {
   if (accept_thread_.joinable()) accept_thread_.join();
   if (playback_thread_.joinable()) playback_thread_.join();
 
-  for (int i = 0; i < 40 && active_clients_.load() > 0; ++i) {
+  for (int i = 0; i < 200 && active_clients_.load() > 0; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
   }
 }
@@ -140,15 +547,144 @@ std::string WebServer::url() const {
   return "http://" + host + ":" + std::to_string(bound_port_) + "/";
 }
 
+std::string WebServer::ResolveModelPath(const std::string& backend) const {
+  if (backend == "unet") return config_.default_unet_model;
+  if (backend == "cnn") return config_.default_cnn_model;
+  return {};
+}
+
+std::shared_ptr<overtone::analysis::LiveAnalyzer> WebServer::GetActiveAnalyzer(
+    std::uint64_t* out_rev) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (out_rev) *out_rev = session_rev_;
+  return active_analyzer_;
+}
+
+void WebServer::ReplaceSession(
+    std::shared_ptr<overtone::analysis::LiveAnalyzer> next) {
+  std::string snap_json =
+      overtone::analysis::SnapshotToJson(next->AnalyzeFrame(0.0, 0));
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  active_analyzer_ = std::move(next);
+  ++session_rev_;
+  stem_wav_cache_.clear();
+  cursor_sec_ = 0.0;
+  frame_index_ = 0;
+  playing_ = false;
+  latest_snapshot_json_ = std::move(snap_json);
+}
+
 std::string WebServer::CurrentSnapshotJson() {
   std::lock_guard<std::mutex> lock(state_mutex_);
   return latest_snapshot_json_;
 }
 
+WebServer::WavBytesPtr WebServer::GetOrEncodeStemWav(const std::string& stem) {
+  std::uint64_t rev = 0;
+  std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    rev = session_rev_;
+    analyzer = active_analyzer_;
+    auto it = stem_wav_cache_.find(stem);
+    if (it != stem_wav_cache_.end()) return it->second;
+  }
+  if (!analyzer) return nullptr;
+
+  std::vector<std::uint8_t> bytes;
+  {
+    std::lock_guard<std::mutex> alock(analyzer_mutex_);
+    if (stem == "mix") {
+      bytes = overtone::core::EncodeWavPcm16(analyzer->mix());
+    } else if (stem == "vocals") {
+      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().vocals);
+    } else if (stem == "bass") {
+      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().bass);
+    } else if (stem == "drums") {
+      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().drums);
+    } else if (stem == "other") {
+      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().other);
+    }
+  }
+  auto ptr = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (session_rev_ == rev) {
+      stem_wav_cache_[stem] = ptr;
+    }
+  }
+  return ptr;
+}
+
+std::string WebServer::BuildStatusJson(
+    std::uint64_t rev, const overtone::analysis::LiveAnalyzer& analyzer) {
+  const auto& cfg = analyzer.config();
+  const bool ffmpeg_ok =
+      config_.allow_ffmpeg &&
+      overtone::core::IsExecutableAvailable(config_.ffmpeg_path);
+  const bool ytdlp_ok =
+      overtone::core::IsExecutableAvailable(config_.ytdlp_path);
+  std::ostringstream out;
+  out << "{\"ok\":true,\"session_rev\":" << rev << ",\"track_title\":\""
+      << overtone::analysis::EscapeJsonString(analyzer.title())
+      << "\",\"duration_sec\":" << std::fixed << analyzer.duration_sec()
+      << ",\"sample_rate\":"
+      << (analyzer.mix().sample_rate > 0 ? analyzer.mix().sample_rate : 16000)
+      << ",\"channels\":" << analyzer.mix().channels
+      << ",\"bpm\":" << analyzer.tempo_bpm() << ",\"instrument\":\""
+      << overtone::analysis::EscapeJsonString(cfg.instrument)
+      << "\",\"separator\":\""
+      << overtone::analysis::EscapeJsonString(cfg.separator_backend)
+      << "\",\"transcriber\":\""
+      << overtone::analysis::EscapeJsonString(cfg.transcriber_backend)
+      << "\",\"fallback_note\":\""
+      << overtone::analysis::EscapeJsonString(analyzer.fallback_note())
+      << "\",\"ffmpeg_available\":" << (ffmpeg_ok ? "true" : "false")
+      << ",\"ytdlp_allowed\":" << (config_.allow_ytdlp ? "true" : "false")
+      << ",\"ytdlp_available\":" << (ytdlp_ok ? "true" : "false")
+      << ",\"stems\":[\"mix\",\"vocals\",\"bass\",\"drums\",\"other\"]}";
+  return out.str();
+}
+
+bool WebServer::CheckCsrfAndHost(const HttpRequest& req,
+                                 std::string* out_err) const {
+  const std::string host = ToLowerAscii(req.Header("host"));
+  if (!host.empty()) {
+    const std::string bind_host =
+        config_.host.empty() ? "127.0.0.1" : ToLowerAscii(config_.host);
+    const std::string port_str = std::to_string(bound_port_);
+    const bool ok =
+        host == (bind_host + ":" + port_str) ||
+        host == ("127.0.0.1:" + port_str) ||
+        host == ("localhost:" + port_str) ||
+        host == bind_host || host == "127.0.0.1" || host == "localhost";
+    if (!ok) {
+      *out_err = "Invalid Host header";
+      return false;
+    }
+  }
+  const std::string origin = ToLowerAscii(req.Header("origin"));
+  if (!origin.empty()) {
+    const std::string port_str = std::to_string(bound_port_);
+    const bool ok = origin == ("http://127.0.0.1:" + port_str) ||
+                    origin == ("http://localhost:" + port_str) ||
+                    origin == ("http://" + ToLowerAscii(config_.host) + ":" +
+                               port_str);
+    if (!ok) {
+      *out_err = "Cross-origin request rejected";
+      return false;
+    }
+  }
+  if (req.Header("x-overtone-request") != "1") {
+    *out_err = "Missing X-Overtone-Request header";
+    return false;
+  }
+  return true;
+}
+
 void WebServer::PlaybackLoop() {
   const auto interval = std::chrono::milliseconds(1000 / config_.stream_fps);
   auto last = std::chrono::steady_clock::now();
-  const double duration = analyzer_.duration_sec();
 
   while (running_.load()) {
     std::this_thread::sleep_for(interval);
@@ -156,14 +692,21 @@ void WebServer::PlaybackLoop() {
     const double dt = std::chrono::duration<double>(now - last).count();
     last = now;
 
+    std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer;
     double cursor = 0.0;
     std::uint64_t idx = 0;
+    std::uint64_t rev = 0;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
+      analyzer = active_analyzer_;
+      rev = session_rev_;
+      if (!analyzer) continue;
+      const double duration = analyzer->duration_sec();
       if (playing_ && duration > 0.0) {
         cursor_sec_ += dt * speed_;
         if (cursor_sec_ >= duration) {
-          cursor_sec_ = config_.loop ? std::fmod(cursor_sec_, duration) : duration;
+          cursor_sec_ =
+              config_.loop ? std::fmod(cursor_sec_, duration) : duration;
           if (!config_.loop) playing_ = false;
         }
       }
@@ -171,11 +714,17 @@ void WebServer::PlaybackLoop() {
       idx = ++frame_index_;
     }
 
-    std::string json =
-        overtone::analysis::SnapshotToJson(analyzer_.AnalyzeFrame(cursor, idx));
+    std::string json;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      json = overtone::analysis::SnapshotToJson(
+          analyzer->AnalyzeFrame(cursor, idx));
+    }
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
-      latest_snapshot_json_ = std::move(json);
+      if (session_rev_ == rev) {
+        latest_snapshot_json_ = std::move(json);
+      }
     }
   }
 }
@@ -185,9 +734,7 @@ void WebServer::AcceptLoop() {
     SocketHandle client = AcceptClient(listen_sock_, 100);
     if (client == kInvalidSocket) continue;
     if (active_clients_.load() >= kMaxClients) {
-      const std::string busy =
-          BuildHttpResponse(503, "Service Unavailable", "text/plain", "Busy\n");
-      SendAll(client, busy.data(), busy.size());
+      SendJsonError(client, 503, "Service Unavailable", "Server busy");
       CloseSocket(client);
       continue;
     }
@@ -197,9 +744,15 @@ void WebServer::AcceptLoop() {
 }
 
 void WebServer::HandleControlPost(const std::string& body) {
-  const std::string action = ExtractJsonStringField(body, "action");
-  double val = 0.0;
+  JsonValue doc;
+  std::string err;
+  if (!ParseJson(body, &doc, &err) || !doc.IsObject()) return;
+  const std::string action = SafeJsonString(&doc, "action");
+  const JsonValue* time_v = doc.Find("time_sec");
+  const JsonValue* val_v = doc.Find("value");
+
   std::lock_guard<std::mutex> lock(state_mutex_);
+  const double duration = active_analyzer_ ? active_analyzer_->duration_sec() : 0.0;
   if (action == "toggle") {
     playing_ = !playing_;
   } else if (action == "play") {
@@ -209,64 +762,685 @@ void WebServer::HandleControlPost(const std::string& body) {
   } else if (action == "restart") {
     cursor_sec_ = 0.0;
     playing_ = true;
-  } else if (action == "seek" && ExtractJsonNumberField(body, "time_sec", &val)) {
-    cursor_sec_ = std::clamp(val, 0.0, analyzer_.duration_sec());
-  } else if (action == "speed" && ExtractJsonNumberField(body, "value", &val)) {
-    speed_ = std::clamp(val, 0.25, 3.0);
+  } else if (action == "seek" && time_v && time_v->IsNumber()) {
+    cursor_sec_ = std::clamp(time_v->num_val, 0.0, duration);
+  } else if (action == "speed" && val_v && val_v->IsNumber()) {
+    speed_ = std::clamp(val_v->num_val, 0.25, 3.0);
+  }
+}
+
+void WebServer::HandleAudioRequest(SocketHandle client, const HttpRequest& req,
+                                   bool head_only) {
+  SetSocketSendTimeout(client, kAudioSendTimeoutMs);
+  std::string stem = req.QueryParam("stem");
+  if (stem.empty()) stem = "mix";
+  if (!IsValidStemName(stem)) {
+    SendJsonError(client, 400, "Bad Request", "Invalid stem name");
+    return;
+  }
+
+  std::uint64_t rev = 0;
+  (void)GetActiveAnalyzer(&rev);
+  WavBytesPtr wav = GetOrEncodeStemWav(stem);
+  if (!wav) {
+    SendJsonError(client, 404, "Not Found", "No audio loaded");
+    return;
+  }
+
+  const std::string etag = "\"" + std::to_string(rev) + "-" + stem + "\"";
+  const std::string if_range = req.Header("if-range");
+  std::string range_hdr = req.Header("range");
+  if (!if_range.empty() && if_range != etag) {
+    range_hdr.clear();
+  }
+
+  const std::uint64_t total = static_cast<std::uint64_t>(wav->size());
+  const ByteRange br = ParseHttpByteRange(range_hdr, total);
+  const std::string base_headers =
+      "Accept-Ranges: bytes\r\nETag: " + etag + "\r\n";
+
+  if (br.has_range && !br.satisfiable) {
+    SendHttpRaw(client, 416, "Range Not Satisfiable", "audio/wav", nullptr, 0,
+                base_headers + "Content-Range: bytes */" +
+                    std::to_string(total) + "\r\n",
+                false);
+    return;
+  }
+  if (br.has_range && br.satisfiable) {
+    const std::uint64_t len = br.end - br.start + 1;
+    const std::string extra =
+        base_headers + "Content-Range: bytes " + std::to_string(br.start) +
+        "-" + std::to_string(br.end) + "/" + std::to_string(total) + "\r\n";
+    SendHttpRaw(client, 206, "Partial Content", "audio/wav",
+                wav->data() + br.start, static_cast<std::size_t>(len), extra,
+                !head_only);
+    return;
+  }
+  SendHttpRaw(client, 200, "OK", "audio/wav", wav->data(),
+              static_cast<std::size_t>(total), base_headers, !head_only);
+}
+
+void WebServer::HandleUpload(SocketHandle client, const HttpRequest& req,
+                             const std::string& initial_body,
+                             std::uint64_t content_len) {
+  std::string csrf_err;
+  if (!CheckCsrfAndHost(req, &csrf_err)) {
+    SendJsonError(client, 403, "Forbidden", csrf_err);
+    return;
+  }
+  if (content_len == 0) {
+    SendJsonError(client, 400, "Bad Request", "Empty upload body");
+    return;
+  }
+  if (import_busy_.exchange(true)) {
+    SendJsonError(client, 409, "Conflict", "Another import is in progress");
+    return;
+  }
+  ScopedFlagReset reset{import_busy_};
+
+  std::string raw_name = req.QueryParam("filename");
+  if (raw_name.empty()) raw_name = req.Header("x-filename");
+  const std::string ext = SanitizeAudioExtension(raw_name);
+  const std::string title = SanitizeDisplayTitle(raw_name, "Uploaded Track");
+
+  std::string instrument = req.QueryParam("instrument");
+  if (instrument.empty()) instrument = "guitar";
+  std::string sep = req.QueryParam("sep");
+  if (sep.empty()) sep = "hpss";
+  std::string tr = req.QueryParam("transcribe");
+  if (tr.empty()) tr = "poly";
+  if (!IsValidInstrument(instrument) || !IsValidSeparator(sep) ||
+      !IsValidTranscriber(tr)) {
+    SendJsonError(client, 400, "Bad Request", "Invalid pipeline selection");
+    return;
+  }
+
+  ScopedTempFile tmp;
+  tmp.path = fs::temp_directory_path() /
+             ("overtone_upload_" + RandomHex32() + ext);
+  ExclusiveFile out = OpenExclusiveTempFile(tmp.path);
+  if (!out.valid()) {
+    SendJsonError(client, 500, "Internal Server Error",
+                  "Failed to allocate temp upload file");
+    return;
+  }
+
+  std::uint64_t received = initial_body.size();
+  if (!initial_body.empty() &&
+      !out.WriteAll(initial_body.data(), initial_body.size())) {
+    SendJsonError(client, 500, "Internal Server Error",
+                  "Failed to write upload buffer");
+    return;
+  }
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  std::vector<char> chunk(kIoChunkBytes);
+  while (received < content_len) {
+    if (!running_.load() || std::chrono::steady_clock::now() >= deadline) {
+      SendJsonError(client, 408, "Request Timeout", "Upload timed out");
+      return;
+    }
+    const std::size_t want = static_cast<std::size_t>(
+        std::min<std::uint64_t>(chunk.size(), content_len - received));
+    bool timed_out = false;
+    const int n =
+        RecvSomeEx(client, chunk.data(), want, kBodyIdleTimeoutMs, &timed_out);
+    if (n <= 0) {
+      SendJsonError(client, 400, "Bad Request", "Truncated upload stream");
+      return;
+    }
+    if (!out.WriteAll(chunk.data(), static_cast<std::size_t>(n))) {
+      SendJsonError(client, 500, "Internal Server Error",
+                    "Failed while saving upload");
+      return;
+    }
+    received += static_cast<std::uint64_t>(n);
+  }
+  {
+    ExclusiveFile close_now = std::move(out);
+    (void)close_now;
+  }
+
+  overtone::core::AudioBuffer mix;
+  try {
+    overtone::core::DecodeOptions dopts;
+    dopts.allow_ffmpeg = config_.allow_ffmpeg;
+    dopts.ffmpeg_path = config_.ffmpeg_path;
+    dopts.max_bytes = static_cast<std::size_t>(kMaxDecodedBytes);
+    mix = overtone::core::ReadAudio(tmp.path.string(), dopts);
+  } catch (const std::exception& e) {
+    const std::string msg = e.what();
+    if (IsMissingFfmpegError(msg)) {
+      SendJsonError(client, 415, "Unsupported Media Type", msg,
+                    "ffmpeg_missing");
+    } else {
+      SendJsonError(client, 422, "Unprocessable Entity", msg);
+    }
+    return;
+  }
+
+  if (mix.duration_sec() > config_.max_audio_duration_sec) {
+    SendJsonError(client, 422, "Unprocessable Entity",
+                  "Audio exceeds maximum allowed duration");
+    return;
+  }
+
+  overtone::analysis::LiveAnalyzerConfig acfg;
+  acfg.track_title = title;
+  acfg.instrument = instrument;
+  acfg.separator_backend = sep;
+  acfg.separator_model_path = ResolveModelPath(sep);
+  acfg.transcriber_backend = tr;
+  acfg.transcriber_model_path = ResolveModelPath(tr);
+
+  try {
+    auto next =
+        std::make_shared<overtone::analysis::LiveAnalyzer>(std::move(mix), acfg);
+    ReplaceSession(next);
+    std::uint64_t rev = 0;
+    auto active = GetActiveAnalyzer(&rev);
+    std::string json;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      json = BuildStatusJson(rev, *active);
+    }
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+  } catch (const std::exception& e) {
+    SendJsonError(client, 422, "Unprocessable Entity", e.what());
+  }
+}
+
+void WebServer::HandleReanalyze(SocketHandle client, const HttpRequest& req) {
+  std::string csrf_err;
+  if (!CheckCsrfAndHost(req, &csrf_err)) {
+    SendJsonError(client, 403, "Forbidden", csrf_err);
+    return;
+  }
+  JsonValue doc;
+  std::string jerr;
+  if (!ParseJson(req.body, &doc, &jerr) || !doc.IsObject()) {
+    SendJsonError(client, 400, "Bad Request",
+                  jerr.empty() ? "Invalid JSON body" : jerr);
+    return;
+  }
+  if (import_busy_.exchange(true)) {
+    SendJsonError(client, 409, "Conflict", "Analysis already in progress");
+    return;
+  }
+  ScopedFlagReset reset{import_busy_};
+
+  auto cur = GetActiveAnalyzer();
+  overtone::core::AudioBuffer mix_copy;
+  overtone::analysis::LiveAnalyzerConfig acfg;
+  {
+    std::lock_guard<std::mutex> alock(analyzer_mutex_);
+    mix_copy = cur->mix();
+    acfg = cur->config();
+  }
+  acfg.instrument = SafeJsonString(&doc, "instrument", acfg.instrument);
+  acfg.separator_backend =
+      SafeJsonString(&doc, "separator", acfg.separator_backend);
+  acfg.transcriber_backend =
+      SafeJsonString(&doc, "transcriber", acfg.transcriber_backend);
+  if (!IsValidInstrument(acfg.instrument) ||
+      !IsValidSeparator(acfg.separator_backend) ||
+      !IsValidTranscriber(acfg.transcriber_backend)) {
+    SendJsonError(client, 400, "Bad Request", "Invalid pipeline selection");
+    return;
+  }
+  acfg.separator_model_path = ResolveModelPath(acfg.separator_backend);
+  acfg.transcriber_model_path = ResolveModelPath(acfg.transcriber_backend);
+
+  try {
+    auto next = std::make_shared<overtone::analysis::LiveAnalyzer>(
+        std::move(mix_copy), acfg);
+    ReplaceSession(next);
+    std::uint64_t rev = 0;
+    auto active = GetActiveAnalyzer(&rev);
+    std::string json;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      json = BuildStatusJson(rev, *active);
+    }
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+  } catch (const std::exception& e) {
+    SendJsonError(client, 422, "Unprocessable Entity", e.what());
+  }
+}
+
+void WebServer::HandleNotesEdit(SocketHandle client, const HttpRequest& req) {
+  std::string csrf_err;
+  if (!CheckCsrfAndHost(req, &csrf_err)) {
+    SendJsonError(client, 403, "Forbidden", csrf_err);
+    return;
+  }
+  JsonValue doc;
+  std::string jerr;
+  if (!ParseJson(req.body, &doc, &jerr) || !doc.IsObject()) {
+    SendJsonError(client, 400, "Bad Request",
+                  jerr.empty() ? "Invalid JSON body" : jerr);
+    return;
+  }
+
+  const JsonValue* tab_arr = doc.Find("tab_notes");
+  if (!tab_arr || !tab_arr->IsArray()) {
+    SendJsonError(client, 400, "Bad Request", "Missing tab_notes array");
+    return;
+  }
+  const JsonValue* resolve_v = doc.Find("resolve_tab");
+  const bool resolve_tab =
+      (resolve_v && resolve_v->IsBool()) ? resolve_v->bool_val : false;
+
+  auto analyzer = GetActiveAnalyzer();
+  std::string score_json;
+  std::string snap_json;
+  std::uint64_t rev = 0;
+  {
+    std::lock_guard<std::mutex> alock(analyzer_mutex_);
+    const auto& tuning = analyzer->tuning();
+    std::vector<overtone::core::TabNote> edited_tabs;
+    std::string verr;
+    if (!ParseTabNotesArray(*tab_arr,
+                            static_cast<int>(tuning.open_midi.size()),
+                            tuning.max_fret, tuning.open_midi, &edited_tabs,
+                            &verr)) {
+      SendJsonError(client, 400, "Bad Request", verr);
+      return;
+    }
+    const auto notes = analyzer->TabNotesToNoteEvents(edited_tabs);
+    analyzer->ApplyEditedNotes(notes, resolve_tab ? nullptr : &edited_tabs,
+                               resolve_tab);
+    score_json = overtone::analysis::FullScoreToJson(*analyzer);
+    snap_json =
+        overtone::analysis::SnapshotToJson(analyzer->AnalyzeFrame(0.0, 0));
+  }
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    rev = session_rev_;
+    latest_snapshot_json_ = std::move(snap_json);
+    (void)rev;
+  }
+  SendHttpString(client, 200, "OK", "application/json; charset=utf-8",
+                 score_json);
+}
+
+void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
+  std::string csrf_err;
+  if (!CheckCsrfAndHost(req, &csrf_err)) {
+    SendJsonError(client, 403, "Forbidden", csrf_err);
+    return;
+  }
+  JsonValue doc;
+  std::string jerr;
+  if (!ParseJson(req.body, &doc, &jerr) || !doc.IsObject()) {
+    SendJsonError(client, 400, "Bad Request",
+                  jerr.empty() ? "Invalid JSON body" : jerr);
+    return;
+  }
+
+  std::string raw_input = SafeJsonString(&doc, "input");
+  if (raw_input.empty()) raw_input = SafeJsonString(&doc, "url");
+  const JsonValue* rights_v = doc.Find("confirm_rights");
+  const bool confirm_rights = rights_v && rights_v->IsBool() && rights_v->bool_val;
+
+  const ClassifiedInput info = ClassifySongInput(raw_input);
+  if (info.kind == UrlKind::kUnsupported) {
+    SendJsonError(client, 400, "Bad Request",
+                  info.error.empty() ? "Unsupported URL" : info.error,
+                  "unsupported_url");
+    return;
+  }
+
+  if (info.kind == UrlKind::kSearchQuery) {
+    std::ostringstream oss;
+    oss << "{\"ok\":true,\"kind\":\"search_links\",\"query\":\""
+        << overtone::analysis::EscapeJsonString(info.query)
+        << "\",\"search_links\":["
+        << "{\"label\":\"YouTube\",\"url\":\""
+        << overtone::analysis::EscapeJsonString(info.youtube_search_url) << "\"},"
+        << "{\"label\":\"YouTube Music\",\"url\":\""
+        << overtone::analysis::EscapeJsonString(info.youtube_music_search_url)
+        << "\"},"
+        << "{\"label\":\"Spotify\",\"url\":\""
+        << overtone::analysis::EscapeJsonString(info.spotify_search_url) << "\"}"
+        << "],\"message\":\"Open a search link to listen and capture with Tab Audio, or upload a local audio file.\"}";
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8",
+                   oss.str());
+    return;
+  }
+
+  if (info.kind == UrlKind::kSpotifyResource) {
+    std::ostringstream oss;
+    oss << "{\"ok\":false,\"code\":\"drm_protected\",\"provider\":\"spotify\","
+        << "\"official_url\":\""
+        << overtone::analysis::EscapeJsonString(info.canonical_url)
+        << "\",\"supports_live_tab_capture\":true,"
+        << "\"message\":\"Spotify streams are DRM-protected and cannot be downloaded directly. Open the official link and click Capture Tab Audio for live analysis, or upload a local file you own.\"}";
+    SendHttpString(client, 422, "Unprocessable Entity",
+                   "application/json; charset=utf-8", oss.str());
+    return;
+  }
+
+  // YouTube video: strictly opt-in via --allow-ytdlp, no bypass/cookie flags.
+  if (!config_.allow_ytdlp) {
+    std::ostringstream oss;
+    oss << "{\"ok\":false,\"code\":\"ytdlp_disabled\",\"provider\":\"youtube\","
+        << "\"official_url\":\""
+        << overtone::analysis::EscapeJsonString(info.canonical_url)
+        << "\",\"message\":\"Direct YouTube import is disabled. Restart with --allow-ytdlp (for audio you own or have permission to analyze), upload a local file, or use Capture Tab Audio.\"}";
+    SendHttpString(client, 403, "Forbidden",
+                   "application/json; charset=utf-8", oss.str());
+    return;
+  }
+  if (!confirm_rights) {
+    SendJsonError(client, 403, "Forbidden",
+                  "Check the permission confirmation box before importing a URL.",
+                  "permission_required");
+    return;
+  }
+  if (!overtone::core::IsExecutableAvailable(config_.ytdlp_path)) {
+    SendJsonError(client, 503, "Service Unavailable",
+                  "yt-dlp was not found on PATH. Install yt-dlp and ffmpeg, upload a local WAV/MP3, or use Tab Audio capture.",
+                  "ytdlp_missing");
+    return;
+  }
+  if (import_busy_.exchange(true)) {
+    SendJsonError(client, 409, "Conflict", "Another import is in progress");
+    return;
+  }
+  ScopedFlagReset reset{import_busy_};
+
+  std::string instrument = SafeJsonString(&doc, "instrument", "guitar");
+  std::string sep = SafeJsonString(&doc, "separator", "hpss");
+  std::string tr = SafeJsonString(&doc, "transcriber", "poly");
+  if (!IsValidInstrument(instrument) || !IsValidSeparator(sep) ||
+      !IsValidTranscriber(tr)) {
+    SendJsonError(client, 400, "Bad Request", "Invalid pipeline selection");
+    return;
+  }
+
+  ScopedTempDir tmp_dir;
+  tmp_dir.path =
+      fs::temp_directory_path() / ("overtone_ytdlp_" + RandomHex32());
+  std::error_code ec;
+  fs::create_directories(tmp_dir.path, ec);
+  if (ec) {
+    SendJsonError(client, 500, "Internal Server Error",
+                  "Failed to create temporary download directory");
+    return;
+  }
+
+  const std::string out_tmpl = (tmp_dir.path / "input.%(ext)s").string();
+  const std::vector<std::string> args = {
+      "--ignore-config",
+      "--no-playlist",
+      "--no-exec",
+      "--no-cache-dir",
+      "--max-filesize",
+      "64M",
+      "--no-progress",
+      "--socket-timeout",
+      "15",
+      "--retries",
+      "1",
+      "-f",
+      "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+      "-o",
+      out_tmpl,
+      "--",
+      info.canonical_url,
+  };
+  overtone::core::ProcessOptions popts;
+  popts.timeout_ms = kYtdlpTimeoutMs;
+  popts.max_stdout_bytes = 65536;
+  popts.max_stderr_bytes = 8192;
+  const auto proc =
+      overtone::core::RunProcess(config_.ytdlp_path, args, popts);
+  if (!proc.spawned) {
+    SendJsonError(client, 503, "Service Unavailable",
+                  "Failed to launch yt-dlp", "ytdlp_missing");
+    return;
+  }
+  if (proc.timed_out) {
+    SendJsonError(client, 504, "Gateway Timeout", "yt-dlp timed out");
+    return;
+  }
+  if (proc.exit_code != 0) {
+    const std::string detail = SanitizeShortStderr(proc.stderr_text);
+    SendJsonError(client, 502, "Bad Gateway",
+                  detail.empty() ? "yt-dlp exited with an error"
+                                 : ("yt-dlp error: " + detail));
+    return;
+  }
+
+  fs::path downloaded;
+  for (const auto& entry : fs::directory_iterator(tmp_dir.path, ec)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string ext = ToLowerAscii(entry.path().extension().string());
+    if (ext == ".part" || ext == ".ytdl") continue;
+    if (entry.file_size() <= config_.max_upload_bytes) {
+      downloaded = entry.path();
+      break;
+    }
+  }
+  if (downloaded.empty()) {
+    SendJsonError(client, 422, "Unprocessable Entity",
+                  "No audio file produced within size limit");
+    return;
+  }
+
+  overtone::core::AudioBuffer mix;
+  try {
+    overtone::core::DecodeOptions dopts;
+    dopts.allow_ffmpeg = config_.allow_ffmpeg;
+    dopts.ffmpeg_path = config_.ffmpeg_path;
+    dopts.max_bytes = static_cast<std::size_t>(kMaxDecodedBytes);
+    mix = overtone::core::ReadAudio(downloaded.string(), dopts);
+  } catch (const std::exception& e) {
+    const std::string msg = e.what();
+    if (IsMissingFfmpegError(msg)) {
+      SendJsonError(client, 415, "Unsupported Media Type", msg,
+                    "ffmpeg_missing");
+    } else {
+      SendJsonError(client, 422, "Unprocessable Entity", msg);
+    }
+    return;
+  }
+  if (mix.duration_sec() > config_.max_audio_duration_sec) {
+    SendJsonError(client, 422, "Unprocessable Entity",
+                  "Audio exceeds maximum allowed duration");
+    return;
+  }
+
+  overtone::analysis::LiveAnalyzerConfig acfg;
+  acfg.track_title = "YouTube Import";
+  acfg.instrument = instrument;
+  acfg.separator_backend = sep;
+  acfg.separator_model_path = ResolveModelPath(sep);
+  acfg.transcriber_backend = tr;
+  acfg.transcriber_model_path = ResolveModelPath(tr);
+
+  try {
+    auto next =
+        std::make_shared<overtone::analysis::LiveAnalyzer>(std::move(mix), acfg);
+    ReplaceSession(next);
+    std::uint64_t rev = 0;
+    auto active = GetActiveAnalyzer(&rev);
+    std::string json;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      json = BuildStatusJson(rev, *active);
+    }
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+  } catch (const std::exception& e) {
+    SendJsonError(client, 422, "Unprocessable Entity", e.what());
   }
 }
 
 void WebServer::HandleClient(SocketHandle client) {
-  SetSocketSendTimeout(client, 2000);
+  SetSocketSendTimeout(client, 5000);
   std::string raw;
-  raw.reserve(2048);
-  char buf[2048];
-  while (raw.size() < kMaxRequestBytes) {
-    const int n = RecvSome(client, buf, sizeof(buf), 1500);
+  raw.reserve(4096);
+  char buf[8192];
+  std::size_t header_end = std::string::npos;
+
+  while (raw.size() <= kMaxHeaderBytes) {
+    bool timed_out = false;
+    const int n =
+        RecvSomeEx(client, buf, sizeof(buf), kHeaderTimeoutMs, &timed_out);
     if (n <= 0) break;
     raw.append(buf, static_cast<std::size_t>(n));
-    const auto header_end = raw.find("\r\n\r\n");
-    if (header_end != std::string::npos) {
-      const auto cl_pos = raw.find("Content-Length:");
-      if (cl_pos == std::string::npos || cl_pos > header_end) break;
-      const int content_len =
-          std::max(0, std::atoi(raw.c_str() + cl_pos + 15));
-      if (raw.size() >= header_end + 4 + static_cast<std::size_t>(content_len)) {
-        break;
-      }
-    }
+    header_end = raw.find("\r\n\r\n");
+    if (header_end != std::string::npos) break;
   }
-
-  HttpRequest req;
-  if (!ParseHttpRequest(raw, &req)) {
-    const std::string bad =
-        BuildHttpResponse(400, "Bad Request", "text/plain", "Bad Request\n");
-    SendAll(client, bad.data(), bad.size());
+  if (header_end == std::string::npos) {
+    if (raw.size() > kMaxHeaderBytes) {
+      SendJsonError(client, 431, "Request Header Fields Too Large",
+                    "HTTP headers exceed limit");
+    } else if (!raw.empty()) {
+      SendJsonError(client, 400, "Bad Request", "Malformed HTTP request");
+    }
     CloseSocket(client);
     active_clients_.fetch_sub(1);
     return;
   }
 
+  HttpRequest req;
+  if (!ParseRequestHeaders(raw.substr(0, header_end + 2), &req)) {
+    SendJsonError(client, 400, "Bad Request", "Invalid HTTP headers");
+    CloseSocket(client);
+    active_clients_.fetch_sub(1);
+    return;
+  }
+  if (ToLowerAscii(req.Header("transfer-encoding")).find("chunked") !=
+      std::string::npos) {
+    SendJsonError(client, 501, "Not Implemented",
+                  "Chunked transfer encoding is not supported");
+    CloseSocket(client);
+    active_clients_.fetch_sub(1);
+    return;
+  }
+
+  const std::string cl_str = req.Header("content-length");
+  std::uint64_t content_len = 0;
+  if (!cl_str.empty() && !ParseUint64Strict(cl_str, &content_len)) {
+    SendJsonError(client, 400, "Bad Request", "Invalid Content-Length");
+    CloseSocket(client);
+    active_clients_.fetch_sub(1);
+    return;
+  }
+  const std::string initial_body = raw.substr(header_end + 4);
+
+  if (req.method == "POST" && req.path == "/api/upload") {
+    if (cl_str.empty()) {
+      SendJsonError(client, 411, "Length Required",
+                    "Content-Length is required");
+    } else if (content_len > config_.max_upload_bytes) {
+      SendJsonError(client, 413, "Payload Too Large",
+                    "Upload exceeds 64 MB limit");
+    } else {
+      if (ToLowerAscii(req.Header("expect")) == "100-continue") {
+        static constexpr char kCont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        SendAll(client, kCont, sizeof(kCont) - 1);
+      }
+      HandleUpload(client, req, initial_body, content_len);
+    }
+    CloseSocket(client);
+    active_clients_.fetch_sub(1);
+    return;
+  }
+
+  if (content_len > kMaxJsonBodyBytes) {
+    SendJsonError(client, 413, "Payload Too Large", "Request body too large");
+    CloseSocket(client);
+    active_clients_.fetch_sub(1);
+    return;
+  }
+  req.body = initial_body;
+  if (req.body.size() < content_len) {
+    if (!ReadExactBodyToString(client, content_len, &req.body,
+                               kBodyIdleTimeoutMs)) {
+      SendJsonError(client, 400, "Bad Request", "Truncated request body");
+      CloseSocket(client);
+      active_clients_.fetch_sub(1);
+      return;
+    }
+  } else if (req.body.size() > content_len) {
+    req.body.resize(static_cast<std::size_t>(content_len));
+  }
+
   if (req.method == "GET" && req.path == "/") {
     const std::string html = BuildIndexHtml();
-    const std::string resp =
-        BuildHttpResponse(200, "OK", "text/html; charset=utf-8", html);
-    SendAll(client, resp.data(), resp.size());
+    SendHttpString(client, 200, "OK", "text/html; charset=utf-8", html);
+  } else if (req.method == "GET" && req.path == "/api/status") {
+    std::uint64_t rev = 0;
+    auto analyzer = GetActiveAnalyzer(&rev);
+    std::string json;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      json = BuildStatusJson(rev, *analyzer);
+    }
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
   } else if (req.method == "GET" && req.path == "/api/snapshot") {
-    const std::string resp = BuildHttpResponse(
-        200, "OK", "application/json; charset=utf-8", CurrentSnapshotJson());
-    SendAll(client, resp.data(), resp.size());
+    const std::string t_str = req.QueryParam("t");
+    std::string json;
+    if (!t_str.empty()) {
+      char* end_ptr = nullptr;
+      const double t_sec = std::strtod(t_str.c_str(), &end_ptr);
+      if (end_ptr != t_str.c_str() && std::isfinite(t_sec)) {
+        auto analyzer = GetActiveAnalyzer();
+        std::lock_guard<std::mutex> alock(analyzer_mutex_);
+        json = overtone::analysis::SnapshotToJson(
+            analyzer->AnalyzeFrame(t_sec, 0));
+      } else {
+        json = CurrentSnapshotJson();
+      }
+    } else {
+      json = CurrentSnapshotJson();
+    }
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+  } else if ((req.method == "GET" || req.method == "HEAD") &&
+             req.path == "/api/audio") {
+    HandleAudioRequest(client, req, req.method == "HEAD");
+  } else if (req.method == "GET" && req.path == "/api/score") {
+    auto analyzer = GetActiveAnalyzer();
+    std::string json;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      json = overtone::analysis::FullScoreToJson(*analyzer);
+    }
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
   } else if (req.method == "GET" && req.path == "/api/score.musicxml") {
-    const std::string resp = BuildHttpResponse(
-        200, "OK", "application/vnd.recordare.musicxml+xml; charset=utf-8",
-        analyzer_.musicxml(),
+    auto analyzer = GetActiveAnalyzer();
+    std::string xml;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      xml = analyzer->musicxml();
+    }
+    SendHttpString(
+        client, 200, "OK", "application/vnd.recordare.musicxml+xml; charset=utf-8",
+        xml,
         "Content-Disposition: attachment; filename=\"overtone_score.musicxml\"\r\n");
-    SendAll(client, resp.data(), resp.size());
+  } else if (req.method == "GET" && req.path == "/api/score.mid") {
+    auto analyzer = GetActiveAnalyzer();
+    std::vector<std::uint8_t> midi;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      midi = analyzer->RenderMidiBytes();
+    }
+    SendHttpRaw(client, 200, "OK", "audio/midi", midi.data(), midi.size(),
+                "Content-Disposition: attachment; filename=\"overtone_score.mid\"\r\n",
+                true);
   } else if (req.method == "POST" && req.path == "/api/control") {
     HandleControlPost(req.body);
-    const std::string resp =
-        BuildHttpResponse(200, "OK", "application/json", "{\"ok\":true}");
-    SendAll(client, resp.data(), resp.size());
+    SendHttpString(client, 200, "OK", "application/json", "{\"ok\":true}");
+  } else if (req.method == "POST" && req.path == "/api/notes") {
+    HandleNotesEdit(client, req);
+  } else if (req.method == "POST" && req.path == "/api/reanalyze") {
+    HandleReanalyze(client, req);
+  } else if (req.method == "POST" && req.path == "/api/import-url") {
+    HandleImportUrl(client, req);
   } else if (req.method == "GET" && req.path == "/api/stream") {
     const std::string headers =
         "HTTP/1.1 200 OK\r\n"
@@ -282,9 +1456,7 @@ void WebServer::HandleClient(SocketHandle client) {
       }
     }
   } else {
-    const std::string nf =
-        BuildHttpResponse(404, "Not Found", "text/plain", "Not Found\n");
-    SendAll(client, nf.data(), nf.size());
+    SendJsonError(client, 404, "Not Found", "Not Found");
   }
 
   CloseSocket(client);

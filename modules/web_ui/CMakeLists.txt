@@ -1,5 +1,7 @@
 add_library(ovt_web_ui STATIC
     src/socket_platform.cpp
+    src/json_parser.cpp
+    src/url_guard.cpp
     src/http_server.cpp
 )
 

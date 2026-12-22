@@ -14,7 +14,12 @@ namespace {
 
 constexpr std::array<char, 8> kDbMagic = {'O', 'V', 'T', 'F',
                                           'P', 'D', 'B', '1'};
-constexpr std::uint32_t kDbVersion = 1u;
+constexpr std::uint32_t kDbLegacyVersion = 1u;
+constexpr std::uint32_t kDbVersion = 2u;
+constexpr double kNeighborProbeWeight = 0.5;
+constexpr double kMinBackgroundBaseline = 0.5;
+constexpr double kSingleBinBackgroundBaseline = 1.0;
+constexpr double kTieEpsilon = 1e-12;
 constexpr std::uint32_t kFnvOffsetBasis = 2166136261u;
 constexpr std::uint32_t kFnvPrime = 16777619u;
 
@@ -137,78 +142,227 @@ std::vector<MatchResult> FingerprintDatabase::MatchHashes(
     return {};
   }
 
-  std::vector<std::unordered_map<std::int64_t, int>> histograms(tracks_.size());
+  std::vector<std::unordered_map<std::int64_t, double>> weighted_hist(
+      tracks_.size());
+  std::vector<std::unordered_map<std::int64_t, int>> raw_hist(tracks_.size());
   std::vector<int> total_hits(tracks_.size(), 0);
+  std::vector<double> total_weighted_hits(tracks_.size(), 0.0);
+
+  const int max_dt =
+      std::min(config_.max_time_delta, static_cast<int>(kHashTimeDeltaMask));
+  std::vector<std::pair<std::uint32_t, std::int64_t>> seen_hits;
+
+  struct Probe {
+    std::uint32_t hash = 0;
+    double weight = 1.0;
+  };
+  std::array<Probe, 3> probes{};
 
   for (const HashEntry& qh : query_hashes) {
-    const auto it = index_.find(qh.hash);
-    if (it == index_.end()) continue;
+    std::size_t probe_count = 1;
+    probes[0] = Probe{qh.hash, 1.0};
+    if (config_.query_dt_neighbors && max_dt >= config_.min_time_delta) {
+      int f1 = 0;
+      int f2 = 0;
+      int dt = 0;
+      UnpackHash(qh.hash, &f1, &f2, &dt);
+      if (dt >= config_.min_time_delta && dt <= max_dt) {
+        const int offsets[2] = {-1, 1};
+        for (const int d_off : offsets) {
+          const int cand_dt =
+              std::clamp(dt + d_off, config_.min_time_delta, max_dt);
+          const std::uint32_t cand_hash = PackHash(f1, f2, cand_dt);
+          bool duplicate = false;
+          for (std::size_t p = 0; p < probe_count; ++p) {
+            if (probes[p].hash == cand_hash) {
+              duplicate = true;
+              break;
+            }
+          }
+          if (!duplicate) {
+            probes[probe_count++] = Probe{cand_hash, kNeighborProbeWeight};
+          }
+        }
+      }
+    }
+
     const std::int64_t q_time = static_cast<std::int64_t>(qh.anchor_time_frame);
-    for (const Posting& posting : it->second) {
-      const std::int64_t delta =
-          static_cast<std::int64_t>(posting.anchor_time_frame) - q_time;
-      ++histograms[posting.track_id][delta];
-      ++total_hits[posting.track_id];
+    seen_hits.clear();
+    for (std::size_t p = 0; p < probe_count; ++p) {
+      const auto it = index_.find(probes[p].hash);
+      if (it == index_.end() || it->second.empty()) continue;
+      // Mild IDF down-weights common drum/noise hash buckets.
+      const double idf =
+          1.0 / std::log2(2.0 + static_cast<double>(it->second.size()));
+      const double vote_weight = probes[p].weight * idf;
+      for (const Posting& posting : it->second) {
+        const std::int64_t delta =
+            static_cast<std::int64_t>(posting.anchor_time_frame) - q_time;
+        if (probe_count > 1) {
+          const auto hit_key = std::make_pair(posting.track_id, delta);
+          if (p > 0 &&
+              std::find(seen_hits.begin(), seen_hits.end(), hit_key) !=
+                  seen_hits.end()) {
+            continue;
+          }
+          seen_hits.push_back(hit_key);
+        }
+        weighted_hist[posting.track_id][delta] += vote_weight;
+        raw_hist[posting.track_id][delta] += 1;
+        total_hits[posting.track_id] += 1;
+        total_weighted_hits[posting.track_id] += vote_weight;
+      }
     }
   }
 
   const double sec_per_frame = static_cast<double>(config_.hop_size) /
                                static_cast<double>(config_.target_sample_rate);
   const double query_count = static_cast<double>(query_hashes.size());
+  const int tol = config_.match_time_tolerance;
 
-  std::vector<MatchResult> results;
+  struct ScoredMatch {
+    MatchResult result;
+    double weighted_score = 0.0;
+  };
+  std::vector<ScoredMatch> scored_results;
+
   for (std::size_t tid = 0; tid < tracks_.size(); ++tid) {
     if (total_hits[tid] == 0) continue;
 
-    int best_count = 0;
-    std::int64_t best_delta = 0;
-    for (const auto& [delta, count] : histograms[tid]) {
-      if (count > best_count || (count == best_count && delta < best_delta)) {
-        best_count = count;
-        best_delta = delta;
+    const auto& w_hist = weighted_hist[tid];
+    const auto& r_hist = raw_hist[tid];
+    const std::size_t num_bins = w_hist.size();
+
+    double best_window_weight = -1.0;
+    double best_neighbor_support = -1.0;
+    double best_confidence = -1.0;
+    double best_center_weight = -1.0;
+    int best_window_raw = 0;
+    double best_centroid = 0.0;
+    std::int64_t best_abs_delta = std::numeric_limits<std::int64_t>::max();
+
+    auto compute_confidence = [&](double window_weight,
+                                  std::size_t window_bins) {
+      const std::size_t outside_bins =
+          num_bins > window_bins ? (num_bins - window_bins) : 0;
+      const double outside_weight =
+          std::max(0.0, total_weighted_hits[tid] - window_weight);
+      const double bg_baseline =
+          outside_bins > 0
+              ? std::max(kMinBackgroundBaseline,
+                         outside_weight / static_cast<double>(outside_bins))
+              : kSingleBinBackgroundBaseline;
+      const double excess_hits = std::max(0.0, window_weight - bg_baseline);
+      const double hit_ratio = window_weight / query_count;
+      // Combine hit fraction with excess support above the regularized baseline
+      // so lone collisions and repeated loops do not skew the score.
+      const double peak_strength = excess_hits / (excess_hits + 10.0);
+      return std::clamp(
+          std::sqrt(std::min(1.0, hit_ratio * 2.5) * peak_strength), 0.0, 1.0);
+    };
+
+    for (const auto& [delta, center_weight] : w_hist) {
+      double window_weight = 0.0;
+      double weighted_delta_sum = 0.0;
+      int window_raw = 0;
+      std::size_t window_bins = 0;
+
+      for (int off = -tol; off <= tol; ++off) {
+        const std::int64_t d = delta + static_cast<std::int64_t>(off);
+        const auto wit = w_hist.find(d);
+        if (wit != w_hist.end()) {
+          window_weight += wit->second;
+          weighted_delta_sum += static_cast<double>(d) * wit->second;
+          ++window_bins;
+        }
+        const auto rit = r_hist.find(d);
+        if (rit != r_hist.end()) {
+          window_raw += rit->second;
+        }
+      }
+
+      double neighbor_support = window_weight;
+      const auto left_it = w_hist.find(delta - static_cast<std::int64_t>(tol) - 1);
+      if (left_it != w_hist.end()) neighbor_support += left_it->second;
+      const auto right_it =
+          w_hist.find(delta + static_cast<std::int64_t>(tol) + 1);
+      if (right_it != w_hist.end()) neighbor_support += right_it->second;
+
+      const double confidence = compute_confidence(window_weight, window_bins);
+      const std::int64_t abs_delta = delta < 0 ? -delta : delta;
+
+      bool better = false;
+      if (window_weight > best_window_weight + kTieEpsilon) {
+        better = true;
+      } else if (std::abs(window_weight - best_window_weight) <= kTieEpsilon) {
+        if (neighbor_support > best_neighbor_support + kTieEpsilon) {
+          better = true;
+        } else if (std::abs(neighbor_support - best_neighbor_support) <=
+                   kTieEpsilon) {
+          if (confidence > best_confidence + kTieEpsilon) {
+            better = true;
+          } else if (std::abs(confidence - best_confidence) <= kTieEpsilon) {
+            if (center_weight > best_center_weight + kTieEpsilon) {
+              better = true;
+            } else if (std::abs(center_weight - best_center_weight) <=
+                           kTieEpsilon &&
+                       abs_delta < best_abs_delta) {
+              better = true;
+            }
+          }
+        }
+      }
+
+      if (better) {
+        best_window_weight = window_weight;
+        best_neighbor_support = neighbor_support;
+        best_confidence = confidence;
+        best_center_weight = center_weight;
+        best_window_raw = window_raw;
+        best_centroid = window_weight > 0.0
+                            ? (weighted_delta_sum / window_weight)
+                            : static_cast<double>(delta);
+        best_abs_delta = abs_delta;
       }
     }
 
-    const std::size_t num_bins = histograms[tid].size();
-    const double bg_baseline =
-        num_bins > 1 ? static_cast<double>(total_hits[tid] - best_count) /
-                           static_cast<double>(num_bins - 1)
-                     : 0.0;
-    const double excess_hits =
-        std::max(0.0, static_cast<double>(best_count) - bg_baseline);
-    const double hit_ratio = static_cast<double>(best_count) / query_count;
-    // Combine hit fraction with excess support above the per-offset baseline
-    // so neither a lone collision nor repeated choruses skew the score.
-    const double peak_strength = excess_hits / (excess_hits + 10.0);
-    const double confidence = std::clamp(
-        std::sqrt(std::min(1.0, hit_ratio * 2.5) * peak_strength), 0.0, 1.0);
-
-    results.push_back(MatchResult{
-        static_cast<std::uint32_t>(tid),
-        tracks_[tid],
-        best_count,
-        total_hits[tid],
-        static_cast<double>(best_delta) * sec_per_frame,
-        confidence,
+    scored_results.push_back(ScoredMatch{
+        MatchResult{
+            static_cast<std::uint32_t>(tid),
+            tracks_[tid],
+            best_window_raw,
+            total_hits[tid],
+            best_centroid * sec_per_frame,
+            best_confidence,
+        },
+        best_window_weight,
     });
   }
 
-  std::sort(results.begin(), results.end(),
-            [](const MatchResult& a, const MatchResult& b) {
-              if (a.aligned_hits != b.aligned_hits) {
-                return a.aligned_hits > b.aligned_hits;
+  std::sort(scored_results.begin(), scored_results.end(),
+            [](const ScoredMatch& a, const ScoredMatch& b) {
+              if (std::abs(a.weighted_score - b.weighted_score) > kTieEpsilon) {
+                return a.weighted_score > b.weighted_score;
               }
-              if (a.confidence != b.confidence) {
-                return a.confidence > b.confidence;
+              if (a.result.aligned_hits != b.result.aligned_hits) {
+                return a.result.aligned_hits > b.result.aligned_hits;
               }
-              if (a.total_hash_hits != b.total_hash_hits) {
-                return a.total_hash_hits > b.total_hash_hits;
+              if (a.result.confidence != b.result.confidence) {
+                return a.result.confidence > b.result.confidence;
               }
-              return a.track_id < b.track_id;
+              if (a.result.total_hash_hits != b.result.total_hash_hits) {
+                return a.result.total_hash_hits > b.result.total_hash_hits;
+              }
+              return a.result.track_id < b.result.track_id;
             });
 
-  if (results.size() > max_results) {
-    results.resize(max_results);
+  if (scored_results.size() > max_results) {
+    scored_results.resize(max_results);
+  }
+  std::vector<MatchResult> results;
+  results.reserve(scored_results.size());
+  for (ScoredMatch& scored : scored_results) {
+    results.push_back(std::move(scored.result));
   }
   return results;
 }
@@ -235,6 +389,10 @@ void FingerprintDatabase::Save(const std::string& path) const {
   writer.WriteI32(config_.min_time_delta);
   writer.WriteI32(config_.max_time_delta);
   writer.WriteI32(config_.max_freq_delta);
+  writer.WriteU32(config_.use_log_band_peaks ? 1u : 0u);
+  writer.WriteU32(config_.use_adaptive_threshold ? 1u : 0u);
+  writer.WriteU32(config_.query_dt_neighbors ? 1u : 0u);
+  writer.WriteI32(config_.match_time_tolerance);
 
   writer.WriteU32(static_cast<std::uint32_t>(tracks_.size()));
   for (const std::string& title : tracks_) {
@@ -299,7 +457,7 @@ void FingerprintDatabase::Load(const std::string& path) {
   }
 
   const std::uint32_t version = reader.ReadU32();
-  if (version != kDbVersion) {
+  if (version != kDbLegacyVersion && version != kDbVersion) {
     throw std::runtime_error("unsupported fingerprint database version");
   }
 
@@ -315,6 +473,24 @@ void FingerprintDatabase::Load(const std::string& path) {
   loaded_config.min_time_delta = reader.ReadI32();
   loaded_config.max_time_delta = reader.ReadI32();
   loaded_config.max_freq_delta = reader.ReadI32();
+  if (version == kDbVersion) {
+    const auto read_bool = [&reader]() {
+      const std::uint32_t raw = reader.ReadU32();
+      if (raw > 1u) {
+        throw std::runtime_error("invalid boolean flag in fingerprint database");
+      }
+      return raw == 1u;
+    };
+    loaded_config.use_log_band_peaks = read_bool();
+    loaded_config.use_adaptive_threshold = read_bool();
+    loaded_config.query_dt_neighbors = read_bool();
+    loaded_config.match_time_tolerance = reader.ReadI32();
+  } else {
+    loaded_config.use_log_band_peaks = false;
+    loaded_config.use_adaptive_threshold = false;
+    loaded_config.query_dt_neighbors = false;
+    loaded_config.match_time_tolerance = 0;
+  }
   ValidateFingerprintConfig(loaded_config);
 
   const std::uint32_t track_count = reader.ReadU32();

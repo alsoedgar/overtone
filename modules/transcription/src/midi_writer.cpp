@@ -1,0 +1,199 @@
+#include "mna/transcription/midi_writer.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <stdexcept>
+#include <vector>
+
+namespace mna::transcription {
+namespace {
+
+void AppendUint16Be(std::vector<uint8_t>& out, uint16_t value) {
+  out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+  out.push_back(static_cast<uint8_t>(value & 0xFFu));
+}
+
+void AppendUint32Be(std::vector<uint8_t>& out, uint32_t value) {
+  out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+  out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+  out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+  out.push_back(static_cast<uint8_t>(value & 0xFFu));
+}
+
+void AppendVlq(std::vector<uint8_t>& out, uint32_t value) {
+  uint8_t buf[5];
+  int count = 0;
+  buf[count++] = static_cast<uint8_t>(value & 0x7Fu);
+  while ((value >>= 7u) != 0) {
+    buf[count++] = static_cast<uint8_t>((value & 0x7Fu) | 0x80u);
+  }
+  for (int i = count - 1; i >= 0; --i) {
+    out.push_back(buf[i]);
+  }
+}
+
+struct MidiEvent {
+  uint32_t tick = 0;
+  // Tie-break equal ticks: Note Off before bend reset, bend before Note On.
+  int priority = 0;
+  uint8_t status = 0;
+  uint8_t data1 = 0;
+  uint8_t data2 = 0;
+  bool has_data2 = true;
+};
+
+void AppendPitchBend(std::vector<MidiEvent>& events, uint32_t tick,
+                     int priority, uint8_t ch, uint16_t value14) {
+  const uint16_t clamped = std::min<uint16_t>(value14, 16383u);
+  events.push_back(MidiEvent{
+      tick, priority, static_cast<uint8_t>(0xE0u | ch),
+      static_cast<uint8_t>(clamped & 0x7Fu),
+      static_cast<uint8_t>((clamped >> 7) & 0x7Fu), true});
+}
+
+}  // namespace
+
+void WriteMidiFile(const std::string& path,
+                   const std::vector<mna::core::NoteEvent>& notes,
+                   const MidiWriteOptions& options) {
+  if (options.bpm <= 0.0) {
+    throw std::invalid_argument("WriteMidiFile: bpm must be positive");
+  }
+  if (options.ticks_per_quarter == 0 || options.ticks_per_quarter > 32767) {
+    throw std::invalid_argument(
+        "WriteMidiFile: ticks_per_quarter must be in [1, 32767]");
+  }
+  if (options.pitch_bend_range_semitones <= 0) {
+    throw std::invalid_argument(
+        "WriteMidiFile: pitch_bend_range_semitones must be positive");
+  }
+
+  const uint8_t ch = static_cast<uint8_t>(options.channel & 0x0Fu);
+  const uint8_t program = static_cast<uint8_t>(options.program & 0x7Fu);
+  const double ticks_per_sec =
+      (options.bpm / 60.0) * static_cast<double>(options.ticks_per_quarter);
+
+  std::vector<MidiEvent> events;
+  events.reserve(notes.size() * 2);
+  bool any_pitch_bends = false;
+
+  for (const auto& note : notes) {
+    if (note.end_sec <= note.start_sec) continue;
+    const uint32_t start_tick = static_cast<uint32_t>(
+        std::max<long long>(0, std::llround(note.start_sec * ticks_per_sec)));
+    const uint32_t raw_end = static_cast<uint32_t>(
+        std::max<long long>(0, std::llround(note.end_sec * ticks_per_sec)));
+    const uint32_t end_tick = std::max(start_tick + 1, raw_end);
+
+    const uint8_t pitch =
+        static_cast<uint8_t>(std::clamp(note.midi_pitch, 0, 127));
+    const uint8_t velocity = static_cast<uint8_t>(std::clamp<int>(
+        static_cast<int>(
+            std::llround(std::clamp(note.velocity, 0.0f, 1.0f) * 127.0f)),
+        1, 127));
+
+    events.push_back(MidiEvent{
+        start_tick, 3, static_cast<uint8_t>(0x90u | ch), pitch, velocity, true});
+    events.push_back(MidiEvent{
+        end_tick, 0, static_cast<uint8_t>(0x80u | ch), pitch, 0x00u, true});
+
+    if (!note.pitch_bends.empty()) {
+      any_pitch_bends = true;
+      const double max_cents =
+          100.0 * static_cast<double>(options.pitch_bend_range_semitones);
+      for (const auto& pb : note.pitch_bends) {
+        const long long raw_tick = std::llround(pb.time_sec * ticks_per_sec);
+        const uint32_t bend_tick = static_cast<uint32_t>(
+            std::clamp<long long>(raw_tick, start_tick, end_tick));
+        const double norm = std::clamp(pb.cents / max_cents, -1.0, 1.0);
+        const uint16_t val14 = static_cast<uint16_t>(
+            std::clamp<long long>(std::llround(8192.0 + norm * 8191.0), 0, 16383));
+        AppendPitchBend(events, bend_tick, 2, ch, val14);
+      }
+      // Reset bend to center at note end so subsequent unbent notes stay in tune.
+      AppendPitchBend(events, end_tick, 1, ch, 8192u);
+    }
+  }
+
+  std::stable_sort(events.begin(), events.end(),
+                   [](const MidiEvent& a, const MidiEvent& b) {
+                     if (a.tick != b.tick) return a.tick < b.tick;
+                     return a.priority < b.priority;
+                   });
+
+  std::vector<uint8_t> track;
+  const uint32_t us_per_quarter = static_cast<uint32_t>(std::clamp<long long>(
+      std::llround(60'000'000.0 / options.bpm), 1, 0xFFFFFF));
+
+  // Tempo meta-event (FF 51 03 tt tt tt) at tick 0.
+  AppendVlq(track, 0);
+  track.push_back(0xFFu);
+  track.push_back(0x51u);
+  track.push_back(0x03u);
+  track.push_back(static_cast<uint8_t>((us_per_quarter >> 16) & 0xFFu));
+  track.push_back(static_cast<uint8_t>((us_per_quarter >> 8) & 0xFFu));
+  track.push_back(static_cast<uint8_t>(us_per_quarter & 0xFFu));
+
+  // Emit RPN 0,0 pitch-bend sensitivity when non-default range is used.
+  if (any_pitch_bends && options.pitch_bend_range_semitones != 2) {
+    const uint8_t cc_status = static_cast<uint8_t>(0xB0u | ch);
+    const uint8_t semi =
+        static_cast<uint8_t>(std::clamp(options.pitch_bend_range_semitones, 1, 127));
+    const uint8_t rpn[4][2] = {{101u, 0u}, {100u, 0u}, {6u, semi}, {38u, 0u}};
+    for (const auto& pair : rpn) {
+      AppendVlq(track, 0);
+      track.push_back(cc_status);
+      track.push_back(pair[0]);
+      track.push_back(pair[1]);
+    }
+  }
+
+  // Program Change at tick 0.
+  AppendVlq(track, 0);
+  track.push_back(static_cast<uint8_t>(0xC0u | ch));
+  track.push_back(program);
+
+  uint32_t prev_tick = 0;
+  for (const auto& ev : events) {
+    const uint32_t delta = ev.tick - prev_tick;
+    prev_tick = ev.tick;
+    AppendVlq(track, delta);
+    track.push_back(ev.status);
+    track.push_back(ev.data1);
+    if (ev.has_data2) track.push_back(ev.data2);
+  }
+
+  // End-of-track meta-event (FF 2F 00).
+  AppendVlq(track, 0);
+  track.push_back(0xFFu);
+  track.push_back(0x2Fu);
+  track.push_back(0x00u);
+
+  std::vector<uint8_t> file_bytes;
+  file_bytes.reserve(14 + 8 + track.size());
+  file_bytes.insert(file_bytes.end(), {'M', 'T', 'h', 'd'});
+  AppendUint32Be(file_bytes, 6u);
+  AppendUint16Be(file_bytes, 0u);  // Format 0.
+  AppendUint16Be(file_bytes, 1u);  // Single track.
+  AppendUint16Be(file_bytes, options.ticks_per_quarter);
+
+  file_bytes.insert(file_bytes.end(), {'M', 'T', 'r', 'k'});
+  AppendUint32Be(file_bytes, static_cast<uint32_t>(track.size()));
+  file_bytes.insert(file_bytes.end(), track.begin(), track.end());
+
+  std::ofstream out(path, std::ios::binary);
+  if (!out.is_open()) {
+    throw std::runtime_error("WriteMidiFile: failed to open output file: " +
+                             path);
+  }
+  out.write(reinterpret_cast<const char*>(file_bytes.data()),
+            static_cast<std::streamsize>(file_bytes.size()));
+  if (!out.good()) {
+    throw std::runtime_error("WriteMidiFile: failed while writing file: " +
+                             path);
+  }
+}
+
+}  // namespace mna::transcription

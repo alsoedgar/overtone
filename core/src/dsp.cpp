@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -41,6 +42,11 @@ bool IsPowerOfTwo(std::size_t n) { return n > 0 && (n & (n - 1)) == 0; }
 
 std::size_t NextPowerOfTwo(std::size_t n) {
   if (n <= 1) return 1;
+  constexpr std::size_t kMaxPow2 =
+      (std::numeric_limits<std::size_t>::max() >> 1) + 1;
+  if (n > kMaxPow2) {
+    throw std::length_error("NextPowerOfTwo input exceeds size_t range");
+  }
   std::size_t p = 1;
   while (p < n) p <<= 1;
   return p;

@@ -13,9 +13,11 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace overtone::core {
@@ -38,6 +40,13 @@ std::string ToLowerAscii(std::string s) {
   return s;
 }
 
+std::string SafeCliPathArg(const std::string& path) {
+  if (!path.empty() && path.front() == '-') {
+    return "./" + path;
+  }
+  return path;
+}
+
 AudioFormat DetectFormatFromExtension(const std::string& path) {
   const std::string ext =
       ToLowerAscii(std::filesystem::path(path).extension().string());
@@ -47,7 +56,7 @@ AudioFormat DetectFormatFromExtension(const std::string& path) {
   if (ext == ".opus") return AudioFormat::kOpus;
   if (ext == ".mp3") return AudioFormat::kMp3;
   if (ext == ".m4a" || ext == ".mp4" || ext == ".aac") return AudioFormat::kM4a;
-  if (ext == ".webm") return AudioFormat::kUnknown;
+  if (ext == ".webm") return AudioFormat::kWebm;
   return AudioFormat::kUnknown;
 }
 
@@ -115,7 +124,7 @@ bool ProbeAudioStreamParams(const std::string& ffprobe_path,
       "stream=sample_rate,channels",
       "-of",
       "default=noprint_wrappers=1:nokey=0",
-      path,
+      SafeCliPathArg(path),
   };
   ProcessOptions opts;
   opts.timeout_ms = kProbeTimeoutMs;
@@ -165,6 +174,8 @@ const char* AudioFormatName(AudioFormat format) {
       return "MP3";
     case AudioFormat::kM4a:
       return "M4A";
+    case AudioFormat::kWebm:
+      return "WebM";
     case AudioFormat::kUnknown:
     default:
       return "unknown";
@@ -196,10 +207,15 @@ AudioFormat DetectAudioFormatFromBytes(const std::uint8_t* data,
   if (size >= 3 && std::memcmp(data, "ID3", 3) == 0) {
     return AudioFormat::kMp3;
   }
-  if (size >= 2 && data[0] == 0xFFu && (data[1] & 0xE0u) == 0xE0u) {
+  if (size >= 3 && data[0] == 0xFFu && (data[1] & 0xE0u) == 0xE0u) {
     const std::uint8_t version = static_cast<std::uint8_t>((data[1] >> 3) & 0x03u);
     const std::uint8_t layer = static_cast<std::uint8_t>((data[1] >> 1) & 0x03u);
-    if (version != 0x01u && layer == 0x01u) {
+    const std::uint8_t bitrate_idx =
+        static_cast<std::uint8_t>((data[2] >> 4) & 0x0Fu);
+    const std::uint8_t sr_idx =
+        static_cast<std::uint8_t>((data[2] >> 2) & 0x03u);
+    if (version != 0x01u && layer == 0x01u && bitrate_idx != 0x00u &&
+        bitrate_idx != 0x0Fu && sr_idx != 0x03u) {
       return AudioFormat::kMp3;
     }
   }
@@ -213,14 +229,13 @@ AudioFormat DetectAudioFormatFromBytes(const std::uint8_t* data,
     }
   }
   if (HasWebmEbmlMagic(data, size)) {
-    // AudioFormat has no kWebm enumerator; ReadAudio forwards kUnknown to ffmpeg.
-    return AudioFormat::kUnknown;
+    return AudioFormat::kWebm;
   }
   return AudioFormat::kUnknown;
 }
 
 AudioFormat DetectAudioFormat(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(std::filesystem::path(path), std::ios::binary);
   if (in) {
     std::array<std::uint8_t, kSniffBytes> header{};
     in.read(reinterpret_cast<char*>(header.data()),
@@ -231,25 +246,66 @@ AudioFormat DetectAudioFormat(const std::string& path) {
     if (sniffed != AudioFormat::kUnknown) {
       return sniffed;
     }
-    if (HasWebmEbmlMagic(header.data(), bytes_read)) {
-      return AudioFormat::kUnknown;
-    }
   }
   return DetectFormatFromExtension(path);
 }
 
 bool IsFfmpegAvailable(const std::string& ffmpeg_path) {
-  if (ffmpeg_path.empty() || !IsExecutableAvailable(ffmpeg_path)) return false;
-  ProcessOptions opts;
-  opts.timeout_ms = kVersionTimeoutMs;
-  opts.capture_stdout = false;
-  opts.capture_stderr = false;
-  const ProcessResult res = RunProcess(ffmpeg_path, {"-version"}, opts);
-  return res.spawned && !res.timed_out && res.exit_code == 0;
+  if (ffmpeg_path.empty()) return false;
+  static std::mutex cache_mu;
+  static std::unordered_map<std::string, bool> cache;
+  {
+    std::lock_guard<std::mutex> lock(cache_mu);
+    const auto it = cache.find(ffmpeg_path);
+    if (it != cache.end()) return it->second;
+  }
+  bool ok = false;
+  if (IsExecutableAvailable(ffmpeg_path)) {
+    ProcessOptions opts;
+    opts.timeout_ms = kVersionTimeoutMs;
+    opts.capture_stdout = false;
+    opts.capture_stderr = false;
+    const ProcessResult res = RunProcess(ffmpeg_path, {"-version"}, opts);
+    ok = res.spawned && !res.timed_out && res.exit_code == 0;
+  }
+  std::lock_guard<std::mutex> lock(cache_mu);
+  cache[ffmpeg_path] = ok;
+  return ok;
 }
 
 AudioBuffer WavDecoder::Decode(const std::string& path,
                                const DecodeOptions& options) const {
+  if (options.max_bytes > 0) {
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    if (in) {
+      in.seekg(0, std::ios::end);
+      const std::streampos end_pos = in.tellg();
+      if (end_pos > 0) {
+        in.seekg(0, std::ios::beg);
+        const WavHeader hdr =
+            ParseWavHeader(in, static_cast<std::uint64_t>(end_pos));
+        if (hdr.data_size != 0xFFFFFFFFu && hdr.bits_per_sample >= 8 &&
+            hdr.channels > 0 && hdr.sample_rate > 0) {
+          const std::size_t bps = static_cast<std::size_t>(hdr.bits_per_sample / 8);
+          const double frames = static_cast<double>(hdr.data_size) /
+                                (static_cast<double>(bps) * hdr.channels);
+          const double out_ch = options.target_channels > 0
+                                    ? static_cast<double>(options.target_channels)
+                                    : static_cast<double>(hdr.channels);
+          const double out_frames =
+              options.target_sample_rate > 0
+                  ? frames * (static_cast<double>(options.target_sample_rate) /
+                              static_cast<double>(hdr.sample_rate))
+                  : frames;
+          const double est_bytes = out_frames * out_ch * sizeof(float);
+          if (est_bytes > static_cast<double>(options.max_bytes) * 1.05) {
+            throw std::runtime_error(
+                "Decoded WAV buffer exceeds max_bytes limit: " + path);
+          }
+        }
+      }
+    }
+  }
   AudioBuffer buf = ReadWav(path);
   buf = ConvertChannels(buf, options.target_channels);
   if (options.target_sample_rate > 0 &&
@@ -295,7 +351,7 @@ AudioBuffer FfmpegDecoder::Decode(const std::string& path,
       "-protocol_whitelist",
       "file,pipe",
       "-i",
-      path,
+      SafeCliPathArg(path),
       "-vn",
       "-sn",
       "-dn",
@@ -414,7 +470,7 @@ void WriteAudio(const std::string& path, const AudioBuffer& audio,
       std::to_string(audio.channels),
       "-i",
       "pipe:0",
-      path,
+      SafeCliPathArg(path),
   };
   std::vector<float> clean_samples(audio.samples.size());
   for (std::size_t i = 0; i < audio.samples.size(); ++i) {

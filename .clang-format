@@ -1,0 +1,14 @@
+---
+Language: Cpp
+BasedOnStyle: Google
+Standard: c++20
+ColumnLimit: 80
+IndentWidth: 2
+UseTab: Never
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+AccessModifierOffset: -1
+DerivePointerAlignment: false
+PointerAlignment: Left
+ReflowComments: false
+...

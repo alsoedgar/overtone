@@ -122,8 +122,9 @@ class SpectralUNet {
 class UNetSeparator : public overtone::core::Separator {
  public:
   explicit UNetSeparator(UNetConfig config = {});
-  UNetSeparator(const SpectralUNet& model, UNetConfig config = {});
-  UNetSeparator(const std::string& weights_path, UNetConfig config = {});
+  explicit UNetSeparator(const SpectralUNet& model, UNetConfig config = {});
+  explicit UNetSeparator(const std::string& weights_path,
+                         UNetConfig config = {});
 
   std::string Name() const override;
   overtone::core::StemSet Separate(const overtone::core::AudioBuffer& mix) const override;

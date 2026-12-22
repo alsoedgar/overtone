@@ -104,7 +104,7 @@ using overtone::unet_separator::UNetSeparator;
 namespace fs = std::filesystem;
 
 constexpr float kMinStemRmsRatio = 0.05f;
-constexpr char kOvertoneVersion[] = "0.3.0";
+constexpr char kOvertoneVersion[] = "0.4.0";
 
 std::atomic<bool> g_serve_stop{false};
 
@@ -188,8 +188,18 @@ std::string ResolveModelPath(const std::string& backend,
                              const std::string& explicit_path,
                              const char* default_path) {
   if (!explicit_path.empty()) return explicit_path;
-  if (backend == "unet" || backend == "cnn") return std::string(default_path);
-  return {};
+  if (backend != "unet" && backend != "cnn") return {};
+  const std::string filename =
+      (backend == "unet") ? "unet_synth.ovtmlw" : "cqt_cnn_synth.ovtmlw";
+  const std::string rel = (backend == "unet")
+                              ? "modules/unet_separator/models/" + filename
+                              : "modules/cnn_transcriber/models/" + filename;
+  std::error_code ec;
+  const fs::path cwd_cand = fs::current_path(ec) / rel;
+  if (!ec && fs::exists(cwd_cand, ec)) return cwd_cand.string();
+  const fs::path local_cand = fs::path("models") / filename;
+  if (fs::exists(local_cand, ec)) return local_cand.string();
+  return std::string(default_path);
 }
 
 std::unique_ptr<Separator> MakeSeparator(const std::string& backend,

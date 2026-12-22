@@ -1,20 +1,34 @@
 #include "overtone/core/dsp.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <numbers>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace overtone::core {
 namespace {
 
 constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
 constexpr int kSincHalfTaps = 16;
+constexpr int kResamplePhases = 256;
+constexpr std::size_t kMaxPolyphaseTableFloats = 4u * 1024u * 1024u;
 
 double Sinc(double x) {
   if (std::abs(x) < 1e-12) return 1.0;
   const double px = std::numbers::pi_v<double> * x;
   return std::sin(px) / px;
+}
+
+const FftPlan& GetCachedFftPlan(std::size_t n) {
+  thread_local std::unordered_map<std::size_t, FftPlan> cache;
+  auto it = cache.find(n);
+  if (it == cache.end()) {
+    it = cache.emplace(n, FftPlan(n)).first;
+  }
+  return it->second;
 }
 
 }  // namespace
@@ -59,6 +73,232 @@ std::vector<float> MakeWindow(int size, WindowType type, bool periodic) {
   return w;
 }
 
+FftPlan::FftPlan(std::size_t size) : n_(size) {
+  if (!IsPowerOfTwo(size)) {
+    throw std::invalid_argument("FftPlan requires a positive power-of-two size");
+  }
+
+  bit_rev_.assign(n_, 0);
+  if (n_ > 1) {
+    for (std::size_t i = 1, j = 0; i < n_; ++i) {
+      std::size_t bit = n_ >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      bit_rev_[i] = j;
+    }
+  }
+
+  if (n_ >= 8) {
+    const std::size_t tw_size = n_ - 4;
+    tw_cos_.resize(tw_size);
+    tw_sin_.resize(tw_size);
+    std::size_t offset = 0;
+    for (std::size_t len = 8; len <= n_; len <<= 1) {
+      const std::size_t half = len >> 1;
+      for (std::size_t j = 0; j < half; ++j) {
+        const double angle =
+            -kTwoPi * static_cast<double>(j) / static_cast<double>(len);
+        tw_cos_[offset + j] = static_cast<float>(std::cos(angle));
+        tw_sin_[offset + j] = static_cast<float>(std::sin(angle));
+      }
+      offset += half;
+    }
+  }
+
+  if (n_ >= 4) {
+    const std::size_t half = n_ >> 1;
+    real_tw_cos_.resize(half);
+    real_tw_sin_.resize(half);
+    for (std::size_t k = 0; k < half; ++k) {
+      const double angle =
+          -kTwoPi * static_cast<double>(k) / static_cast<double>(n_);
+      real_tw_cos_[k] = static_cast<float>(std::cos(angle));
+      real_tw_sin_[k] = static_cast<float>(std::sin(angle));
+    }
+  }
+}
+
+void FftPlan::ExecuteSized(std::complex<float>* buf, std::size_t n,
+                           bool inverse) const {
+  if (n <= 1) return;
+
+  // bit_rev_[i] holds log2(n_)-bit reversals; right-shifting yields the
+  // exact reversal when executing a power-of-two sub-transform of size n.
+  std::size_t shift = 0;
+  for (std::size_t s = n; s < n_; s <<= 1) {
+    ++shift;
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t j = bit_rev_[i] >> shift;
+    if (i < j) std::swap(buf[i], buf[j]);
+  }
+
+  // Unrolled len == 2 stage (twiddle = 1 + 0i).
+  for (std::size_t i = 0; i < n; i += 2) {
+    const float ar = buf[i].real();
+    const float ai = buf[i].imag();
+    const float br = buf[i + 1].real();
+    const float bi = buf[i + 1].imag();
+    buf[i] = {ar + br, ai + bi};
+    buf[i + 1] = {ar - br, ai - bi};
+  }
+
+  // Unrolled len == 4 stage (twiddles = 1 and -i for forward, +i for inverse).
+  if (n >= 4) {
+    const float imag_sign = inverse ? 1.0f : -1.0f;
+    for (std::size_t i = 0; i < n; i += 4) {
+      const float a0r = buf[i].real();
+      const float a0i = buf[i].imag();
+      const float b0r = buf[i + 2].real();
+      const float b0i = buf[i + 2].imag();
+      buf[i] = {a0r + b0r, a0i + b0i};
+      buf[i + 2] = {a0r - b0r, a0i - b0i};
+
+      const float a1r = buf[i + 1].real();
+      const float a1i = buf[i + 1].imag();
+      const float raw_r = buf[i + 3].real();
+      const float raw_i = buf[i + 3].imag();
+      const float b1r = -imag_sign * raw_i;
+      const float b1i = imag_sign * raw_r;
+      buf[i + 1] = {a1r + b1r, a1i + b1i};
+      buf[i + 3] = {a1r - b1r, a1i - b1i};
+    }
+  }
+
+  const float sin_sign = inverse ? -1.0f : 1.0f;
+  std::size_t offset = 0;
+  for (std::size_t len = 8; len <= n; len <<= 1) {
+    const std::size_t half = len >> 1;
+    const float* tc = tw_cos_.data() + offset;
+    const float* ts = tw_sin_.data() + offset;
+    for (std::size_t i = 0; i < n; i += len) {
+      for (std::size_t j = 0; j < half; ++j) {
+        const float wr = tc[j];
+        const float wi = sin_sign * ts[j];
+        const float ur = buf[i + j].real();
+        const float ui = buf[i + j].imag();
+        const float xr = buf[i + j + half].real();
+        const float xi = buf[i + j + half].imag();
+        const float vr = wr * xr - wi * xi;
+        const float vi = wr * xi + wi * xr;
+        buf[i + j] = {ur + vr, ui + vi};
+        buf[i + j + half] = {ur - vr, ui - vi};
+      }
+    }
+    offset += half;
+  }
+
+  if (inverse) {
+    const float inv_n = 1.0f / static_cast<float>(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      buf[i] *= inv_n;
+    }
+  }
+}
+
+void FftPlan::Execute(std::complex<float>* buf, bool inverse) const {
+  ExecuteSized(buf, n_, inverse);
+}
+
+void FftPlan::ExecuteReal(const float* in,
+                          std::complex<float>* out_bins) const {
+  if (n_ == 1) {
+    out_bins[0] = {in[0], 0.0f};
+    return;
+  }
+  if (n_ == 2) {
+    out_bins[0] = {in[0] + in[1], 0.0f};
+    out_bins[1] = {in[0] - in[1], 0.0f};
+    return;
+  }
+
+  const std::size_t m = n_ >> 1;
+  thread_local std::vector<std::complex<float>> scratch;
+  if (scratch.size() < m) scratch.resize(m);
+
+  for (std::size_t r = 0; r < m; ++r) {
+    scratch[r] = {in[2 * r], in[2 * r + 1]};
+  }
+  ExecuteSized(scratch.data(), m, false);
+
+  out_bins[0] = {scratch[0].real() + scratch[0].imag(), 0.0f};
+  out_bins[m] = {scratch[0].real() - scratch[0].imag(), 0.0f};
+
+  const std::size_t half_m = m >> 1;
+  for (std::size_t k = 1; k < half_m; ++k) {
+    const float ar = scratch[k].real();
+    const float ai = scratch[k].imag();
+    const float br = scratch[m - k].real();
+    const float bi = scratch[m - k].imag();
+
+    const float er = 0.5f * (ar + br);
+    const float ei = 0.5f * (ai - bi);
+    const float or_ = 0.5f * (ai + bi);
+    const float oi = 0.5f * (br - ar);
+
+    const float wr = real_tw_cos_[k];
+    const float wi = real_tw_sin_[k];
+    const float tr = wr * or_ - wi * oi;
+    const float ti = wr * oi + wi * or_;
+
+    out_bins[k] = {er + tr, ei + ti};
+    out_bins[m - k] = {er - tr, ti - ei};
+  }
+
+  out_bins[half_m] = {scratch[half_m].real(), -scratch[half_m].imag()};
+}
+
+void FftPlan::ExecuteInverseReal(const std::complex<float>* in_bins,
+                                 float* out) const {
+  if (n_ == 1) {
+    out[0] = in_bins[0].real();
+    return;
+  }
+  if (n_ == 2) {
+    out[0] = 0.5f * (in_bins[0].real() + in_bins[1].real());
+    out[1] = 0.5f * (in_bins[0].real() - in_bins[1].real());
+    return;
+  }
+
+  const std::size_t m = n_ >> 1;
+  thread_local std::vector<std::complex<float>> scratch;
+  if (scratch.size() < m) scratch.resize(m);
+
+  const float x0 = in_bins[0].real();
+  const float xm = in_bins[m].real();
+  scratch[0] = {0.5f * (x0 + xm), 0.5f * (x0 - xm)};
+
+  const std::size_t half_m = m >> 1;
+  for (std::size_t k = 1; k < half_m; ++k) {
+    const float xkr = in_bins[k].real();
+    const float xki = in_bins[k].imag();
+    const float xmkr = in_bins[m - k].real();
+    const float xmki = -in_bins[m - k].imag();
+
+    const float er = 0.5f * (xkr + xmkr);
+    const float ei = 0.5f * (xki + xmki);
+    const float tr = 0.5f * (xkr - xmkr);
+    const float ti = 0.5f * (xki - xmki);
+
+    // Multiply by conj(W_N^k) = (wr, -wi).
+    const float wr = real_tw_cos_[k];
+    const float wi = real_tw_sin_[k];
+    const float or_ = wr * tr + wi * ti;
+    const float oi = wr * ti - wi * tr;
+
+    scratch[k] = {er - oi, ei + or_};
+    scratch[m - k] = {er + oi, or_ - ei};
+  }
+
+  scratch[half_m] = {in_bins[half_m].real(), -in_bins[half_m].imag()};
+  ExecuteSized(scratch.data(), m, true);
+
+  for (std::size_t r = 0; r < m; ++r) {
+    out[2 * r] = scratch[r].real();
+    out[2 * r + 1] = scratch[r].imag();
+  }
+}
+
 void FftInPlace(std::vector<std::complex<float>>& buf, bool inverse) {
   const std::size_t n = buf.size();
   if (n <= 1) return;
@@ -66,41 +306,7 @@ void FftInPlace(std::vector<std::complex<float>>& buf, bool inverse) {
     throw std::invalid_argument(
         "FftInPlace requires a power-of-two buffer size");
   }
-
-  for (std::size_t i = 1, j = 0; i < n; ++i) {
-    std::size_t bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
-    if (i < j) std::swap(buf[i], buf[j]);
-  }
-
-  const double sign = inverse ? 1.0 : -1.0;
-  for (std::size_t len = 2; len <= n; len <<= 1) {
-    const double angle = sign * kTwoPi / static_cast<double>(len);
-    const std::complex<double> wlen(std::cos(angle), std::sin(angle));
-    const std::size_t half = len >> 1;
-    for (std::size_t i = 0; i < n; i += len) {
-      std::complex<double> w(1.0, 0.0);
-      for (std::size_t j = 0; j < half; ++j) {
-        const std::complex<double> u(buf[i + j].real(), buf[i + j].imag());
-        const std::complex<double> v =
-            w * std::complex<double>(buf[i + j + half].real(),
-                                     buf[i + j + half].imag());
-        const auto sum = u + v;
-        const auto diff = u - v;
-        buf[i + j] = {static_cast<float>(sum.real()),
-                      static_cast<float>(sum.imag())};
-        buf[i + j + half] = {static_cast<float>(diff.real()),
-                             static_cast<float>(diff.imag())};
-        w *= wlen;
-      }
-    }
-  }
-
-  if (inverse) {
-    const float inv_n = 1.0f / static_cast<float>(n);
-    for (auto& c : buf) c *= inv_n;
-  }
+  GetCachedFftPlan(n).Execute(buf.data(), inverse);
 }
 
 Spectrogram Stft(const AudioBuffer& input, int fft_size, int hop_size,
@@ -112,7 +318,10 @@ Spectrogram Stft(const AudioBuffer& input, int fft_size, int hop_size,
     throw std::invalid_argument("Stft hop_size must be positive");
   }
 
-  const AudioBuffer mono = input.channels == 1 ? input : input.ToMono();
+  AudioBuffer mono_storage;
+  const AudioBuffer& mono =
+      (input.channels == 1) ? input : (mono_storage = input.ToMono());
+
   Spectrogram spec;
   spec.sample_rate = mono.sample_rate;
   spec.fft_size = fft_size;
@@ -120,33 +329,36 @@ Spectrogram Stft(const AudioBuffer& input, int fft_size, int hop_size,
   spec.num_bins = fft_size / 2 + 1;
   if (mono.samples.empty()) return spec;
 
-  const int n_samples = static_cast<int>(mono.samples.size());
+  const std::size_t n_samples = mono.samples.size();
+  const std::size_t fft_n = static_cast<std::size_t>(fft_size);
+  const std::size_t hop_n = static_cast<std::size_t>(hop_size);
   const int num_frames =
-      (n_samples <= fft_size) ? 1 : (1 + (n_samples - 1) / hop_size);
+      (n_samples <= fft_n)
+          ? 1
+          : static_cast<int>(1 + (n_samples - 1) / hop_n);
   spec.num_frames = num_frames;
   spec.data.assign(static_cast<std::size_t>(num_frames) *
                        static_cast<std::size_t>(spec.num_bins),
                    {0.0f, 0.0f});
 
   const std::vector<float> window = MakeWindow(fft_size, window_type, true);
-  std::vector<std::complex<float>> fft_buf(static_cast<std::size_t>(fft_size));
+  const FftPlan& plan = GetCachedFftPlan(fft_n);
+  std::vector<float> frame_buf(fft_n, 0.0f);
 
   for (int f = 0; f < num_frames; ++f) {
-    const int start = f * hop_size;
-    for (int i = 0; i < fft_size; ++i) {
-      const int idx = start + i;
-      const float sample =
-          (idx < n_samples) ? mono.samples[static_cast<std::size_t>(idx)] : 0.0f;
-      fft_buf[static_cast<std::size_t>(i)] = {
-          sample * window[static_cast<std::size_t>(i)], 0.0f};
+    const std::size_t start = static_cast<std::size_t>(f) * hop_n;
+    const std::size_t copy_n =
+        start < n_samples ? std::min(fft_n, n_samples - start) : 0;
+    for (std::size_t i = 0; i < copy_n; ++i) {
+      frame_buf[i] = mono.samples[start + i] * window[i];
     }
-    FftInPlace(fft_buf, false);
+    if (copy_n < fft_n) {
+      std::fill(frame_buf.begin() + static_cast<std::ptrdiff_t>(copy_n),
+                frame_buf.end(), 0.0f);
+    }
     const std::size_t row =
         static_cast<std::size_t>(f) * static_cast<std::size_t>(spec.num_bins);
-    for (int b = 0; b < spec.num_bins; ++b) {
-      spec.data[row + static_cast<std::size_t>(b)] =
-          fft_buf[static_cast<std::size_t>(b)];
-    }
+    plan.ExecuteReal(frame_buf.data(), spec.data.data() + row);
   }
   return spec;
 }
@@ -161,38 +373,33 @@ AudioBuffer Istft(const Spectrogram& spec, int expected_num_frames,
   }
   const int fft_size = spec.fft_size;
   const int hop_size = spec.hop_size;
-  if (!IsPowerOfTwo(static_cast<std::size_t>(fft_size))) {
+  const std::size_t fft_n = static_cast<std::size_t>(fft_size);
+  if (!IsPowerOfTwo(fft_n)) {
     throw std::invalid_argument("Istft fft_size must be a power of two");
   }
 
   const std::size_t total_len =
-      static_cast<std::size_t>((spec.num_frames - 1) * hop_size + fft_size);
+      static_cast<std::size_t>(spec.num_frames - 1) *
+          static_cast<std::size_t>(hop_size) +
+      fft_n;
   std::vector<float> accum(total_len, 0.0f);
   std::vector<float> win_sq_sum(total_len, 0.0f);
 
   const std::vector<float> window = MakeWindow(fft_size, window_type, true);
-  std::vector<std::complex<float>> fft_buf(static_cast<std::size_t>(fft_size));
+  const FftPlan& plan = GetCachedFftPlan(fft_n);
+  std::vector<float> frame_buf(fft_n, 0.0f);
 
   for (int f = 0; f < spec.num_frames; ++f) {
     const std::size_t row =
         static_cast<std::size_t>(f) * static_cast<std::size_t>(spec.num_bins);
-    fft_buf[0] = {spec.data[row].real(), 0.0f};
-    for (int b = 1; b < fft_size / 2; ++b) {
-      const auto c = spec.data[row + static_cast<std::size_t>(b)];
-      fft_buf[static_cast<std::size_t>(b)] = c;
-      fft_buf[static_cast<std::size_t>(fft_size - b)] = std::conj(c);
-    }
-    fft_buf[static_cast<std::size_t>(fft_size / 2)] = {
-        spec.data[row + static_cast<std::size_t>(fft_size / 2)].real(), 0.0f};
+    plan.ExecuteInverseReal(spec.data.data() + row, frame_buf.data());
 
-    FftInPlace(fft_buf, true);
-
-    const std::size_t start = static_cast<std::size_t>(f * hop_size);
-    for (int i = 0; i < fft_size; ++i) {
-      const float w = window[static_cast<std::size_t>(i)];
-      accum[start + static_cast<std::size_t>(i)] +=
-          fft_buf[static_cast<std::size_t>(i)].real() * w;
-      win_sq_sum[start + static_cast<std::size_t>(i)] += w * w;
+    const std::size_t start =
+        static_cast<std::size_t>(f) * static_cast<std::size_t>(hop_size);
+    for (std::size_t i = 0; i < fft_n; ++i) {
+      const float w = window[i];
+      accum[start + i] += frame_buf[i] * w;
+      win_sq_sum[start + i] += w * w;
     }
   }
 
@@ -212,7 +419,8 @@ AudioBuffer Istft(const Spectrogram& spec, int expected_num_frames,
 std::vector<float> ComputeMagnitudeSpectrogram(const Spectrogram& spec) {
   std::vector<float> mag(spec.data.size(), 0.0f);
   for (std::size_t i = 0; i < spec.data.size(); ++i) {
-    mag[i] = std::abs(spec.data[i]);
+    const auto c = spec.data[i];
+    mag[i] = std::sqrt(c.real() * c.real() + c.imag() * c.imag());
   }
   return mag;
 }
@@ -222,21 +430,22 @@ std::vector<float> ComputeSpectralFlux(const Spectrogram& spec,
   if (spec.num_frames <= 0 || spec.num_bins <= 0) return {};
   std::vector<float> flux(static_cast<std::size_t>(spec.num_frames), 0.0f);
   std::vector<float> prev(static_cast<std::size_t>(spec.num_bins), 0.0f);
-  std::vector<float> curr(static_cast<std::size_t>(spec.num_bins), 0.0f);
 
   for (int f = 0; f < spec.num_frames; ++f) {
+    const std::size_t row =
+        static_cast<std::size_t>(f) * static_cast<std::size_t>(spec.num_bins);
     float sum = 0.0f;
     for (int b = 0; b < spec.num_bins; ++b) {
-      float m = spec.Mag(f, b);
+      const auto c = spec.data[row + static_cast<std::size_t>(b)];
+      float m = std::sqrt(c.real() * c.real() + c.imag() * c.imag());
       if (log_compress) m = std::log1p(log_c * m);
-      curr[static_cast<std::size_t>(b)] = m;
       if (f > 0) {
         const float d = m - prev[static_cast<std::size_t>(b)];
         if (d > 0.0f) sum += d;
       }
+      prev[static_cast<std::size_t>(b)] = m;
     }
     flux[static_cast<std::size_t>(f)] = sum;
-    std::swap(prev, curr);
   }
   return flux;
 }
@@ -270,54 +479,120 @@ AudioBuffer ResampleAudio(const AudioBuffer& input, int dst_sr) {
   if (input.sample_rate == dst_sr) return input;
 
   const std::size_t in_frames = input.num_frames();
+  const int ch_count = input.channels;
+  const std::size_t ch_size = static_cast<std::size_t>(ch_count);
   const double step =
       static_cast<double>(input.sample_rate) / static_cast<double>(dst_sr);
   const std::size_t out_frames = std::max<std::size_t>(
       1, static_cast<std::size_t>(
              std::llround(static_cast<double>(in_frames) / step)));
-  out.samples.assign(out_frames * static_cast<std::size_t>(input.channels),
-                     0.0f);
+  out.samples.assign(out_frames * ch_size, 0.0f);
 
-  if (dst_sr > input.sample_rate) {
-    for (int ch = 0; ch < input.channels; ++ch) {
-      const auto ch_in = input.Channel(ch);
-      const auto ch_out =
-          ResampleLinear(ch_in.samples, input.sample_rate, dst_sr);
-      const std::size_t copy_n = std::min(out_frames, ch_out.size());
-      for (std::size_t i = 0; i < copy_n; ++i) {
-        out.at(i, ch) = ch_out[i];
+  // Cutoff slightly below the lower Nyquist rate suppresses aliasing when
+  // downsampling and spectral imaging when upsampling.
+  const double cutoff =
+      (dst_sr < input.sample_rate)
+          ? (0.90 * static_cast<double>(dst_sr) /
+             static_cast<double>(input.sample_rate))
+          : 0.90;
+  const double kernel_radius = static_cast<double>(kSincHalfTaps) / cutoff;
+  const std::int64_t max_taps = static_cast<std::int64_t>(std::ceil(kernel_radius));
+  const std::size_t taps_per_phase = static_cast<std::size_t>(2 * max_taps + 1);
+  const std::size_t table_entries =
+      static_cast<std::size_t>(kResamplePhases + 1) * taps_per_phase;
+
+  std::array<float, 8> inline_acc{};
+  std::vector<float> heap_acc;
+  float* acc = inline_acc.data();
+  if (ch_size > inline_acc.size()) {
+    heap_acc.assign(ch_size, 0.0f);
+    acc = heap_acc.data();
+  }
+
+  const std::int64_t in_frames_i = static_cast<std::int64_t>(in_frames);
+  if (table_entries <= kMaxPolyphaseTableFloats) {
+    std::vector<float> table(table_entries, 0.0f);
+    for (int p = 0; p <= kResamplePhases; ++p) {
+      const double phase =
+          static_cast<double>(p) / static_cast<double>(kResamplePhases);
+      float* row = table.data() + static_cast<std::size_t>(p) * taps_per_phase;
+      for (std::int64_t k = -max_taps; k <= max_taps; ++k) {
+        const double x = static_cast<double>(k) - phase;
+        const double norm = x / kernel_radius;
+        if (std::abs(norm) >= 1.0) continue;
+        const double hann =
+            0.5 * (1.0 + std::cos(std::numbers::pi_v<double> * norm));
+        row[static_cast<std::size_t>(k + max_taps)] =
+            static_cast<float>(cutoff * Sinc(cutoff * x) * hann);
+      }
+    }
+
+    for (std::size_t i = 0; i < out_frames; ++i) {
+      const double center = static_cast<double>(i) * step;
+      const double c_floor = std::floor(center);
+      const std::int64_t c_int = static_cast<std::int64_t>(c_floor);
+      const double pf =
+          (center - c_floor) * static_cast<double>(kResamplePhases);
+      const int p0 = std::clamp(static_cast<int>(pf), 0, kResamplePhases - 1);
+      const float alpha = static_cast<float>(pf - static_cast<double>(p0));
+      const float one_minus_alpha = 1.0f - alpha;
+      const float* row0 =
+          table.data() + static_cast<std::size_t>(p0) * taps_per_phase;
+      const float* row1 = row0 + taps_per_phase;
+
+      const std::int64_t k_start = std::max(-max_taps, -c_int);
+      const std::int64_t k_end = std::min(max_taps, in_frames_i - 1 - c_int);
+      std::fill(acc, acc + ch_size, 0.0f);
+      float wsum = 0.0f;
+      for (std::int64_t k = k_start; k <= k_end; ++k) {
+        const std::size_t t = static_cast<std::size_t>(k + max_taps);
+        const float w = row0[t] * one_minus_alpha + row1[t] * alpha;
+        const float* in_frame =
+            input.samples.data() + static_cast<std::size_t>(c_int + k) * ch_size;
+        for (int ch = 0; ch < ch_count; ++ch) {
+          acc[ch] += in_frame[ch] * w;
+        }
+        wsum += w;
+      }
+      if (wsum > 1e-6f) {
+        const float inv_w = 1.0f / wsum;
+        float* out_frame = out.samples.data() + i * ch_size;
+        for (int ch = 0; ch < ch_count; ++ch) {
+          out_frame[ch] = acc[ch] * inv_w;
+        }
       }
     }
     return out;
   }
 
-  // Cutoff slightly below target Nyquist to suppress transition-band aliasing.
-  const double cutoff = 0.90 * static_cast<double>(dst_sr) /
-                        static_cast<double>(input.sample_rate);
-  const double kernel_radius = static_cast<double>(kSincHalfTaps) / cutoff;
-  const int max_taps = static_cast<int>(std::ceil(kernel_radius));
-
+  // Fallback for extreme decimation ratios where a polyphase table is huge.
   for (std::size_t i = 0; i < out_frames; ++i) {
     const double center = static_cast<double>(i) * step;
-    const int c_int = static_cast<int>(std::floor(center));
-    for (int ch = 0; ch < input.channels; ++ch) {
-      double sum = 0.0;
-      double wsum = 0.0;
-      for (int k = -max_taps; k <= max_taps; ++k) {
-        const int idx = c_int + k;
-        if (idx < 0 || static_cast<std::size_t>(idx) >= in_frames) continue;
-        const double x = static_cast<double>(idx) - center;
-        const double norm = x / kernel_radius;
-        if (std::abs(norm) >= 1.0) continue;
-        const double hann =
-            0.5 * (1.0 + std::cos(std::numbers::pi_v<double> * norm));
-        const double w = cutoff * Sinc(cutoff * x) * hann;
-        sum += static_cast<double>(input.at(static_cast<std::size_t>(idx), ch)) *
-               w;
-        wsum += w;
+    const std::int64_t c_int = static_cast<std::int64_t>(std::floor(center));
+    const std::int64_t k_start = std::max(-max_taps, -c_int);
+    const std::int64_t k_end = std::min(max_taps, in_frames_i - 1 - c_int);
+    std::fill(acc, acc + ch_size, 0.0f);
+    double wsum = 0.0;
+    for (std::int64_t k = k_start; k <= k_end; ++k) {
+      const std::int64_t idx = c_int + k;
+      const double x = static_cast<double>(idx) - center;
+      const double norm = x / kernel_radius;
+      if (std::abs(norm) >= 1.0) continue;
+      const double hann =
+          0.5 * (1.0 + std::cos(std::numbers::pi_v<double> * norm));
+      const float w = static_cast<float>(cutoff * Sinc(cutoff * x) * hann);
+      const float* in_frame =
+          input.samples.data() + static_cast<std::size_t>(idx) * ch_size;
+      for (int ch = 0; ch < ch_count; ++ch) {
+        acc[ch] += in_frame[ch] * w;
       }
-      if (wsum > 1e-12) {
-        out.at(i, ch) = static_cast<float>(sum / wsum);
+      wsum += static_cast<double>(w);
+    }
+    if (wsum > 1e-12) {
+      const float inv_w = static_cast<float>(1.0 / wsum);
+      float* out_frame = out.samples.data() + i * ch_size;
+      for (int ch = 0; ch < ch_count; ++ch) {
+        out_frame[ch] = acc[ch] * inv_w;
       }
     }
   }

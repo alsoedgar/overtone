@@ -3,6 +3,8 @@ add_library(ovt_core STATIC
     src/wav.cpp
     src/dsp.cpp
     src/synth.cpp
+    src/audio_io.cpp
+    src/audio_stream.cpp
 )
 
 target_include_directories(ovt_core

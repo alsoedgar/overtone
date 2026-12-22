@@ -314,6 +314,7 @@ function bindAudioEvents(){
   audioEl.addEventListener('ended',syncPlayBtn);
   audioEl.addEventListener('error',()=>{
     pendingStemRestore=null;
+    setNotice('Audio stream unavailable; switched to live SSE preview. Click Play or reload stem to retry.','warn');
     openSseFallback();
   });
   $('btnPlay').onclick=togglePlay;

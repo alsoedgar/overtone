@@ -137,35 +137,45 @@ function togglePlayEdited(){
   const ctx=ensureSynthCtx();
   if(!ctx) return;
   const startSec=getPlayheadSec()>=Math.max(0.1,S.durationSec-0.25)?0:getPlayheadSec();
-  const tBase=ctx.currentTime+0.05;
-  const notes=S.score.tab_notes.slice().sort((a,b)=>(a.tick-b.tick)||(a.string_number-b.string_number));
-  let maxEnd=startSec+0.4;
-  let scheduled=0;
-  for(const tn of notes){
-    const nStart=tickToSec(tn.tick);
-    const nDur=Math.max(0.16,tickToSec(tn.tick+Math.max(1,tn.duration_ticks))-nStart);
-    if(nStart+nDur<startSec) continue;
-    const rel=Math.max(0,nStart-startSec);
-    pluckNoteAt(tn.midi_pitch,tBase+rel,nDur,tn.velocity!=null?tn.velocity:0.78);
-    maxEnd=Math.max(maxEnd,nStart+nDur);
-    scheduled++;
-    synthTimers.push(setTimeout(()=>{
-      if(!S.editedPlaying) return;
-      updateScorePlayhead(nStart,false);
-    },Math.round(rel*1000)));
-  }
-  if(!scheduled){
+  const notes=S.score.tab_notes.slice().sort((a,b)=>(a.tick-b.tick)||(a.string_number-b.string_number))
+    .map(tn=>({
+      tn,
+      start:tickToSec(tn.tick),
+      dur:Math.max(0.16,tickToSec(tn.tick+Math.max(1,tn.duration_ticks))-tickToSec(tn.tick))
+    }))
+    .filter(item=>item.start+item.dur>=startSec);
+  if(!notes.length){
     setNotice('Playhead is past all notes; restarting from 00:00.0.','info');
     seekTo(0);
     return;
   }
+  let maxEnd=startSec+0.4;
+  for(const item of notes) maxEnd=Math.max(maxEnd,item.start+item.dur);
+  const tBase=ctx.currentTime+0.05;
+  let nextIdx=0;
+  const lookaheadSec=0.18;
   S.editedPlaying=true;
   const btn=$('edPlayEdited');
   btn.textContent='Stop Edited';
   btn.classList.add('active');
-  synthTimers.push(setTimeout(()=>{
-    stopEditedPlayback();
-  },Math.round((maxEnd-startSec+0.25)*1000)));
+
+  const pump=()=>{
+    if(!S.editedPlaying) return;
+    const elapsed=ctx.currentTime-tBase;
+    const curSec=startSec+Math.max(0,elapsed);
+    updateScorePlayhead(curSec,false);
+    while(nextIdx<notes.length&&notes[nextIdx].start<=curSec+lookaheadSec){
+      const item=notes[nextIdx++];
+      const rel=Math.max(0,item.start-startSec);
+      pluckNoteAt(item.tn.midi_pitch,tBase+rel,item.dur,item.tn.velocity!=null?item.tn.velocity:0.78);
+    }
+    if(curSec>=maxEnd+0.15){
+      stopEditedPlayback();
+      return;
+    }
+    synthTimers=[setTimeout(pump,30)];
+  };
+  pump();
 }
 )JS";
 }

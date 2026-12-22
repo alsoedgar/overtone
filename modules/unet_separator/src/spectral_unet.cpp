@@ -534,7 +534,8 @@ StemSet UNetSeparator::Separate(const AudioBuffer& mix) const {
     stems.other = MakeZeroBuffer(mix.sample_rate, mix.channels, 0);
     return stems;
   }
-  if (mix.PeakAbs() <= kSilencePeakThreshold) {
+  const float peak = mix.PeakAbs();
+  if (!std::isfinite(peak) || peak <= kSilencePeakThreshold) {
     stems.vocals = MakeZeroBuffer(mix.sample_rate, mix.channels, orig_frames);
     stems.bass = MakeZeroBuffer(mix.sample_rate, mix.channels, orig_frames);
     stems.drums = MakeZeroBuffer(mix.sample_rate, mix.channels, orig_frames);

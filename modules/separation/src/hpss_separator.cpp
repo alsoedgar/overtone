@@ -124,8 +124,14 @@ void RunSlidingMedian1D(const float* src, int n, int kernel,
   }
 
   const int init_len = std::min(n, half + 1);
-  window.assign(src, src + init_len);
+  window.resize(static_cast<std::size_t>(init_len));
+  for (int i = 0; i < init_len; ++i) {
+    window[static_cast<std::size_t>(i)] =
+        std::isfinite(src[i]) ? src[i] : 0.0f;
+  }
   std::sort(window.begin(), window.end());
+
+  auto safe_val = [](float v) { return std::isfinite(v) ? v : 0.0f; };
 
   auto current_median = [&window]() -> float {
     const std::size_t len = window.size();
@@ -141,17 +147,19 @@ void RunSlidingMedian1D(const float* src, int n, int kernel,
     const bool add_new = (i + half < n);
 
     if (remove_old && add_new) {
-      const float old_val = src[i - half - 1];
-      const float new_val = src[i + half];
+      const float old_val = safe_val(src[i - half - 1]);
+      const float new_val = safe_val(src[i + half]);
       if (old_val != new_val) {
         float* const data = window.data();
         const std::size_t len = window.size();
-        const std::size_t rm_idx = static_cast<std::size_t>(
-            std::lower_bound(data, data + len, old_val) - data);
+        const std::size_t rm_idx = std::min(
+            len - 1,
+            static_cast<std::size_t>(
+                std::lower_bound(data, data + len, old_val) - data));
         if (new_val > old_val) {
           const std::size_t ins_idx = static_cast<std::size_t>(
               std::lower_bound(data + rm_idx + 1, data + len, new_val) - data);
-          const std::size_t pos = ins_idx - 1;
+          const std::size_t pos = ins_idx > rm_idx ? (ins_idx - 1) : rm_idx;
           if (pos > rm_idx) {
             std::memmove(data + rm_idx, data + rm_idx + 1,
                          (pos - rm_idx) * sizeof(float));
@@ -168,7 +176,7 @@ void RunSlidingMedian1D(const float* src, int n, int kernel,
         }
       }
     } else if (add_new) {
-      const float new_val = src[i + half];
+      const float new_val = safe_val(src[i + half]);
       const std::size_t len = window.size();
       const std::size_t ins_idx = static_cast<std::size_t>(
           std::lower_bound(window.data(), window.data() + len, new_val) -
@@ -181,11 +189,13 @@ void RunSlidingMedian1D(const float* src, int n, int kernel,
       }
       data[ins_idx] = new_val;
     } else if (remove_old) {
-      const float old_val = src[i - half - 1];
+      const float old_val = safe_val(src[i - half - 1]);
       const std::size_t len = window.size();
       float* const data = window.data();
-      const std::size_t rm_idx = static_cast<std::size_t>(
-          std::lower_bound(data, data + len, old_val) - data);
+      const std::size_t rm_idx = std::min(
+          len - 1,
+          static_cast<std::size_t>(
+              std::lower_bound(data, data + len, old_val) - data));
       if (rm_idx + 1 < len) {
         std::memmove(data + rm_idx, data + rm_idx + 1,
                      (len - rm_idx - 1) * sizeof(float));
@@ -444,7 +454,8 @@ HpssDiagnostics RunSeparate(const AudioBuffer& mix, const HpssConfig& cfg,
     diag.stems.other = MakeZeroBuffer(mix.sample_rate, mix.channels, 0);
     return diag;
   }
-  if (mix.PeakAbs() <= kSilencePeakThreshold) {
+  const float peak = mix.PeakAbs();
+  if (!std::isfinite(peak) || peak <= kSilencePeakThreshold) {
     diag.stems.vocals = MakeZeroBuffer(mix.sample_rate, mix.channels, frames);
     diag.stems.bass = MakeZeroBuffer(mix.sample_rate, mix.channels, frames);
     diag.stems.drums = MakeZeroBuffer(mix.sample_rate, mix.channels, frames);
@@ -468,69 +479,67 @@ HpssDiagnostics RunSeparate(const AudioBuffer& mix, const HpssConfig& cfg,
     vocal_band_w[static_cast<std::size_t>(b)] = VocalBandWeight(hz, cfg, wb);
   }
 
-  std::vector<Spectrogram> vocal_specs(static_cast<std::size_t>(num_ch));
-  std::vector<Spectrogram> bass_specs(static_cast<std::size_t>(num_ch));
-  std::vector<Spectrogram> drum_specs(static_cast<std::size_t>(num_ch));
-  std::vector<Spectrogram> other_specs(static_cast<std::size_t>(num_ch));
-  for (int ch = 0; ch < num_ch; ++ch) {
-    const auto& ref = hpss.specs[static_cast<std::size_t>(ch)];
-    vocal_specs[static_cast<std::size_t>(ch)] = MakeEmptyLike(ref);
-    bass_specs[static_cast<std::size_t>(ch)] = MakeEmptyLike(ref);
-    drum_specs[static_cast<std::size_t>(ch)] = MakeEmptyLike(ref);
-    other_specs[static_cast<std::size_t>(ch)] = MakeEmptyLike(ref);
-  }
-
-  // Partition-of-unity invariant per time-frequency bin:
-  // mask_p + mask_h * (w_bass + w_vocal + w_other) == 1.0f.
-  for (int f = 0; f < num_frames; ++f) {
-    const std::size_t row = static_cast<std::size_t>(f) * bins_sz;
-    for (int b = 0; b < num_bins; ++b) {
-      const std::size_t idx = row + static_cast<std::size_t>(b);
-      const float mh = hpss.mask_h[idx];
-      const float mp = 1.0f - mh;
-
-      const float wb = bass_w[static_cast<std::size_t>(b)];
-      const float wv_band = vocal_band_w[static_cast<std::size_t>(b)];
-      float center_weight = cfg.mono_vocal_weight;
-      if (is_stereo) {
-        const std::complex<float> xl = hpss.specs[0].data[idx];
-        const std::complex<float> xr = hpss.specs[1].data[idx];
-        const std::complex<float> mid = 0.5f * (xl + xr);
-        const std::complex<float> side = 0.5f * (xl - xr);
-        const float mid_pow = std::norm(mid);
-        const float total_pow = mid_pow + std::norm(side);
-        center_weight =
-            (total_pow > kMidSidePowerEpsilon) ? (mid_pow / total_pow) : 0.5f;
-      }
-
-      const float wv = wv_band * center_weight;
-      const float wo = std::max(0.0f, (1.0f - wb) - wv);
-
-      const float scale_b = mh * wb;
-      const float scale_v = mh * wv;
-      const float scale_o = mh * wo;
-      for (int ch = 0; ch < num_ch; ++ch) {
-        const std::size_t c = static_cast<std::size_t>(ch);
-        const std::complex<float> x = hpss.specs[c].data[idx];
-        drum_specs[c].data[idx] = x * mp;
-        bass_specs[c].data[idx] = x * scale_b;
-        vocal_specs[c].data[idx] = x * scale_v;
-        other_specs[c].data[idx] = x * scale_o;
-      }
+  // Synthesize one stem at a time per channel so peak memory holds only the
+  // input spectrograms plus one temporary masked spectrogram instead of 5x.
+  const int expected_frames = static_cast<int>(frames);
+  const std::size_t total_bins =
+      static_cast<std::size_t>(num_frames) * bins_sz;
+  std::vector<float> center_w;
+  if (is_stereo) {
+    center_w.resize(total_bins, 0.5f);
+    for (std::size_t idx = 0; idx < total_bins; ++idx) {
+      const std::complex<float> xl = hpss.specs[0].data[idx];
+      const std::complex<float> xr = hpss.specs[1].data[idx];
+      const std::complex<float> mid = 0.5f * (xl + xr);
+      const std::complex<float> side = 0.5f * (xl - xr);
+      const float mid_pow = std::norm(mid);
+      const float total_pow = mid_pow + std::norm(side);
+      center_w[idx] =
+          (total_pow > kMidSidePowerEpsilon) ? (mid_pow / total_pow) : 0.5f;
     }
   }
 
-  const int expected_frames = static_cast<int>(frames);
   std::vector<AudioBuffer> vocal_ch(static_cast<std::size_t>(num_ch));
   std::vector<AudioBuffer> bass_ch(static_cast<std::size_t>(num_ch));
   std::vector<AudioBuffer> drum_ch(static_cast<std::size_t>(num_ch));
   std::vector<AudioBuffer> other_ch(static_cast<std::size_t>(num_ch));
+  Spectrogram tmp = MakeEmptyLike(hpss.specs[0]);
   for (int ch = 0; ch < num_ch; ++ch) {
     const std::size_t c = static_cast<std::size_t>(ch);
-    vocal_ch[c] = Istft(vocal_specs[c], expected_frames, WindowType::kHann);
-    bass_ch[c] = Istft(bass_specs[c], expected_frames, WindowType::kHann);
-    drum_ch[c] = Istft(drum_specs[c], expected_frames, WindowType::kHann);
-    other_ch[c] = Istft(other_specs[c], expected_frames, WindowType::kHann);
+    const auto& src = hpss.specs[c];
+    for (int stem_idx = 0; stem_idx < 4; ++stem_idx) {
+      for (int f = 0; f < num_frames; ++f) {
+        const std::size_t row = static_cast<std::size_t>(f) * bins_sz;
+        for (int b = 0; b < num_bins; ++b) {
+          const std::size_t idx = row + static_cast<std::size_t>(b);
+          const float mh = hpss.mask_h[idx];
+          const float wb = bass_w[static_cast<std::size_t>(b)];
+          const float wv_band = vocal_band_w[static_cast<std::size_t>(b)];
+          const float cw = is_stereo ? center_w[idx] : cfg.mono_vocal_weight;
+          const float wv = wv_band * cw;
+          float scale = 0.0f;
+          if (stem_idx == 0) {
+            scale = mh * wv;
+          } else if (stem_idx == 1) {
+            scale = mh * wb;
+          } else if (stem_idx == 2) {
+            scale = 1.0f - mh;
+          } else {
+            scale = mh * std::max(0.0f, (1.0f - wb) - wv);
+          }
+          tmp.data[idx] = src.data[idx] * scale;
+        }
+      }
+      if (stem_idx == 0) {
+        vocal_ch[c] = Istft(tmp, expected_frames, WindowType::kHann);
+      } else if (stem_idx == 1) {
+        bass_ch[c] = Istft(tmp, expected_frames, WindowType::kHann);
+      } else if (stem_idx == 2) {
+        drum_ch[c] = Istft(tmp, expected_frames, WindowType::kHann);
+      } else {
+        other_ch[c] = Istft(tmp, expected_frames, WindowType::kHann);
+      }
+    }
   }
 
   diag.stems.vocals = InterleaveChannels(vocal_ch, mix.sample_rate, frames);

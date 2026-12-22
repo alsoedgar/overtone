@@ -1,0 +1,336 @@
+#include "mna/transcription/yin_tracker.h"
+
+#include "mna/core/dsp.h"
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <utility>
+#include <vector>
+
+namespace mna::transcription {
+namespace {
+
+constexpr double kRefVelocityRms = 0.35;
+
+double ComputeSegmentMedian(const std::vector<double>& values) {
+  if (values.empty()) return 0.0;
+  std::vector<double> copy = values;
+  const std::size_t mid = copy.size() / 2;
+  std::nth_element(copy.begin(),
+                   copy.begin() + static_cast<std::ptrdiff_t>(mid), copy.end());
+  const double high = copy[mid];
+  if ((copy.size() & 1u) != 0) return high;
+  const double low = *std::max_element(
+      copy.begin(), copy.begin() + static_cast<std::ptrdiff_t>(mid));
+  return 0.5 * (low + high);
+}
+
+mna::core::NoteEvent BuildNoteEvent(
+    const mna::core::AudioBuffer& mono, const std::vector<PitchFrame>& seg,
+    const std::vector<double>& onsets, double hop_sec,
+    bool include_pitch_bends, const std::string& instrument) {
+  std::vector<double> midis;
+  midis.reserve(seg.size());
+  double conf_sum = 0.0;
+  for (const auto& f : seg) {
+    midis.push_back(mna::core::HzToMidi(f.freq_hz));
+    conf_sum += static_cast<double>(f.confidence);
+  }
+
+  const int midi_pitch =
+      std::clamp(static_cast<int>(std::llround(ComputeSegmentMedian(midis))),
+                 0, 127);
+
+  const double duration = mono.duration_sec();
+  double start_sec = std::max(0.0, seg.front().time_sec - 0.5 * hop_sec);
+  double end_sec = std::min(duration, seg.back().time_sec + 0.5 * hop_sec);
+
+  // Snap note boundaries to nearby detected onsets when they lie within 40 ms.
+  constexpr double kSnapTolSec = 0.04;
+  double best_start_dist = kSnapTolSec;
+  double best_end_dist = kSnapTolSec;
+  for (double onset : onsets) {
+    const double ds = std::abs(onset - start_sec);
+    if (ds < best_start_dist && onset < end_sec) {
+      best_start_dist = ds;
+      start_sec = onset;
+    }
+    const double de = std::abs(onset - end_sec);
+    if (de < best_end_dist && onset > start_sec) {
+      best_end_dist = de;
+      end_sec = onset;
+    }
+  }
+
+  const mna::core::AudioBuffer slice = mono.Slice(start_sec, end_sec);
+  const float velocity =
+      std::clamp(static_cast<float>(slice.Rms() / kRefVelocityRms), 0.1f, 1.0f);
+  const float confidence = std::clamp(
+      static_cast<float>(conf_sum / static_cast<double>(seg.size())), 0.0f,
+      1.0f);
+
+  mna::core::NoteEvent ev;
+  ev.start_sec = start_sec;
+  ev.end_sec = end_sec;
+  ev.midi_pitch = midi_pitch;
+  ev.velocity = velocity;
+  ev.confidence = confidence;
+  ev.instrument = instrument;
+
+  if (include_pitch_bends) {
+    bool has_deviation = false;
+    for (double m : midis) {
+      if (std::abs((m - static_cast<double>(midi_pitch)) * 100.0) >= 1.0) {
+        has_deviation = true;
+        break;
+      }
+    }
+    if (has_deviation) {
+      ev.pitch_bends.reserve(seg.size());
+      for (std::size_t i = 0; i < seg.size(); ++i) {
+        const double cents =
+            (midis[i] - static_cast<double>(midi_pitch)) * 100.0;
+        ev.pitch_bends.push_back(
+            mna::core::PitchBendPoint{seg[i].time_sec, cents});
+      }
+    }
+  }
+  return ev;
+}
+
+}  // namespace
+
+std::vector<PitchFrame> EstimateYinPitch(const mna::core::AudioBuffer& audio,
+                                         const YinConfig& config) {
+  if (audio.empty() || audio.sample_rate <= 0 || config.frame_size < 8 ||
+      config.hop_size <= 0 || config.min_hz <= 0.0f ||
+      config.max_hz <= config.min_hz) {
+    return {};
+  }
+
+  const mna::core::AudioBuffer mono =
+      audio.channels == 1 ? audio : audio.ToMono();
+  const int n_samples = static_cast<int>(mono.samples.size());
+  const int frame_size = config.frame_size;
+  if (n_samples < frame_size) return {};
+
+  const int w_int = frame_size / 2;
+  const double sr = static_cast<double>(mono.sample_rate);
+  const int tau_min =
+      std::max(2, static_cast<int>(std::floor(sr / config.max_hz)));
+  const int tau_max =
+      std::min(w_int - 1, static_cast<int>(std::ceil(sr / config.min_hz)));
+  if (tau_min >= tau_max) return {};
+
+  // Double-precision prefix sums keep d(tau) energy terms free of drift.
+  std::vector<double> prefix_sq(static_cast<std::size_t>(n_samples) + 1, 0.0);
+  for (int i = 0; i < n_samples; ++i) {
+    const double s = static_cast<double>(mono.samples[static_cast<std::size_t>(i)]);
+    prefix_sq[static_cast<std::size_t>(i + 1)] =
+        prefix_sq[static_cast<std::size_t>(i)] + s * s;
+  }
+
+  // Zero-padded linear cross-correlation avoids circular wraparound for all
+  // lag values in [0, tau_max].
+  const std::size_t fft_n =
+      mna::core::NextPowerOfTwo(static_cast<std::size_t>(w_int + tau_max + 1));
+  std::vector<std::complex<float>> fft_a(fft_n);
+  std::vector<std::complex<float>> fft_b(fft_n);
+  std::vector<double> diff(static_cast<std::size_t>(tau_max + 1), 0.0);
+  std::vector<double> cmndf(static_cast<std::size_t>(tau_max + 1), 1.0);
+
+  std::vector<PitchFrame> frames;
+  const int num_frames = 1 + (n_samples - frame_size) / config.hop_size;
+  frames.reserve(static_cast<std::size_t>(num_frames));
+
+  for (int f = 0; f < num_frames; ++f) {
+    const int start = f * config.hop_size;
+    PitchFrame pf;
+    pf.time_sec = (static_cast<double>(start) + 0.5 * frame_size) / sr;
+
+    const double frame_energy =
+        prefix_sq[static_cast<std::size_t>(start + frame_size)] -
+        prefix_sq[static_cast<std::size_t>(start)];
+    const float rms = static_cast<float>(
+        std::sqrt(std::max(0.0, frame_energy) / frame_size));
+    if (rms < config.min_rms) {
+      frames.push_back(pf);
+      continue;
+    }
+
+    std::fill(fft_a.begin(), fft_a.end(), std::complex<float>{0.0f, 0.0f});
+    std::fill(fft_b.begin(), fft_b.end(), std::complex<float>{0.0f, 0.0f});
+    for (int j = 0; j < w_int; ++j) {
+      fft_a[static_cast<std::size_t>(j)] = {
+          mono.samples[static_cast<std::size_t>(start + j)], 0.0f};
+    }
+    const int b_len = w_int + tau_max;
+    for (int j = 0; j < b_len; ++j) {
+      fft_b[static_cast<std::size_t>(j)] = {
+          mono.samples[static_cast<std::size_t>(start + j)], 0.0f};
+    }
+
+    mna::core::FftInPlace(fft_a, false);
+    mna::core::FftInPlace(fft_b, false);
+    for (std::size_t k = 0; k < fft_n; ++k) {
+      fft_a[k] = std::conj(fft_a[k]) * fft_b[k];
+    }
+    mna::core::FftInPlace(fft_a, true);
+
+    const double e0 = prefix_sq[static_cast<std::size_t>(start + w_int)] -
+                      prefix_sq[static_cast<std::size_t>(start)];
+    diff[0] = 0.0;
+    cmndf[0] = 1.0;
+    double running_sum = 0.0;
+    for (int tau = 1; tau <= tau_max; ++tau) {
+      const double e_tau =
+          prefix_sq[static_cast<std::size_t>(start + w_int + tau)] -
+          prefix_sq[static_cast<std::size_t>(start + tau)];
+      const double corr =
+          static_cast<double>(fft_a[static_cast<std::size_t>(tau)].real());
+      const double d = std::max(0.0, e0 + e_tau - 2.0 * corr);
+      diff[static_cast<std::size_t>(tau)] = d;
+      running_sum += d;
+      cmndf[static_cast<std::size_t>(tau)] =
+          (running_sum > 1e-12) ? (d * static_cast<double>(tau) / running_sum)
+                                : 1.0;
+    }
+
+    int tau_best = -1;
+    for (int tau = tau_min; tau <= tau_max; ++tau) {
+      if (cmndf[static_cast<std::size_t>(tau)] < config.threshold) {
+        while (tau + 1 <= tau_max &&
+               cmndf[static_cast<std::size_t>(tau + 1)] <
+                   cmndf[static_cast<std::size_t>(tau)]) {
+          ++tau;
+        }
+        tau_best = tau;
+        break;
+      }
+    }
+
+    if (tau_best < 0) {
+      int global_min_tau = tau_min;
+      double global_min_val = cmndf[static_cast<std::size_t>(tau_min)];
+      for (int tau = tau_min + 1; tau <= tau_max; ++tau) {
+        const double v = cmndf[static_cast<std::size_t>(tau)];
+        if (v < global_min_val) {
+          global_min_val = v;
+          global_min_tau = tau;
+        }
+      }
+      pf.confidence =
+          std::clamp(static_cast<float>(1.0 - global_min_val), 0.0f, 1.0f);
+      pf.voiced = false;
+      (void)global_min_tau;
+      frames.push_back(pf);
+      continue;
+    }
+
+    double better_tau = static_cast<double>(tau_best);
+    if (tau_best > 0 && tau_best < tau_max) {
+      const double s0 = cmndf[static_cast<std::size_t>(tau_best - 1)];
+      const double s1 = cmndf[static_cast<std::size_t>(tau_best)];
+      const double s2 = cmndf[static_cast<std::size_t>(tau_best + 1)];
+      const double denom = s0 - 2.0 * s1 + s2;
+      if (denom > 1e-12) {
+        const double delta = std::clamp(0.5 * (s0 - s2) / denom, -0.5, 0.5);
+        better_tau += delta;
+      }
+    }
+
+    if (better_tau > 0.0) {
+      pf.freq_hz = sr / better_tau;
+      pf.confidence = std::clamp(
+          static_cast<float>(1.0 - cmndf[static_cast<std::size_t>(tau_best)]),
+          0.0f, 1.0f);
+      pf.voiced = true;
+    }
+    frames.push_back(pf);
+  }
+  return frames;
+}
+
+YinTranscriber::YinTranscriber() = default;
+
+YinTranscriber::YinTranscriber(Config config) : config_(std::move(config)) {}
+
+std::vector<mna::core::NoteEvent> YinTranscriber::Transcribe(
+    const mna::core::AudioBuffer& audio, const std::string& instrument) const {
+  if (audio.empty() || audio.sample_rate <= 0) return {};
+
+  const mna::core::AudioBuffer mono =
+      audio.channels == 1 ? audio : audio.ToMono();
+  const std::vector<PitchFrame> frames = EstimateYinPitch(mono, config_.yin);
+  if (frames.empty()) return {};
+
+  const std::vector<double> onsets =
+      config_.use_onsets ? DetectOnsets(mono, config_.onset)
+                         : std::vector<double>{};
+  const double hop_sec = static_cast<double>(config_.yin.hop_size) /
+                         static_cast<double>(mono.sample_rate);
+
+  std::vector<mna::core::NoteEvent> notes;
+  std::vector<PitchFrame> seg;
+  std::vector<double> seg_midis;
+  std::size_t onset_idx = 0;
+
+  auto flush_segment = [&]() {
+    if (seg.empty()) return;
+    mna::core::NoteEvent ev = BuildNoteEvent(
+        mono, seg, onsets, hop_sec, config_.include_pitch_bends, instrument);
+    if (ev.duration_sec() >= config_.min_note_duration_sec) {
+      notes.push_back(std::move(ev));
+    }
+    seg.clear();
+    seg_midis.clear();
+  };
+
+  for (std::size_t i = 0; i < frames.size(); ++i) {
+    const PitchFrame& cur = frames[i];
+    bool onset_crossed = false;
+    while (onset_idx < onsets.size() && onsets[onset_idx] <= cur.time_sec) {
+      if (i > 0 && onsets[onset_idx] > frames[i - 1].time_sec) {
+        onset_crossed = true;
+      }
+      ++onset_idx;
+    }
+
+    if (!cur.voiced || cur.freq_hz <= 0.0) {
+      flush_segment();
+      continue;
+    }
+
+    const double cur_midi = mna::core::HzToMidi(cur.freq_hz);
+    if (!seg.empty()) {
+      const double ref_midi = ComputeSegmentMedian(seg_midis);
+      const bool pitch_changed =
+          std::abs(cur_midi - ref_midi) > config_.pitch_change_semitones;
+      if (onset_crossed || pitch_changed) {
+        flush_segment();
+      }
+    }
+
+    seg.push_back(cur);
+    seg_midis.push_back(cur_midi);
+  }
+  flush_segment();
+
+  // Prevent adjacent notes from slightly overlapping after onset snapping.
+  for (std::size_t i = 1; i < notes.size(); ++i) {
+    if (notes[i - 1].end_sec > notes[i].start_sec) {
+      notes[i - 1].end_sec = notes[i].start_sec;
+    }
+  }
+  notes.erase(std::remove_if(notes.begin(), notes.end(),
+                             [&](const mna::core::NoteEvent& ev) {
+                               return ev.duration_sec() <
+                                      config_.min_note_duration_sec;
+                             }),
+              notes.end());
+  return notes;
+}
+
+}  // namespace mna::transcription

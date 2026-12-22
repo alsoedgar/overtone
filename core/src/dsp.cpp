@@ -4,9 +4,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <numbers>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace overtone::core {
 namespace {
@@ -23,12 +25,14 @@ double Sinc(double x) {
 }
 
 const FftPlan& GetCachedFftPlan(std::size_t n) {
-  thread_local std::unordered_map<std::size_t, FftPlan> cache;
+  static std::mutex cache_mutex;
+  static std::map<std::size_t, std::unique_ptr<FftPlan>> cache;
+  std::lock_guard<std::mutex> lock(cache_mutex);
   auto it = cache.find(n);
   if (it == cache.end()) {
-    it = cache.emplace(n, FftPlan(n)).first;
+    it = cache.emplace(n, std::make_unique<FftPlan>(n)).first;
   }
-  return it->second;
+  return *it->second;
 }
 
 }  // namespace
@@ -213,13 +217,18 @@ void FftPlan::ExecuteReal(const float* in,
   }
 
   const std::size_t m = n_ >> 1;
-  thread_local std::vector<std::complex<float>> scratch;
-  if (scratch.size() < m) scratch.resize(m);
+  std::array<std::complex<float>, 2048> stack_scratch;
+  std::vector<std::complex<float>> heap_scratch;
+  std::complex<float>* scratch = stack_scratch.data();
+  if (m > stack_scratch.size()) {
+    heap_scratch.resize(m);
+    scratch = heap_scratch.data();
+  }
 
   for (std::size_t r = 0; r < m; ++r) {
     scratch[r] = {in[2 * r], in[2 * r + 1]};
   }
-  ExecuteSized(scratch.data(), m, false);
+  ExecuteSized(scratch, m, false);
 
   out_bins[0] = {scratch[0].real() + scratch[0].imag(), 0.0f};
   out_bins[m] = {scratch[0].real() - scratch[0].imag(), 0.0f};
@@ -261,8 +270,13 @@ void FftPlan::ExecuteInverseReal(const std::complex<float>* in_bins,
   }
 
   const std::size_t m = n_ >> 1;
-  thread_local std::vector<std::complex<float>> scratch;
-  if (scratch.size() < m) scratch.resize(m);
+  std::array<std::complex<float>, 2048> stack_scratch;
+  std::vector<std::complex<float>> heap_scratch;
+  std::complex<float>* scratch = stack_scratch.data();
+  if (m > stack_scratch.size()) {
+    heap_scratch.resize(m);
+    scratch = heap_scratch.data();
+  }
 
   const float x0 = in_bins[0].real();
   const float xm = in_bins[m].real();
@@ -291,7 +305,7 @@ void FftPlan::ExecuteInverseReal(const std::complex<float>* in_bins,
   }
 
   scratch[half_m] = {in_bins[half_m].real(), -in_bins[half_m].imag()};
-  ExecuteSized(scratch.data(), m, true);
+  ExecuteSized(scratch, m, true);
 
   for (std::size_t r = 0; r < m; ++r) {
     out[2 * r] = scratch[r].real();

@@ -1,47 +1,77 @@
+#include "overtone/analysis/json_writer.h"
+#include "overtone/analysis/live_analyzer.h"
 #include "overtone/cnn_transcriber/cqt_cnn.h"
+#include "overtone/core/audio_io.h"
 #include "overtone/core/dsp.h"
 #include "overtone/core/synth.h"
 #include "overtone/core/types.h"
 #include "overtone/core/wav.h"
 #include "overtone/notation/ascii_tab.h"
 #include "overtone/notation/beat_tracker.h"
+#include "overtone/notation/chord_estimator.h"
 #include "overtone/notation/key_estimator.h"
 #include "overtone/notation/musicxml_writer.h"
 #include "overtone/notation/quantizer.h"
 #include "overtone/notation/tab_solver.h"
 #include "overtone/recognition/database.h"
 #include "overtone/separation/hpss_separator.h"
-#include "overtone/spectral/cqt.h"
+#include "overtone/terminal_viz/renderer.h"
+#include "overtone/terminal_viz/terminal_platform.h"
 #include "overtone/transcription/midi_writer.h"
 #include "overtone/transcription/polyphonic_transcriber.h"
 #include "overtone/transcription/yin_tracker.h"
 #include "overtone/unet_separator/spectral_unet.h"
 
+#ifdef OVT_BUILD_WEB
+#include "overtone/web_ui/http_server.h"
+#endif
+
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(_WIN32) && defined(OVT_BUILD_WEB)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace {
 
+using overtone::analysis::LiveAnalyzer;
+using overtone::analysis::LiveAnalyzerConfig;
+using overtone::analysis::SnapshotToJson;
 using overtone::cnn_transcriber::CqtCnnTranscriber;
 using overtone::core::AddDrumHit;
 using overtone::core::AddWhiteNoiseSnr;
 using overtone::core::AudioBuffer;
 using overtone::core::MidiToNoteName;
 using overtone::core::NoteEvent;
-using overtone::core::ReadWav;
+using overtone::core::ReadAudio;
 using overtone::core::Separator;
 using overtone::core::StemSet;
 using overtone::core::SynthNotes;
 using overtone::core::Transcriber;
 using overtone::core::WriteWavPcm16;
 using overtone::notation::BassStandardTuning;
+using overtone::notation::ChordEstimatorConfig;
+using overtone::notation::EstimateChords;
+using overtone::notation::EstimateChordsFromAudio;
 using overtone::notation::EstimateKey;
 using overtone::notation::GuitarDropDTuning;
 using overtone::notation::GuitarStandardTuning;
@@ -55,6 +85,12 @@ using overtone::notation::UkuleleStandardTuning;
 using overtone::notation::WriteMusicXml;
 using overtone::recognition::FingerprintDatabase;
 using overtone::separation::HpssSeparator;
+using overtone::terminal_viz::InterruptRequested;
+using overtone::terminal_viz::QueryTerminalSize;
+using overtone::terminal_viz::RenderOptions;
+using overtone::terminal_viz::RenderSnapshotFrame;
+using overtone::terminal_viz::ShouldEnableAnsi;
+using overtone::terminal_viz::TerminalSession;
 using overtone::transcription::MidiWriteOptions;
 using overtone::transcription::PolyphonicTranscriber;
 using overtone::transcription::WriteMidiFile;
@@ -63,6 +99,8 @@ using overtone::unet_separator::EvaluateSdrDb;
 using overtone::unet_separator::UNetSeparator;
 
 namespace fs = std::filesystem;
+
+constexpr float kMinStemRmsRatio = 0.05f;
 
 std::string GetFlagValue(int argc, char** argv, const std::string& flag,
                          const std::string& default_value = {}) {
@@ -74,18 +112,37 @@ std::string GetFlagValue(int argc, char** argv, const std::string& flag,
   return default_value;
 }
 
+bool HasFlag(int argc, char** argv, const std::string& flag) {
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == flag) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Tuning ResolveTuning(const std::string& instrument) {
+  if (instrument == "guitar") return GuitarStandardTuning();
   if (instrument == "dropd") return GuitarDropDTuning();
   if (instrument == "bass") return BassStandardTuning();
   if (instrument == "ukulele") return UkuleleStandardTuning();
-  return GuitarStandardTuning();
+  throw std::invalid_argument("Unknown instrument: " + instrument +
+                              " (expected guitar, dropd, bass, or ukulele)");
+}
+
+std::string ResolveModelPath(const std::string& backend,
+                             const std::string& explicit_path,
+                             const char* default_path) {
+  if (!explicit_path.empty()) return explicit_path;
+  if (backend == "unet" || backend == "cnn") return std::string(default_path);
+  return {};
 }
 
 std::unique_ptr<Separator> MakeSeparator(const std::string& backend,
                                          const std::string& model_path) {
   if (backend == "unet") {
     const std::string path =
-        model_path.empty() ? std::string(OVT_DEFAULT_UNET_MODEL) : model_path;
+        ResolveModelPath(backend, model_path, OVT_DEFAULT_UNET_MODEL);
     return std::make_unique<UNetSeparator>(path);
   }
   if (backend == "hpss") {
@@ -101,7 +158,7 @@ std::unique_ptr<Transcriber> MakeTranscriber(const std::string& backend,
   if (backend == "poly") return std::make_unique<PolyphonicTranscriber>();
   if (backend == "cnn") {
     const std::string path =
-        model_path.empty() ? std::string(OVT_DEFAULT_CNN_MODEL) : model_path;
+        ResolveModelPath(backend, model_path, OVT_DEFAULT_CNN_MODEL);
     return std::make_unique<CqtCnnTranscriber>(path);
   }
   throw std::invalid_argument("Unknown transcriber backend: " + backend +
@@ -119,20 +176,40 @@ void SaveStems(const StemSet& stems, const fs::path& out_dir) {
 void PrintUsage() {
   std::cout
       << "Usage:\n"
-      << "  overtone index <db_path> <wav_path> <title>\n"
-      << "  overtone recognize <db_path> <query_wav>\n"
-      << "  overtone separate <input_wav> <out_dir> [--backend hpss|unet] "
+      << "  overtone index <db_path> <audio_path> <title>\n"
+      << "  overtone recognize <db_path> <query_audio>\n"
+      << "  overtone separate <input_audio> <out_dir> [--backend hpss|unet] "
          "[--model path]\n"
-      << "  overtone transcribe <input_wav> <out_midi> "
+      << "  overtone transcribe <input_audio> <out_midi> "
          "[--backend yin|poly|cnn] [--model path]\n"
-      << "  overtone score <input_wav> <out_musicxml> "
+      << "  overtone score <input_audio> <out_musicxml> "
          "[--instrument guitar|dropd|bass|ukulele] [--backend yin|poly|cnn] "
-         "[--model path]\n"
-      << "  overtone pipeline <input_wav> <out_dir> "
+         "[--model path] [--chords]\n"
+      << "  overtone pipeline <input_audio> <out_dir> "
          "[--instrument guitar|dropd|bass|ukulele] [--sep hpss|unet] "
-         "[--transcribe yin|poly|cnn]\n"
-      << "  overtone demo <out_dir>\n";
+         "[--transcribe yin|poly|cnn] [--sep-model path] "
+         "[--transcribe-model path] [--chords]\n"
+      << "  overtone live <input_audio> [--viz ansi|plain] [--no-color] "
+         "[--no-tab] [--sep hpss|unet] [--sep-model path] "
+         "[--transcribe yin|poly|cnn] [--transcribe-model path] "
+         "[--instrument guitar|dropd|bass|ukulele] [--fps N] "
+         "[--window-sec F] [--speed F] [--loop] [--json-out path|-] "
+         "[--max-frames N]\n"
+      << "  overtone serve <input_audio> [--host 127.0.0.1] [--port 8765] "
+         "[--no-open] [--sep hpss|unet] [--sep-model path] "
+         "[--transcribe yin|poly|cnn] [--transcribe-model path] "
+         "[--instrument guitar|dropd|bass|ukulele] [--fps N] "
+         "[--window-sec F]\n"
+      << "  overtone demo <out_dir>\n"
+      << "\nNote: WAV is supported natively; MP3/FLAC/OGG/M4A use ffmpeg if "
+         "available on PATH.\n";
 }
+
+#if defined(_WIN32) && defined(OVT_BUILD_WEB)
+void TryOpenBrowser(const std::string& url) {
+  ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+#endif
 
 int CmdIndex(int argc, char** argv) {
   if (argc < 5) {
@@ -140,14 +217,14 @@ int CmdIndex(int argc, char** argv) {
     return 1;
   }
   const std::string db_path = argv[2];
-  const std::string wav_path = argv[3];
+  const std::string audio_path = argv[3];
   const std::string title = argv[4];
 
   FingerprintDatabase db;
   if (fs::exists(db_path)) {
     db.Load(db_path);
   }
-  const AudioBuffer audio = ReadWav(wav_path);
+  const AudioBuffer audio = ReadAudio(audio_path);
   const std::uint32_t track_id = db.AddTrack(title, audio);
   db.Save(db_path);
 
@@ -164,7 +241,7 @@ int CmdRecognize(int argc, char** argv) {
   }
   FingerprintDatabase db;
   db.Load(argv[2]);
-  const AudioBuffer query = ReadWav(argv[3]);
+  const AudioBuffer query = ReadAudio(argv[3]);
   const auto matches = db.Match(query, 5);
   if (matches.empty()) {
     std::cout << "No matching tracks found.\n";
@@ -188,7 +265,7 @@ int CmdSeparate(int argc, char** argv) {
   }
   const std::string backend = GetFlagValue(argc, argv, "--backend", "hpss");
   const std::string model = GetFlagValue(argc, argv, "--model");
-  const AudioBuffer mix = ReadWav(argv[2]);
+  const AudioBuffer mix = ReadAudio(argv[2]);
   const auto sep = MakeSeparator(backend, model);
   const StemSet stems = sep->Separate(mix);
   SaveStems(stems, argv[3]);
@@ -204,7 +281,7 @@ int CmdTranscribe(int argc, char** argv) {
   }
   const std::string backend = GetFlagValue(argc, argv, "--backend", "poly");
   const std::string model = GetFlagValue(argc, argv, "--model");
-  const AudioBuffer audio = ReadWav(argv[2]);
+  const AudioBuffer audio = ReadAudio(argv[2]);
   const auto transcriber = MakeTranscriber(backend, model);
   const auto grid = TrackBeats(audio);
   const auto notes = transcriber->Transcribe(audio, "other");
@@ -226,8 +303,9 @@ int CmdScore(int argc, char** argv) {
       GetFlagValue(argc, argv, "--instrument", "guitar");
   const std::string backend = GetFlagValue(argc, argv, "--backend", "poly");
   const std::string model = GetFlagValue(argc, argv, "--model");
+  const bool include_chords = HasFlag(argc, argv, "--chords");
   const Tuning tuning = ResolveTuning(instrument);
-  const AudioBuffer audio = ReadWav(argv[2]);
+  const AudioBuffer audio = ReadAudio(argv[2]);
   const auto transcriber = MakeTranscriber(backend, model);
 
   const auto grid = TrackBeats(audio);
@@ -241,6 +319,14 @@ int CmdScore(int argc, char** argv) {
   xml_opts.part_name = tuning.name;
   xml_opts.include_tab = true;
   xml_opts.tuning = tuning;
+  if (include_chords) {
+    ChordEstimatorConfig chord_cfg;
+    xml_opts.chords = EstimateChords(notes, grid, chord_cfg);
+    if (xml_opts.chords.empty()) {
+      xml_opts.chords = EstimateChordsFromAudio(audio, grid, chord_cfg);
+    }
+    xml_opts.include_chords = !xml_opts.chords.empty();
+  }
   if (!WriteMusicXml(argv[3], score, tab_notes, xml_opts)) {
     throw std::runtime_error("Failed to write MusicXML file: " +
                              std::string(argv[3]));
@@ -269,18 +355,42 @@ int CmdPipeline(int argc, char** argv) {
       GetFlagValue(argc, argv, "--transcribe", "poly");
   const std::string sep_model = GetFlagValue(argc, argv, "--sep-model");
   const std::string tr_model = GetFlagValue(argc, argv, "--transcribe-model");
+  const bool include_chords = HasFlag(argc, argv, "--chords");
 
-  const AudioBuffer mix = ReadWav(argv[2]);
+  const AudioBuffer mix = ReadAudio(argv[2]);
   const auto separator = MakeSeparator(sep_backend, sep_model);
   const StemSet stems = separator->Separate(mix);
   SaveStems(stems, out_dir / "stems");
 
   const auto grid = TrackBeats(mix);
   const auto transcriber = MakeTranscriber(tr_backend, tr_model);
-  const auto harmony_notes = transcriber->Transcribe(stems.other, instrument);
+  const float mix_rms = mix.Rms();
+  const bool other_usable = stems.other.Rms() >= kMinStemRmsRatio * mix_rms;
+
+  std::vector<NoteEvent> harmony_notes;
+  if (other_usable) {
+    harmony_notes = transcriber->Transcribe(stems.other, instrument);
+  }
   const auto vocal_notes = transcriber->Transcribe(stems.vocals, "vocals");
   const auto bass_notes = YinTranscriber().Transcribe(stems.bass, "bass");
-  const auto key = EstimateKey(harmony_notes.empty() ? vocal_notes : harmony_notes);
+
+  std::string target_source = "other";
+  std::vector<NoteEvent> target_notes;
+  if (instrument == "bass" && !bass_notes.empty()) {
+    target_notes = bass_notes;
+    target_source = "bass";
+  } else if (other_usable && !harmony_notes.empty()) {
+    target_notes = harmony_notes;
+    target_source = "other";
+  } else if (!vocal_notes.empty()) {
+    target_notes = vocal_notes;
+    target_source = "vocals (fallback)";
+  } else {
+    target_notes = transcriber->Transcribe(mix, instrument);
+    target_source = "mix (fallback)";
+  }
+
+  const auto key = EstimateKey(target_notes);
 
   MidiWriteOptions midi_opts;
   midi_opts.bpm = grid.bpm;
@@ -289,8 +399,6 @@ int CmdPipeline(int argc, char** argv) {
   WriteMidiFile((out_dir / "bass.mid").string(), bass_notes, midi_opts);
 
   const Tuning tuning = ResolveTuning(instrument);
-  const auto& target_notes =
-      (instrument == "bass" && !bass_notes.empty()) ? bass_notes : harmony_notes;
   const auto score = QuantizeNotes(target_notes, grid, key);
   const auto tab_notes = SolveTablature(score, tuning);
 
@@ -299,19 +407,194 @@ int CmdPipeline(int argc, char** argv) {
   xml_opts.part_name = tuning.name;
   xml_opts.include_tab = true;
   xml_opts.tuning = tuning;
-  WriteMusicXml((out_dir / "score.musicxml").string(), score, tab_notes,
-                xml_opts);
+  if (include_chords) {
+    ChordEstimatorConfig chord_cfg;
+    xml_opts.chords = EstimateChords(target_notes, grid, chord_cfg);
+    if (xml_opts.chords.empty()) {
+      xml_opts.chords = EstimateChordsFromAudio(mix, grid, chord_cfg);
+    }
+    xml_opts.include_chords = !xml_opts.chords.empty();
+  }
+  const std::string xml_path = (out_dir / "score.musicxml").string();
+  if (!WriteMusicXml(xml_path, score, tab_notes, xml_opts)) {
+    throw std::runtime_error("Failed to write MusicXML file: " + xml_path);
+  }
 
   std::cout << "Pipeline finished via " << separator->Name() << " + "
             << transcriber->Name() << "\n";
   std::cout << "Tempo: " << std::fixed << std::setprecision(1) << grid.bpm
             << " BPM | Key: " << key.Name()
+            << " | Source: " << target_source
             << " | Notes (other/vocals/bass): " << harmony_notes.size() << "/"
             << vocal_notes.size() << "/" << bass_notes.size() << "\n";
   std::cout << RenderAsciiTab(tab_notes, tuning, score.divisions,
                               grid.time_signature.numerator)
             << "\n";
   return 0;
+}
+
+int CmdLive(int argc, char** argv) {
+  if (argc < 3) {
+    PrintUsage();
+    return 1;
+  }
+  const std::string audio_path = argv[2];
+  const std::string viz_mode = GetFlagValue(argc, argv, "--viz", "ansi");
+  const bool no_color = HasFlag(argc, argv, "--no-color");
+  const bool no_tab = HasFlag(argc, argv, "--no-tab");
+  const bool loop = HasFlag(argc, argv, "--loop");
+  const std::string json_out_path = GetFlagValue(argc, argv, "--json-out");
+  const int fps = std::clamp(
+      std::atoi(GetFlagValue(argc, argv, "--fps", "12").c_str()), 1, 30);
+  const double window_sec = std::max(
+      0.05, std::atof(GetFlagValue(argc, argv, "--window-sec", "0.25").c_str()));
+  const double speed = std::clamp(
+      std::atof(GetFlagValue(argc, argv, "--speed", "1.0").c_str()), 0.25, 4.0);
+  const int max_frames =
+      std::atoi(GetFlagValue(argc, argv, "--max-frames", "0").c_str());
+
+  LiveAnalyzerConfig cfg;
+  cfg.track_title = fs::path(audio_path).stem().string();
+  cfg.separator_backend = GetFlagValue(argc, argv, "--sep", "hpss");
+  cfg.separator_model_path = ResolveModelPath(
+      cfg.separator_backend, GetFlagValue(argc, argv, "--sep-model"),
+      OVT_DEFAULT_UNET_MODEL);
+  cfg.transcriber_backend = GetFlagValue(argc, argv, "--transcribe", "poly");
+  cfg.transcriber_model_path = ResolveModelPath(
+      cfg.transcriber_backend, GetFlagValue(argc, argv, "--transcribe-model"),
+      OVT_DEFAULT_CNN_MODEL);
+  cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
+  cfg.window_sec = window_sec;
+
+  const bool force_plain = (viz_mode == "plain");
+  const bool use_ansi =
+      json_out_path == "-" ? false : ShouldEnableAnsi(force_plain, no_color);
+  cfg.tab_use_ansi = use_ansi;
+  const auto term_sz = QueryTerminalSize();
+  cfg.tab_width_chars = std::clamp(term_sz.cols - 2, 48, 120);
+
+  const AudioBuffer mix = ReadAudio(audio_path);
+  LiveAnalyzer analyzer(mix, cfg);
+
+  std::ofstream json_file;
+  if (!json_out_path.empty() && json_out_path != "-") {
+    json_file.open(json_out_path, std::ios::out | std::ios::trunc);
+    if (!json_file) {
+      throw std::runtime_error("Failed to open --json-out file: " +
+                               json_out_path);
+    }
+  }
+
+  TerminalSession session(use_ansi);
+  if (use_ansi) session.EnterFrameScreen();
+
+  RenderOptions render_opts;
+  render_opts.width_cols = term_sz.cols;
+  render_opts.use_ansi = session.ansi_active();
+  render_opts.use_utf8 = session.ansi_active();
+  render_opts.show_tab = !no_tab;
+
+  const double duration = std::max(0.0, analyzer.duration_sec());
+  const double frame_step_sec = (1.0 / static_cast<double>(fps)) * speed;
+  const auto sleep_dur = std::chrono::milliseconds(1000 / fps);
+
+  double cursor_sec = 0.0;
+  std::uint64_t frame_idx = 0;
+  while (!InterruptRequested()) {
+    const auto snap = analyzer.AnalyzeFrame(cursor_sec, frame_idx);
+    if (json_out_path == "-") {
+      std::cout << SnapshotToJson(snap) << "\n" << std::flush;
+    } else {
+      if (json_file.is_open()) {
+        json_file << SnapshotToJson(snap) << "\n";
+      }
+      const std::string rendered = RenderSnapshotFrame(snap, render_opts);
+      session.WriteFrame(rendered.data(), rendered.size());
+    }
+
+    ++frame_idx;
+    if (max_frames > 0 && static_cast<int>(frame_idx) >= max_frames) break;
+
+    cursor_sec += frame_step_sec;
+    if (cursor_sec > duration) {
+      if (!loop) break;
+      cursor_sec = (duration > 0.0) ? std::fmod(cursor_sec, duration) : 0.0;
+    }
+    if (session.ansi_active() || max_frames <= 0) {
+      std::this_thread::sleep_for(sleep_dur);
+    }
+  }
+  return 0;
+}
+
+int CmdServe(int argc, char** argv) {
+#ifndef OVT_BUILD_WEB
+  (void)argc;
+  (void)argv;
+  throw std::runtime_error(
+      "Web UI is disabled in this build. Reconfigure with "
+      "-DOVERTONE_BUILD_WEB=ON.");
+#else
+  if (argc < 3) {
+    PrintUsage();
+    return 1;
+  }
+  const std::string audio_path = argv[2];
+  const std::string host = GetFlagValue(argc, argv, "--host", "127.0.0.1");
+  const std::uint16_t port = static_cast<std::uint16_t>(
+      std::clamp(std::atoi(GetFlagValue(argc, argv, "--port", "8765").c_str()),
+                 0, 65535));
+  const bool no_open = HasFlag(argc, argv, "--no-open");
+  const int fps = std::clamp(
+      std::atoi(GetFlagValue(argc, argv, "--fps", "15").c_str()), 2, 30);
+  const double window_sec = std::max(
+      0.05, std::atof(GetFlagValue(argc, argv, "--window-sec", "0.25").c_str()));
+
+  LiveAnalyzerConfig cfg;
+  cfg.track_title = fs::path(audio_path).stem().string();
+  cfg.separator_backend = GetFlagValue(argc, argv, "--sep", "hpss");
+  cfg.separator_model_path = ResolveModelPath(
+      cfg.separator_backend, GetFlagValue(argc, argv, "--sep-model"),
+      OVT_DEFAULT_UNET_MODEL);
+  cfg.transcriber_backend = GetFlagValue(argc, argv, "--transcribe", "poly");
+  cfg.transcriber_model_path = ResolveModelPath(
+      cfg.transcriber_backend, GetFlagValue(argc, argv, "--transcribe-model"),
+      OVT_DEFAULT_CNN_MODEL);
+  cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
+  cfg.window_sec = window_sec;
+
+  const AudioBuffer mix = ReadAudio(audio_path);
+  std::cout << "Analyzing \"" << cfg.track_title << "\" via "
+            << cfg.separator_backend << " + " << cfg.transcriber_backend
+            << "...\n";
+  LiveAnalyzer analyzer(mix, cfg);
+
+  overtone::web_ui::WebServerConfig wcfg;
+  wcfg.host = host;
+  wcfg.port = port;
+  wcfg.stream_fps = fps;
+  overtone::web_ui::WebServer server(analyzer, wcfg);
+  std::string err;
+  if (!server.Start(&err)) {
+    throw std::runtime_error("Failed to start web UI server: " + err);
+  }
+
+  std::cout << "Overtone Studio UI running at " << server.url()
+            << " (press Enter to stop)\n";
+  if (!analyzer.fallback_note().empty()) {
+    std::cout << "Note: melody/chord source fell back to "
+              << analyzer.fallback_note() << ".\n";
+  }
+#ifdef _WIN32
+  if (!no_open) TryOpenBrowser(server.url());
+#else
+  (void)no_open;
+#endif
+  std::string line;
+  std::getline(std::cin, line);
+  server.Stop();
+  return 0;
+#endif
 }
 
 int CmdDemo(int argc, char** argv) {
@@ -325,7 +608,7 @@ int CmdDemo(int argc, char** argv) {
   constexpr int kSampleRate = 16000;
   constexpr double kDurationSec = 4.0;
 
-  // Build a deterministic 120 BPM C-major progression with separable stems.
+  // Deterministic 120 BPM C-major progression with separable stems.
   const AudioBuffer vocals = SynthNotes(
       {{0.0, 0.45, 64, 0.35f, 4},
        {0.5, 0.95, 67, 0.35f, 4},
@@ -369,7 +652,6 @@ int CmdDemo(int argc, char** argv) {
   mix.Normalize(0.9f);
   WriteWavPcm16((out_dir / "demo_mix.wav").string(), mix);
 
-  // Stage 1: Shazam-style recognition under 5 dB white noise.
   FingerprintDatabase db;
   db.AddTrack("Decoy-Am", SynthNotes({{0.0, 2.0, 57, 0.4f, 4},
                                       {0.5, 2.0, 60, 0.4f, 4},
@@ -389,7 +671,6 @@ int CmdDemo(int argc, char** argv) {
               << std::setprecision(3) << matches[0].confidence << "\n";
   }
 
-  // Stage 2: HPSS baseline and trained pure-C++20 U-Net separator.
   const StemSet hpss_stems = HpssSeparator().Separate(mix);
   SaveStems(hpss_stems, out_dir / "stems_hpss");
   UNetSeparator unet(OVT_DEFAULT_UNET_MODEL);
@@ -401,7 +682,6 @@ int CmdDemo(int argc, char** argv) {
             << " dB | U-Net vocals SDR: "
             << EvaluateSdrDb(vocals, unet_stems.vocals) << " dB\n";
 
-  // Stage 3: Polyphonic salience and trained CQT CNN transcription.
   const auto poly_notes = PolyphonicTranscriber().Transcribe(other, "guitar");
   CqtCnnTranscriber cnn(OVT_DEFAULT_CNN_MODEL);
   const auto cnn_notes = cnn.Transcribe(vocals, "vocals");
@@ -420,24 +700,28 @@ int CmdDemo(int argc, char** argv) {
   }
   std::cout << "\n";
 
-  // Stage 4: Beat tracking, key estimation, quantization, Viterbi tab, XML.
   const auto key = EstimateKey(poly_notes);
   const auto score = QuantizeNotes(poly_notes, grid, key);
   const Tuning guitar = GuitarStandardTuning();
   const auto tab_notes = SolveTablature(score, guitar);
+  const auto chords = EstimateChords(poly_notes, grid);
   MusicXmlOptions xml_opts;
   xml_opts.title = "Demo C Major";
   xml_opts.part_name = guitar.name;
   xml_opts.include_tab = true;
   xml_opts.tuning = guitar;
-  WriteMusicXml((out_dir / "demo_score.musicxml").string(), score, tab_notes,
-                xml_opts);
+  xml_opts.include_chords = !chords.empty();
+  xml_opts.chords = chords;
+  const std::string xml_path = (out_dir / "demo_score.musicxml").string();
+  if (!WriteMusicXml(xml_path, score, tab_notes, xml_opts)) {
+    throw std::runtime_error("Failed to write MusicXML file: " + xml_path);
+  }
 
   std::cout << "\n=== Stage 4: Sheet Music & Guitar Tab ===\n";
   std::cout << "Tempo: " << std::fixed << std::setprecision(1) << grid.bpm
-            << " BPM | Key: " << key.Name()
-            << " | MusicXML: " << (out_dir / "demo_score.musicxml").string()
-            << "\n";
+            << " BPM | Key: " << key.Name() << " | Chords:";
+  for (const auto& ch : chords) std::cout << " " << ch.symbol;
+  std::cout << " | MusicXML: " << xml_path << "\n";
   std::cout << RenderAsciiTab(tab_notes, guitar, score.divisions,
                               grid.time_signature.numerator)
             << "\n";
@@ -451,14 +735,20 @@ int main(int argc, char** argv) {
     PrintUsage();
     return 1;
   }
+  const std::string cmd = argv[1];
+  if (cmd == "--help" || cmd == "-h") {
+    PrintUsage();
+    return 0;
+  }
   try {
-    const std::string cmd = argv[1];
     if (cmd == "index") return CmdIndex(argc, argv);
     if (cmd == "recognize") return CmdRecognize(argc, argv);
     if (cmd == "separate") return CmdSeparate(argc, argv);
     if (cmd == "transcribe") return CmdTranscribe(argc, argv);
     if (cmd == "score") return CmdScore(argc, argv);
     if (cmd == "pipeline") return CmdPipeline(argc, argv);
+    if (cmd == "live") return CmdLive(argc, argv);
+    if (cmd == "serve") return CmdServe(argc, argv);
     if (cmd == "demo") return CmdDemo(argc, argv);
     PrintUsage();
     return 1;

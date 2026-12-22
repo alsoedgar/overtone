@@ -11,6 +11,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace overtone::web_ui {
 
@@ -56,10 +57,10 @@ std::string FormatSseEvent(const std::string& data,
 
 class WebServer {
  public:
-  WebServer(const overtone::analysis::LiveAnalyzer& analyzer,
-            WebServerConfig config = {});
-  WebServer(std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer,
-            WebServerConfig config = {});
+  explicit WebServer(const overtone::analysis::LiveAnalyzer& analyzer,
+                     WebServerConfig config = {});
+  explicit WebServer(std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer,
+                     WebServerConfig config = {});
   ~WebServer();
 
   WebServer(const WebServer&) = delete;
@@ -74,12 +75,18 @@ class WebServer {
 
  private:
   using WavBytesPtr = std::shared_ptr<const std::vector<std::uint8_t>>;
+  struct ClientEntry {
+    SocketHandle sock = kInvalidSocket;
+    std::atomic<bool> done{false};
+    std::thread thread;
+  };
 
   void PlaybackLoop();
   void AcceptLoop();
-  void HandleClient(SocketHandle client);
+  void ReapFinishedClientsLocked();
+  void HandleClient(ClientEntry* entry);
   bool CheckCsrfAndHost(const HttpRequest& req, std::string* out_err) const;
-  void HandleControlPost(const std::string& body);
+  bool HandleControlPost(const std::string& body, std::string* out_err);
   void HandleAudioRequest(SocketHandle client, const HttpRequest& req,
                           bool head_only);
   void HandleUpload(SocketHandle client, const HttpRequest& req,
@@ -92,8 +99,11 @@ class WebServer {
   std::shared_ptr<overtone::analysis::LiveAnalyzer> GetActiveAnalyzer(
       std::uint64_t* out_rev = nullptr);
   WavBytesPtr GetOrEncodeStemWav(const std::string& stem);
-  std::string BuildStatusJson(std::uint64_t rev,
-                              const overtone::analysis::LiveAnalyzer& analyzer);
+  std::uint64_t EstimateStemWavBytes(const std::string& stem,
+                                     std::uint64_t* out_rev);
+  std::string BuildStatusJson(
+      std::uint64_t rev,
+      const overtone::analysis::LiveAnalyzer& analyzer) const;
   void ReplaceSession(std::shared_ptr<overtone::analysis::LiveAnalyzer> next);
   std::string CurrentSnapshotJson();
   std::string ResolveModelPath(const std::string& backend) const;
@@ -105,9 +115,12 @@ class WebServer {
 
   std::atomic<bool> running_{false};
   std::atomic<int> active_clients_{0};
+  std::atomic<int> active_sse_{0};
   std::atomic<bool> import_busy_{false};
   std::thread playback_thread_;
   std::thread accept_thread_;
+  std::mutex clients_mutex_;
+  std::vector<std::unique_ptr<ClientEntry>> clients_;
 
   std::mutex state_mutex_;
   std::mutex analyzer_mutex_;

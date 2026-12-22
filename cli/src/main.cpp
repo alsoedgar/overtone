@@ -27,8 +27,10 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -36,6 +38,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -101,6 +104,57 @@ using overtone::unet_separator::UNetSeparator;
 namespace fs = std::filesystem;
 
 constexpr float kMinStemRmsRatio = 0.05f;
+constexpr char kOvertoneVersion[] = "0.3.0";
+
+std::atomic<bool> g_serve_stop{false};
+
+void OnServeSignal(int /*signum*/) { g_serve_stop.store(true); }
+
+int ParseStrictInt(const std::string& s, const std::string& flag, int min_v,
+                   int max_v) {
+  std::size_t idx = 0;
+  long long v = 0;
+  try {
+    v = std::stoll(s, &idx, 10);
+  } catch (const std::exception&) {
+    throw std::invalid_argument("Invalid integer for " + flag + ": " + s);
+  }
+  if (idx != s.size() || v < min_v || v > max_v) {
+    throw std::invalid_argument("Out-of-range value for " + flag + ": " + s);
+  }
+  return static_cast<int>(v);
+}
+
+double ParseStrictDouble(const std::string& s, const std::string& flag,
+                         double min_v, double max_v) {
+  std::size_t idx = 0;
+  double v = 0.0;
+  try {
+    v = std::stod(s, &idx);
+  } catch (const std::exception&) {
+    throw std::invalid_argument("Invalid number for " + flag + ": " + s);
+  }
+  if (idx != s.size() || !std::isfinite(v) || v < min_v || v > max_v) {
+    throw std::invalid_argument("Out-of-range value for " + flag + ": " + s);
+  }
+  return v;
+}
+
+std::string FindServePositionalArg(int argc, char** argv) {
+  for (int i = 2; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--host" || a == "--port" || a == "--ytdlp-path" ||
+        a == "--ffmpeg-path" || a == "--sep" || a == "--sep-model" ||
+        a == "--transcribe" || a == "--transcribe-model" ||
+        a == "--instrument" || a == "--fps" || a == "--window-sec") {
+      ++i;
+      continue;
+    }
+    if (!a.empty() && a[0] == '-') continue;
+    return a;
+  }
+  return {};
+}
 
 std::string GetFlagValue(int argc, char** argv, const std::string& flag,
                          const std::string& default_value = {}) {
@@ -441,18 +495,24 @@ int CmdLive(int argc, char** argv) {
   }
   const std::string audio_path = argv[2];
   const std::string viz_mode = GetFlagValue(argc, argv, "--viz", "ansi");
+  if (viz_mode != "ansi" && viz_mode != "plain") {
+    throw std::invalid_argument("Unknown --viz mode: " + viz_mode +
+                                " (expected ansi or plain)");
+  }
   const bool no_color = HasFlag(argc, argv, "--no-color");
   const bool no_tab = HasFlag(argc, argv, "--no-tab");
   const bool loop = HasFlag(argc, argv, "--loop");
   const std::string json_out_path = GetFlagValue(argc, argv, "--json-out");
-  const int fps = std::clamp(
-      std::atoi(GetFlagValue(argc, argv, "--fps", "12").c_str()), 1, 30);
-  const double window_sec = std::max(
-      0.05, std::atof(GetFlagValue(argc, argv, "--window-sec", "0.25").c_str()));
-  const double speed = std::clamp(
-      std::atof(GetFlagValue(argc, argv, "--speed", "1.0").c_str()), 0.25, 4.0);
-  const int max_frames =
-      std::atoi(GetFlagValue(argc, argv, "--max-frames", "0").c_str());
+  const int fps =
+      ParseStrictInt(GetFlagValue(argc, argv, "--fps", "12"), "--fps", 1, 30);
+  const double window_sec = ParseStrictDouble(
+      GetFlagValue(argc, argv, "--window-sec", "0.25"), "--window-sec", 0.05,
+      10.0);
+  const double speed = ParseStrictDouble(
+      GetFlagValue(argc, argv, "--speed", "1.0"), "--speed", 0.25, 4.0);
+  const int max_frames = ParseStrictInt(
+      GetFlagValue(argc, argv, "--max-frames", "0"), "--max-frames", 0,
+      10000000);
 
   LiveAnalyzerConfig cfg;
   cfg.track_title = fs::path(audio_path).stem().string();
@@ -585,22 +645,22 @@ int CmdServe(int argc, char** argv) {
       "Web UI is disabled in this build. Reconfigure with "
       "-DOVERTONE_BUILD_WEB=ON.");
 #else
-  const bool has_audio_arg = (argc >= 3 && argv[2][0] != '-');
-  const std::string audio_path = has_audio_arg ? argv[2] : "";
+  const std::string audio_path = FindServePositionalArg(argc, argv);
+  const bool has_audio_arg = !audio_path.empty();
   const std::string host = GetFlagValue(argc, argv, "--host", "127.0.0.1");
-  const std::uint16_t port = static_cast<std::uint16_t>(
-      std::clamp(std::atoi(GetFlagValue(argc, argv, "--port", "8765").c_str()),
-                 0, 65535));
+  const std::uint16_t port = static_cast<std::uint16_t>(ParseStrictInt(
+      GetFlagValue(argc, argv, "--port", "8765"), "--port", 0, 65535));
   const bool no_open = HasFlag(argc, argv, "--no-open");
   const bool allow_ytdlp = HasFlag(argc, argv, "--allow-ytdlp");
   const std::string ytdlp_path =
       GetFlagValue(argc, argv, "--ytdlp-path", "yt-dlp");
   const std::string ffmpeg_path =
       GetFlagValue(argc, argv, "--ffmpeg-path", "ffmpeg");
-  const int fps = std::clamp(
-      std::atoi(GetFlagValue(argc, argv, "--fps", "15").c_str()), 2, 30);
-  const double window_sec = std::max(
-      0.05, std::atof(GetFlagValue(argc, argv, "--window-sec", "0.25").c_str()));
+  const int fps =
+      ParseStrictInt(GetFlagValue(argc, argv, "--fps", "15"), "--fps", 2, 30);
+  const double window_sec = ParseStrictDouble(
+      GetFlagValue(argc, argv, "--window-sec", "0.25"), "--window-sec", 0.05,
+      10.0);
 
   LiveAnalyzerConfig cfg;
   cfg.track_title = has_audio_arg ? fs::path(audio_path).stem().string()
@@ -652,8 +712,22 @@ int CmdServe(int argc, char** argv) {
 #else
   (void)no_open;
 #endif
-  std::string line;
-  std::getline(std::cin, line);
+  g_serve_stop.store(false);
+  auto prev_sigint = std::signal(SIGINT, OnServeSignal);
+  auto prev_sigterm = std::signal(SIGTERM, OnServeSignal);
+  std::atomic<bool> stdin_done{false};
+  std::thread stdin_thread([&stdin_done]() {
+    std::string line;
+    if (std::getline(std::cin, line)) {
+      stdin_done.store(true);
+    }
+  });
+  stdin_thread.detach();
+  while (!g_serve_stop.load() && !stdin_done.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  std::signal(SIGINT, prev_sigint);
+  std::signal(SIGTERM, prev_sigterm);
   server.Stop();
   return 0;
 #endif
@@ -759,6 +833,10 @@ int main(int argc, char** argv) {
   const std::string cmd = argv[1];
   if (cmd == "--help" || cmd == "-h") {
     PrintUsage();
+    return 0;
+  }
+  if (cmd == "--version" || cmd == "-v") {
+    std::cout << "Overtone " << kOvertoneVersion << "\n";
     return 0;
   }
   try {

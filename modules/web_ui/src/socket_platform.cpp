@@ -137,7 +137,7 @@ SocketHandle ListenLoopbackTcp(const std::string& host, std::uint16_t port,
     CloseSocket(sock);
     return kInvalidSocket;
   }
-  if (listen(sock, 16) != 0) {
+  if (listen(sock, 64) != 0) {
     if (out_error) *out_error = "Failed to listen on TCP socket";
     CloseSocket(sock);
     return kInvalidSocket;

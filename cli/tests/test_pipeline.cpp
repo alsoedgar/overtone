@@ -1,4 +1,7 @@
+#include "overtone/analysis/json_writer.h"
+#include "overtone/analysis/live_analyzer.h"
 #include "overtone/cnn_transcriber/cqt_cnn.h"
+#include "overtone/core/audio_io.h"
 #include "overtone/core/synth.h"
 #include "overtone/core/types.h"
 #include "overtone/core/wav.h"
@@ -10,6 +13,7 @@
 #include "overtone/notation/tab_solver.h"
 #include "overtone/recognition/database.h"
 #include "overtone/separation/hpss_separator.h"
+#include "overtone/terminal_viz/renderer.h"
 #include "overtone/test/check.h"
 #include "overtone/transcription/midi_writer.h"
 #include "overtone/transcription/polyphonic_transcriber.h"
@@ -163,6 +167,39 @@ OVT_TEST(end_to_end_pipeline_all_four_stages) {
       RenderAsciiTab(tab_notes, tuning, score.divisions, 4);
   OVT_EXPECT_TRUE(ascii.find("e|") != std::string::npos);
   OVT_EXPECT_TRUE(ascii.find("E|") != std::string::npos);
+}
+
+OVT_TEST(live_analyzer_and_terminal_viz_integration) {
+  const AudioBuffer audio = SynthNotes(
+      {{0.0, 0.9, 60, 0.4f, 3},
+       {0.0, 0.9, 64, 0.4f, 3},
+       {0.0, 0.9, 67, 0.4f, 3},
+       {1.0, 1.9, 55, 0.4f, 3},
+       {1.0, 1.9, 59, 0.4f, 3},
+       {1.0, 1.9, 62, 0.4f, 3}},
+      16000, 2.0);
+  const auto wav_path =
+      (std::filesystem::temp_directory_path() / "ovt_live_int.wav").string();
+  overtone::core::WriteWavPcm16(wav_path, audio);
+  const AudioBuffer loaded = overtone::core::ReadAudio(wav_path);
+  std::filesystem::remove(wav_path);
+
+  overtone::analysis::LiveAnalyzerConfig cfg;
+  cfg.track_title = "Integration Live";
+  overtone::analysis::LiveAnalyzer analyzer(loaded, cfg);
+  const auto snap = analyzer.AnalyzeFrame(0.35, 1);
+  OVT_EXPECT_TRUE(!snap.dominant_freqs.empty());
+  const std::string json = overtone::analysis::SnapshotToJson(snap);
+  OVT_EXPECT_TRUE(json.find("\"track_title\":\"Integration Live\"") !=
+                  std::string::npos);
+
+  overtone::terminal_viz::RenderOptions ropts;
+  ropts.use_ansi = false;
+  ropts.use_utf8 = false;
+  const std::string frame =
+      overtone::terminal_viz::RenderSnapshotFrame(snap, ropts);
+  OVT_EXPECT_TRUE(frame.find("OVERTONE") != std::string::npos);
+  OVT_EXPECT_TRUE(frame.find("FREQS") != std::string::npos);
 }
 
 OVT_MAIN()

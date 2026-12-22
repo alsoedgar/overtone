@@ -10,7 +10,14 @@ target_link_libraries(overtone PRIVATE
     ovt_notation
     ovt_unet_separator
     ovt_cnn_transcriber
+    ovt_analysis
+    ovt_terminal_viz
 )
+
+if(TARGET ovt_web_ui)
+    target_link_libraries(overtone PRIVATE ovt_web_ui)
+    target_compile_definitions(overtone PRIVATE OVT_BUILD_WEB=1)
+endif()
 
 target_compile_definitions(overtone PRIVATE
     OVT_DEFAULT_UNET_MODEL="${CMAKE_SOURCE_DIR}/modules/unet_separator/models/unet_synth.ovtmlw"
@@ -29,6 +36,8 @@ if(OVERTONE_BUILD_TESTS)
         ovt_notation
         ovt_unet_separator
         ovt_cnn_transcriber
+        ovt_analysis
+        ovt_terminal_viz
     )
     target_compile_definitions(test_pipeline PRIVATE
         OVT_DEFAULT_UNET_MODEL="${CMAKE_SOURCE_DIR}/modules/unet_separator/models/unet_synth.ovtmlw"

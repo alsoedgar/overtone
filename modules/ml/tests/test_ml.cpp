@@ -703,7 +703,7 @@ OVT_TEST(forward_inference_and_in_place_match_forward) {
 
   // MaxPool2d2x2: even and odd spatial dims.
   MaxPool2d2x2 pool;
-  for (const auto [h, w] : std::vector<std::pair<int, int>>{{4, 6}, {5, 7}}) {
+  for (const auto& [h, w] : std::vector<std::pair<int, int>>{{4, 6}, {5, 7}}) {
     const Tensor x = MakeRandomTensor(2, 3, h, w, static_cast<std::uint32_t>(h * 31 + w));
     const Tensor y = pool.Forward(x);
     Tensor out;

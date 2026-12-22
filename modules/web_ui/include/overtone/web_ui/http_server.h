@@ -6,33 +6,59 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace overtone::web_ui {
 
 struct HttpRequest {
   std::string method;
   std::string path;
+  std::string query;
+  std::unordered_map<std::string, std::string> headers;  // Lowercase keys.
   std::string body;
+
+  std::string Header(const std::string& lower_key) const;
+  std::string QueryParam(const std::string& key) const;
 };
 
 struct WebServerConfig {
   std::string host = "127.0.0.1";
   std::uint16_t port = 8765;
   int stream_fps = 15;
-  bool autoplay = true;
+  bool autoplay = false;
   bool loop = true;
+  bool allow_ffmpeg = true;
+  std::string ffmpeg_path = "ffmpeg";
+  bool allow_ytdlp = false;
+  std::string ytdlp_path = "yt-dlp";
+  std::string default_unet_model;
+  std::string default_cnn_model;
+  std::uint64_t max_upload_bytes = 64ULL * 1024ULL * 1024ULL;
+  double max_audio_duration_sec = 600.0;
+};
+
+struct ByteRange {
+  bool has_range = false;
+  bool satisfiable = true;
+  std::uint64_t start = 0;
+  std::uint64_t end = 0;
 };
 
 bool ParseHttpRequest(const std::string& raw, HttpRequest* out_req);
+ByteRange ParseHttpByteRange(const std::string& range_header,
+                             std::uint64_t total_len);
 std::string FormatSseEvent(const std::string& data,
                            const std::string& event_name = {});
 
 class WebServer {
  public:
   WebServer(const overtone::analysis::LiveAnalyzer& analyzer,
+            WebServerConfig config = {});
+  WebServer(std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer,
             WebServerConfig config = {});
   ~WebServer();
 
@@ -47,13 +73,31 @@ class WebServer {
   bool running() const { return running_.load(); }
 
  private:
+  using WavBytesPtr = std::shared_ptr<const std::vector<std::uint8_t>>;
+
   void PlaybackLoop();
   void AcceptLoop();
   void HandleClient(SocketHandle client);
+  bool CheckCsrfAndHost(const HttpRequest& req, std::string* out_err) const;
   void HandleControlPost(const std::string& body);
-  std::string CurrentSnapshotJson();
+  void HandleAudioRequest(SocketHandle client, const HttpRequest& req,
+                          bool head_only);
+  void HandleUpload(SocketHandle client, const HttpRequest& req,
+                    const std::string& initial_body,
+                    std::uint64_t content_len);
+  void HandleReanalyze(SocketHandle client, const HttpRequest& req);
+  void HandleNotesEdit(SocketHandle client, const HttpRequest& req);
+  void HandleImportUrl(SocketHandle client, const HttpRequest& req);
 
-  const overtone::analysis::LiveAnalyzer& analyzer_;
+  std::shared_ptr<overtone::analysis::LiveAnalyzer> GetActiveAnalyzer(
+      std::uint64_t* out_rev = nullptr);
+  WavBytesPtr GetOrEncodeStemWav(const std::string& stem);
+  std::string BuildStatusJson(std::uint64_t rev,
+                              const overtone::analysis::LiveAnalyzer& analyzer);
+  void ReplaceSession(std::shared_ptr<overtone::analysis::LiveAnalyzer> next);
+  std::string CurrentSnapshotJson();
+  std::string ResolveModelPath(const std::string& backend) const;
+
   WebServerConfig config_;
   SocketRuntime runtime_;
   SocketHandle listen_sock_ = kInvalidSocket;
@@ -61,11 +105,17 @@ class WebServer {
 
   std::atomic<bool> running_{false};
   std::atomic<int> active_clients_{0};
+  std::atomic<bool> import_busy_{false};
   std::thread playback_thread_;
   std::thread accept_thread_;
 
   std::mutex state_mutex_;
-  bool playing_ = true;
+  std::mutex analyzer_mutex_;
+  std::shared_ptr<overtone::analysis::LiveAnalyzer> active_analyzer_;
+  std::uint64_t session_rev_ = 1;
+  std::unordered_map<std::string, WavBytesPtr> stem_wav_cache_;
+
+  bool playing_ = false;
   double cursor_sec_ = 0.0;
   double speed_ = 1.0;
   std::uint64_t frame_index_ = 0;

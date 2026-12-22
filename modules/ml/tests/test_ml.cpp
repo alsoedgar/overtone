@@ -605,4 +605,156 @@ OVT_TEST(serialization_roundtrip_and_validation) {
   OVT_EXPECT_TRUE(ThrowsInvalidOrRuntime([&] { LoadWeights(path, dst); }));
 }
 
+OVT_TEST(forward_inference_and_in_place_match_forward) {
+  auto expect_exact = [](const Tensor& a, const Tensor& b) {
+    OVT_EXPECT_TRUE(a.HasSameShape(b));
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      OVT_EXPECT_EQ(a.data[i], b.data[i]);
+    }
+  };
+
+  auto ref_conv2d = [](const Conv2d& layer, const Tensor& input) {
+    const int k = layer.kernel_size();
+    const int s = layer.stride();
+    const int p = layer.padding();
+    const int out_h = (input.h + 2 * p - k) / s + 1;
+    const int out_w = (input.w + 2 * p - k) / s + 1;
+    Tensor out(input.n, layer.out_channels(), out_h, out_w);
+    for (int ni = 0; ni < input.n; ++ni) {
+      for (int oc = 0; oc < layer.out_channels(); ++oc) {
+        for (int oh = 0; oh < out_h; ++oh) {
+          for (int ow = 0; ow < out_w; ++ow) {
+            float sum = layer.bias().value.at(oc, 0, 0, 0);
+            for (int ic = 0; ic < layer.in_channels(); ++ic) {
+              for (int kh = 0; kh < k; ++kh) {
+                const int ih = oh * s - p + kh;
+                if (ih < 0 || ih >= input.h) continue;
+                for (int kw = 0; kw < k; ++kw) {
+                  const int iw = ow * s - p + kw;
+                  if (iw < 0 || iw >= input.w) continue;
+                  sum += input.at(ni, ic, ih, iw) *
+                         layer.weight().value.at(oc, ic, kh, kw);
+                }
+              }
+            }
+            out.at(ni, oc, oh, ow) = sum;
+          }
+        }
+      }
+    }
+    return out;
+  };
+
+  auto expect_near_tensor = [](const Tensor& a, const Tensor& b, double tol) {
+    OVT_EXPECT_TRUE(a.HasSameShape(b));
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      OVT_EXPECT_NEAR(a.data[i], b.data[i], tol);
+    }
+  };
+
+  // Linear: verify fresh output, buffer reuse, and preserved backward cache.
+  Linear fc(12, 5, 101, InitMode::kXavier, "fc");
+  const Tensor fc_x = MakeRandomTensor(2, 2, 2, 3, 202);
+  const Tensor fc_other = MakeRandomTensor(2, 2, 2, 3, 203);
+  const Tensor fc_y = fc.Forward(fc_x);
+  Tensor fc_out;
+  fc.ForwardInference(fc_x, fc_out);
+  expect_exact(fc_y, fc_out);
+  const float* fc_ptr = fc_out.data.data();
+  fc.ForwardInference(fc_other, fc_out);
+  OVT_EXPECT_TRUE(fc_out.data.data() == fc_ptr);
+  const Tensor fc_dout = MakeRandomTensor(2, 5, 1, 1, 204);
+  const Tensor fc_dx_after_inf = fc.Backward(fc_dout);
+  (void)fc.Forward(fc_x);
+  const Tensor fc_dx_ref = fc.Backward(fc_dout);
+  expect_exact(fc_dx_after_inf, fc_dx_ref);
+
+  // Conv2d: k=3/s=1/p=1, k=1/s=1/p=0, strided k=3/s=2/p=1, k=5/s=1/p=2, w=1.
+  struct ConvCase {
+    int in_c;
+    int out_c;
+    int k;
+    int s;
+    int p;
+    int h;
+    int w;
+    std::uint32_t seed;
+  };
+  const ConvCase cases[] = {
+      {3, 4, 3, 1, 1, 6, 7, 301},
+      {3, 5, 1, 1, 0, 5, 4, 302},
+      {2, 3, 3, 2, 1, 7, 8, 303},
+      {2, 3, 5, 1, 2, 6, 5, 304},
+      {2, 3, 3, 1, 1, 4, 1, 305},
+  };
+  for (const ConvCase& cc : cases) {
+    Conv2d conv(cc.in_c, cc.out_c, cc.k, cc.s, cc.p, cc.seed, "c");
+    const Tensor x = MakeRandomTensor(2, cc.in_c, cc.h, cc.w, cc.seed + 10u);
+    const Tensor y = conv.Forward(x);
+    expect_near_tensor(y, ref_conv2d(conv, x), 1e-5);
+    Tensor out;
+    conv.ForwardInference(x, out);
+    expect_exact(y, out);
+    const float* ptr = out.data.data();
+    conv.ForwardInference(x, out);
+    OVT_EXPECT_TRUE(out.data.data() == ptr);
+    expect_exact(y, out);
+  }
+
+  // MaxPool2d2x2: even and odd spatial dims.
+  MaxPool2d2x2 pool;
+  for (const auto [h, w] : std::vector<std::pair<int, int>>{{4, 6}, {5, 7}}) {
+    const Tensor x = MakeRandomTensor(2, 3, h, w, static_cast<std::uint32_t>(h * 31 + w));
+    const Tensor y = pool.Forward(x);
+    Tensor out;
+    pool.ForwardInference(x, out);
+    expect_exact(y, out);
+    const float* ptr = out.data.data();
+    pool.ForwardInference(x, out);
+    OVT_EXPECT_TRUE(out.data.data() == ptr);
+  }
+
+  // Upsample2dNearest: exact 2x fast path and odd explicit target size.
+  Upsample2dNearest up;
+  const Tensor ux = MakeRandomTensor(2, 3, 3, 4, 401);
+  const Tensor uy2 = up.Forward(ux);
+  Tensor uout2;
+  up.ForwardInference(ux, uout2);
+  expect_exact(uy2, uout2);
+  const float* uptr2 = uout2.data.data();
+  up.ForwardInference(ux, uout2);
+  OVT_EXPECT_TRUE(uout2.data.data() == uptr2);
+
+  const Tensor uy_odd = up.Forward(ux, 5, 7);
+  Tensor uout_odd;
+  up.ForwardInference(ux, 5, 7, uout_odd);
+  expect_exact(uy_odd, uout_odd);
+
+  // Activations: ForwardInPlace matches Forward across all activation layers.
+  const Tensor ax = MakeRandomTensor(2, 2, 3, 4, 501, -4.0f, 4.0f);
+  ReLu relu;
+  Tensor r_buf = ax;
+  relu.ForwardInPlace(r_buf);
+  expect_exact(relu.Forward(ax), r_buf);
+
+  LeakyReLu lrelu(0.15f);
+  Tensor lr_buf = ax;
+  lrelu.ForwardInPlace(lr_buf);
+  expect_exact(lrelu.Forward(ax), lr_buf);
+
+  Sigmoid sig;
+  Tensor s_buf = ax;
+  sig.ForwardInPlace(s_buf);
+  expect_exact(sig.Forward(ax), s_buf);
+  Tensor extreme = Tensor::FromVector(1, 1, 1, 2, {-80.0f, 80.0f});
+  sig.ForwardInPlace(extreme);
+  OVT_EXPECT_NEAR(extreme.data[0], 0.0, 1e-6);
+  OVT_EXPECT_NEAR(extreme.data[1], 1.0, 1e-6);
+
+  Tanh th;
+  Tensor t_buf = ax;
+  th.ForwardInPlace(t_buf);
+  expect_exact(th.Forward(ax), t_buf);
+}
+
 OVT_MAIN()

@@ -1,6 +1,5 @@
 #include "overtone/cnn_transcriber/cqt_cnn.h"
 
-#include "overtone/ml/losses.h"
 #include "overtone/ml/serialization.h"
 
 #include <algorithm>
@@ -39,24 +38,45 @@ void ValidateConfig(const CqtCnnConfig& config) {
   }
 }
 
-overtone::ml::Tensor SliceCenterColumn(const overtone::ml::Tensor& input, int center_w) {
-  overtone::ml::Tensor out(input.n, input.c, input.h, 1);
-  for (int ni = 0; ni < input.n; ++ni) {
-    for (int ci = 0; ci < input.c; ++ci) {
-      for (int hi = 0; hi < input.h; ++hi) {
-        out.at(ni, ci, hi, 0) = input.at(ni, ci, hi, center_w);
-      }
+overtone::ml::Tensor SliceColumns(const overtone::ml::Tensor& input,
+                                  int start_w, int width) {
+  overtone::ml::Tensor out(input.n, input.c, input.h, width);
+  const std::size_t in_w = static_cast<std::size_t>(input.w);
+  const std::size_t out_w = static_cast<std::size_t>(width);
+  const std::size_t planes =
+      static_cast<std::size_t>(input.n) * static_cast<std::size_t>(input.c);
+  for (std::size_t p = 0; p < planes; ++p) {
+    const float* in_plane =
+        input.data.data() + p * static_cast<std::size_t>(input.h) * in_w;
+    float* out_plane =
+        out.data.data() + p * static_cast<std::size_t>(input.h) * out_w;
+    for (int hi = 0; hi < input.h; ++hi) {
+      const float* src = in_plane + static_cast<std::size_t>(hi) * in_w +
+                         static_cast<std::size_t>(start_w);
+      float* dst = out_plane + static_cast<std::size_t>(hi) * out_w;
+      std::copy_n(src, out_w, dst);
     }
   }
   return out;
 }
 
-void AccumulateCenterColumnGrad(const overtone::ml::Tensor& d_center, int center_w,
-                                overtone::ml::Tensor& d_full) {
-  for (int ni = 0; ni < d_center.n; ++ni) {
-    for (int ci = 0; ci < d_center.c; ++ci) {
-      for (int hi = 0; hi < d_center.h; ++hi) {
-        d_full.at(ni, ci, hi, center_w) += d_center.at(ni, ci, hi, 0);
+void AccumulateColumnsGrad(const overtone::ml::Tensor& d_strip, int start_w,
+                           overtone::ml::Tensor& d_full) {
+  const std::size_t strip_w = static_cast<std::size_t>(d_strip.w);
+  const std::size_t full_w = static_cast<std::size_t>(d_full.w);
+  const std::size_t planes =
+      static_cast<std::size_t>(d_strip.n) * static_cast<std::size_t>(d_strip.c);
+  for (std::size_t p = 0; p < planes; ++p) {
+    const float* src_plane =
+        d_strip.data.data() + p * static_cast<std::size_t>(d_strip.h) * strip_w;
+    float* dst_plane =
+        d_full.data.data() + p * static_cast<std::size_t>(d_full.h) * full_w;
+    for (int hi = 0; hi < d_strip.h; ++hi) {
+      const float* src = src_plane + static_cast<std::size_t>(hi) * strip_w;
+      float* dst = dst_plane + static_cast<std::size_t>(hi) * full_w +
+                   static_cast<std::size_t>(start_w);
+      for (std::size_t wi = 0; wi < strip_w; ++wi) {
+        dst[wi] += src[wi];
       }
     }
   }
@@ -125,28 +145,34 @@ CqtFeatureSet ExtractCqtFeatures(const overtone::core::AudioBuffer& audio,
   feat.harm2_ch.assign(out_size, 0.0f);
   feat.raw_mag.assign(out_size, 0.0f);
 
-  // Average sub-semitone bins when bins_per_semitone > 1 and track clip peak
+  // Max-pool sub-semitone bins when bins_per_semitone > 1 and track clip peak
   // across the extended grid so log compression stays gain-invariant.
-  std::vector<float> pooled(
-      static_cast<std::size_t>(num_frames) *
-          static_cast<std::size_t>(total_bins / bps),
-      0.0f);
   const int num_semi = total_bins / bps;
+  const std::size_t grid_size = static_cast<std::size_t>(num_frames) *
+                                static_cast<std::size_t>(num_semi);
+  std::vector<float> pooled_storage;
+  const float* pooled_ptr = nullptr;
   float peak_raw = 0.0f;
-  for (int t = 0; t < num_frames; ++t) {
-    for (int s = 0; s < num_semi; ++s) {
-      float val = 0.0f;
-      if (bps == 1) {
-        val = spec.mag(t, s);
-      } else {
+  if (bps == 1) {
+    pooled_ptr = spec.magnitudes.data();
+    for (std::size_t i = 0; i < grid_size; ++i) {
+      peak_raw = std::max(peak_raw, pooled_ptr[i]);
+    }
+  } else {
+    pooled_storage.assign(grid_size, 0.0f);
+    for (int t = 0; t < num_frames; ++t) {
+      const std::size_t dst_row =
+          static_cast<std::size_t>(t) * static_cast<std::size_t>(num_semi);
+      for (int s = 0; s < num_semi; ++s) {
+        float val = 0.0f;
         for (int k = 0; k < bps; ++k) {
           val = std::max(val, spec.mag(t, s * bps + k));
         }
+        pooled_storage[dst_row + static_cast<std::size_t>(s)] = val;
+        peak_raw = std::max(peak_raw, val);
       }
-      pooled[static_cast<std::size_t>(t) * static_cast<std::size_t>(num_semi) +
-             static_cast<std::size_t>(s)] = val;
-      peak_raw = std::max(peak_raw, val);
     }
+    pooled_ptr = pooled_storage.data();
   }
 
   const float inv_peak =
@@ -154,10 +180,11 @@ CqtFeatureSet ExtractCqtFeatures(const overtone::core::AudioBuffer& audio,
   const float log_k = config.log_compression;
   const float inv_log_norm = 1.0f / std::log1p(log_k);
 
-  std::vector<float> log_grid(pooled.size(), 0.0f);
+  std::vector<float> log_grid(grid_size, 0.0f);
   if (inv_peak > 0.0f) {
-    for (std::size_t i = 0; i < pooled.size(); ++i) {
-      log_grid[i] = std::log1p(log_k * pooled[i] * inv_peak) * inv_log_norm;
+    for (std::size_t i = 0; i < grid_size; ++i) {
+      log_grid[i] =
+          std::log1p(log_k * pooled_ptr[i] * inv_peak) * inv_log_norm;
     }
   }
 
@@ -169,7 +196,7 @@ CqtFeatureSet ExtractCqtFeatures(const overtone::core::AudioBuffer& audio,
     const std::size_t dst_row =
         static_cast<std::size_t>(t) * static_cast<std::size_t>(num_pitches);
     for (int p = 0; p < num_pitches; ++p) {
-      const float cur_raw = (p < num_semi) ? pooled[src_row + p] : 0.0f;
+      const float cur_raw = (p < num_semi) ? pooled_ptr[src_row + p] : 0.0f;
       const float cur = (p < num_semi) ? log_grid[src_row + p] : 0.0f;
       const float prev =
           (t > 0 && p < num_semi) ? log_grid[prev_row + p] : 0.0f;
@@ -230,8 +257,26 @@ float WeightedBceWithLogitsLoss(const overtone::ml::Tensor& logits,
     throw std::invalid_argument(
         "WeightedBceWithLogitsLoss: pos_weight must be finite and positive.");
   }
-  // Obtain exact unweighted gradients from overtone::ml before scaling positives.
-  (void)overtone::ml::BinaryCrossEntropyWithLogitsLoss(logits, target, d_logits);
+  if (!logits.HasSameShape(target)) {
+    throw std::invalid_argument(
+        "WeightedBceWithLogitsLoss: pred and target shapes must match.");
+  }
+  if (logits.empty() || target.empty()) {
+    throw std::invalid_argument(
+        "WeightedBceWithLogitsLoss: inputs must be non-empty.");
+  }
+  const std::size_t expected =
+      static_cast<std::size_t>(logits.n) * static_cast<std::size_t>(logits.c) *
+      static_cast<std::size_t>(logits.h) * static_cast<std::size_t>(logits.w);
+  if (logits.data.size() != expected || target.data.size() != expected) {
+    throw std::invalid_argument(
+        "WeightedBceWithLogitsLoss: tensor data size does not match shape.");
+  }
+  if (!d_logits.HasSameShape(logits) || d_logits.data.size() != expected) {
+    d_logits = overtone::ml::Tensor(logits.n, logits.c, logits.h, logits.w);
+  } else {
+    d_logits.EnsureGrad();
+  }
 
   const std::size_t count = logits.size();
   const double inv_count = 1.0 / static_cast<double>(count);
@@ -240,10 +285,13 @@ float WeightedBceWithLogitsLoss(const overtone::ml::Tensor& logits,
     const double z = static_cast<double>(logits.data[i]);
     const double y = static_cast<double>(target.data[i]);
     const double w = (y > 0.5) ? static_cast<double>(pos_weight) : 1.0;
-    const double bce =
-        std::max(z, 0.0) - z * y + std::log1p(std::exp(-std::abs(z)));
+    const double exp_neg_abs = std::exp(-std::abs(z));
+    const double bce = std::max(z, 0.0) - z * y + std::log1p(exp_neg_abs);
+    const double sig =
+        (z >= 0.0) ? (1.0 / (1.0 + exp_neg_abs))
+                   : (exp_neg_abs / (1.0 + exp_neg_abs));
     sum += w * bce;
-    d_logits.data[i] = static_cast<float>(static_cast<double>(d_logits.data[i]) * w);
+    d_logits.data[i] = static_cast<float>((sig - y) * inv_count * w);
   }
   return static_cast<float>(sum * inv_count);
 }
@@ -284,16 +332,27 @@ CnnLogits CqtPitchOnsetCnn::Forward(const overtone::ml::Tensor& input) {
   const overtone::ml::Tensor h1 = act1_.Forward(conv1_.Forward(input));
   const overtone::ml::Tensor h2 = act2_.Forward(conv2_.Forward(h1));
   const overtone::ml::Tensor h3 = act3_.Forward(conv3_.Forward(h2));
-  const overtone::ml::Tensor h3_center = SliceCenterColumn(h3, cached_center_w_);
+  const overtone::ml::Tensor h3_center = SliceColumns(h3, cached_center_w_, 1);
 
-  const overtone::ml::Tensor local_all = local_head_.Forward(h2);
+  // For a k=3, s=1, p=1 head, only columns [center_w - 1, center_w + 1]
+  // contribute to the center output column.
+  overtone::ml::Tensor local_out;
+  int local_col = cached_center_w_;
+  if (cached_w_ >= 3) {
+    const overtone::ml::Tensor h2_strip =
+        SliceColumns(h2, cached_center_w_ - 1, 3);
+    local_out = local_head_.Forward(h2_strip);
+    local_col = 1;
+  } else {
+    local_out = local_head_.Forward(h2);
+  }
   overtone::ml::Tensor frame_logits = frame_head_.Forward(h3_center);
   overtone::ml::Tensor onset_logits = onset_head_.Forward(h3_center);
 
   for (int ni = 0; ni < cached_n_; ++ni) {
     for (int p = 0; p < cached_h_; ++p) {
-      frame_logits.at(ni, p, 0, 0) += local_all.at(ni, 0, p, cached_center_w_);
-      onset_logits.at(ni, p, 0, 0) += local_all.at(ni, 1, p, cached_center_w_);
+      frame_logits.at(ni, p, 0, 0) += local_out.at(ni, 0, p, local_col);
+      onset_logits.at(ni, p, 0, 0) += local_out.at(ni, 1, p, local_col);
     }
   }
 
@@ -317,22 +376,34 @@ overtone::ml::Tensor CqtPitchOnsetCnn::Backward(
   }
 
   overtone::ml::Tensor d_h3_full(cached_n_, kConv3Channels, cached_h_, cached_w_);
-  AccumulateCenterColumnGrad(d_h3_center, cached_center_w_, d_h3_full);
+  AccumulateColumnsGrad(d_h3_center, cached_center_w_, d_h3_full);
 
-  overtone::ml::Tensor d_local(cached_n_, 2, cached_h_, cached_w_);
-  for (int ni = 0; ni < cached_n_; ++ni) {
-    for (int p = 0; p < cached_h_; ++p) {
-      d_local.at(ni, 0, p, cached_center_w_) = d_frame_logits.at(ni, p, 0, 0);
-      d_local.at(ni, 1, p, cached_center_w_) = d_onset_logits.at(ni, p, 0, 0);
-    }
-  }
-
-  const overtone::ml::Tensor d_h2_main = conv3_.Backward(act3_.Backward(d_h3_full));
-  const overtone::ml::Tensor d_h2_local = local_head_.Backward(d_local);
-
+  const overtone::ml::Tensor d_h2_main =
+      conv3_.Backward(act3_.Backward(d_h3_full));
   overtone::ml::Tensor d_h2(cached_n_, kConv2Channels, cached_h_, cached_w_);
-  for (std::size_t i = 0; i < d_h2.data.size(); ++i) {
-    d_h2.data[i] = d_h2_main.data[i] + d_h2_local.data[i];
+  if (cached_w_ >= 3) {
+    overtone::ml::Tensor d_local(cached_n_, 2, cached_h_, 3);
+    for (int ni = 0; ni < cached_n_; ++ni) {
+      for (int p = 0; p < cached_h_; ++p) {
+        d_local.at(ni, 0, p, 1) = d_frame_logits.at(ni, p, 0, 0);
+        d_local.at(ni, 1, p, 1) = d_onset_logits.at(ni, p, 0, 0);
+      }
+    }
+    const overtone::ml::Tensor d_h2_local = local_head_.Backward(d_local);
+    std::copy_n(d_h2_main.data.data(), d_h2_main.data.size(), d_h2.data.data());
+    AccumulateColumnsGrad(d_h2_local, cached_center_w_ - 1, d_h2);
+  } else {
+    overtone::ml::Tensor d_local(cached_n_, 2, cached_h_, cached_w_);
+    for (int ni = 0; ni < cached_n_; ++ni) {
+      for (int p = 0; p < cached_h_; ++p) {
+        d_local.at(ni, 0, p, cached_center_w_) = d_frame_logits.at(ni, p, 0, 0);
+        d_local.at(ni, 1, p, cached_center_w_) = d_onset_logits.at(ni, p, 0, 0);
+      }
+    }
+    const overtone::ml::Tensor d_h2_local = local_head_.Backward(d_local);
+    for (std::size_t i = 0; i < d_h2.data.size(); ++i) {
+      d_h2.data[i] = d_h2_main.data[i] + d_h2_local.data[i];
+    }
   }
 
   const overtone::ml::Tensor d_h1 = conv2_.Backward(act2_.Backward(d_h2));
@@ -360,6 +431,13 @@ CnnPrediction CqtPitchOnsetCnn::PredictClip(const CqtFeatureSet& features,
 
   std::vector<int> frame_indices;
   frame_indices.reserve(static_cast<std::size_t>(batch_size));
+  overtone::ml::Tensor h1;
+  overtone::ml::Tensor h2;
+  overtone::ml::Tensor h3;
+  overtone::ml::Tensor local_out;
+  overtone::ml::Tensor frame_logits;
+  overtone::ml::Tensor onset_logits;
+  const int center_w = config_.context_frames / 2;
   for (int start = 0; start < total_frames; start += batch_size) {
     const int end = std::min(total_frames, start + batch_size);
     frame_indices.clear();
@@ -369,16 +447,36 @@ CnnPrediction CqtPitchOnsetCnn::PredictClip(const CqtFeatureSet& features,
 
     const overtone::ml::Tensor batch =
         BuildContextBatch(features, frame_indices, config_.context_frames);
-    const CnnLogits logits = Forward(batch);
+    conv1_.ForwardInference(batch, h1);
+    act1_.ForwardInPlace(h1);
+    conv2_.ForwardInference(h1, h2);
+    act2_.ForwardInPlace(h2);
+    conv3_.ForwardInference(h2, h3);
+    act3_.ForwardInPlace(h3);
+    const overtone::ml::Tensor h3_center = SliceColumns(h3, center_w, 1);
+
+    int local_col = center_w;
+    if (h2.w >= 3) {
+      const overtone::ml::Tensor h2_strip = SliceColumns(h2, center_w - 1, 3);
+      local_head_.ForwardInference(h2_strip, local_out);
+      local_col = 1;
+    } else {
+      local_head_.ForwardInference(h2, local_out);
+    }
+    frame_head_.ForwardInference(h3_center, frame_logits);
+    onset_head_.ForwardInference(h3_center, onset_logits);
+
     for (int bi = 0; bi < end - start; ++bi) {
       const int t = start + bi;
       const std::size_t dst_row =
           static_cast<std::size_t>(t) * static_cast<std::size_t>(p_count);
       for (int p = 0; p < p_count; ++p) {
         pred.frame_probs[dst_row + p] =
-            Sigmoid(logits.frame_logits.at(bi, p, 0, 0));
+            Sigmoid(frame_logits.at(bi, p, 0, 0) +
+                    local_out.at(bi, 0, p, local_col));
         pred.onset_probs[dst_row + p] =
-            Sigmoid(logits.onset_logits.at(bi, p, 0, 0));
+            Sigmoid(onset_logits.at(bi, p, 0, 0) +
+                    local_out.at(bi, 1, p, local_col));
       }
     }
   }

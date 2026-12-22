@@ -49,6 +49,24 @@ std::vector<float> MakeDecimatorHalfKernel() {
   return out;
 }
 
+float DecimateEdgeSample(const float* in_ptr, std::ptrdiff_t in_n,
+                         std::ptrdiff_t center, const float* kernel) {
+  float acc = kernel[0] * in_ptr[center];
+  for (int k = 1; k <= kDecimHalfTaps; ++k) {
+    const std::ptrdiff_t left = center - k;
+    const std::ptrdiff_t right = center + k;
+    float pair_sum = 0.0f;
+    if (left >= 0) {
+      pair_sum += in_ptr[left];
+    }
+    if (right < in_n) {
+      pair_sum += in_ptr[right];
+    }
+    acc += kernel[k] * pair_sum;
+  }
+  return acc;
+}
+
 // Zero-phase 2x anti-aliased decimation where output sample i aligns with
 // input sample 2 * i.
 std::vector<float> DecimateByTwo(const std::vector<float>& input) {
@@ -59,25 +77,35 @@ std::vector<float> DecimateByTwo(const std::vector<float>& input) {
   const std::size_t out_len = (in_len + 1) / 2;
   std::vector<float> out(out_len, 0.0f);
 
+  const float* in_ptr = input.data();
+  const float* kernel = kHalfKernel.data();
   const std::ptrdiff_t in_n = static_cast<std::ptrdiff_t>(in_len);
-  for (std::size_t i = 0; i < out_len; ++i) {
-    const std::ptrdiff_t center = static_cast<std::ptrdiff_t>(2 * i);
-    double acc = static_cast<double>(kHalfKernel[0]) *
-                 static_cast<double>(input[static_cast<std::size_t>(center)]);
+
+  const std::size_t i_left_end =
+      std::min(out_len, static_cast<std::size_t>((kDecimHalfTaps + 1) / 2));
+  std::size_t i_right_start = i_left_end;
+  if (in_len > static_cast<std::size_t>(kDecimHalfTaps)) {
+    const std::size_t interior_end =
+        (in_len - 1 - static_cast<std::size_t>(kDecimHalfTaps)) / 2 + 1;
+    i_right_start = std::max(i_left_end, std::min(out_len, interior_end));
+  }
+
+  for (std::size_t i = 0; i < i_left_end; ++i) {
+    out[i] = DecimateEdgeSample(in_ptr, in_n,
+                                static_cast<std::ptrdiff_t>(2 * i), kernel);
+  }
+  for (std::size_t i = i_left_end; i < i_right_start; ++i) {
+    const std::size_t center = 2 * i;
+    float acc = kernel[0] * in_ptr[center];
     for (int k = 1; k <= kDecimHalfTaps; ++k) {
-      const float coeff = kHalfKernel[static_cast<std::size_t>(k)];
-      const std::ptrdiff_t left = center - k;
-      const std::ptrdiff_t right = center + k;
-      double pair_sum = 0.0;
-      if (left >= 0) {
-        pair_sum += static_cast<double>(input[static_cast<std::size_t>(left)]);
-      }
-      if (right < in_n) {
-        pair_sum += static_cast<double>(input[static_cast<std::size_t>(right)]);
-      }
-      acc += static_cast<double>(coeff) * pair_sum;
+      const std::size_t offset = static_cast<std::size_t>(k);
+      acc += kernel[k] * (in_ptr[center - offset] + in_ptr[center + offset]);
     }
-    out[i] = static_cast<float>(acc);
+    out[i] = acc;
+  }
+  for (std::size_t i = i_right_start; i < out_len; ++i) {
+    out[i] = DecimateEdgeSample(in_ptr, in_n,
+                                static_cast<std::ptrdiff_t>(2 * i), kernel);
   }
   return out;
 }
@@ -223,11 +251,14 @@ void CqtKernelBank::BuildKernels() {
   int max_win_len = 1;
   if (anchor_bin_ >= 0) {
     num_octaves_ = (anchor_bin_ + bins_per_octave_) / bins_per_octave_;
+    const int lowest_ref_bin = std::max(0, anchor_bin_ - bins_per_octave_ + 1);
     const double lowest_template_hz =
-        frequency_scale_ * BinToHz(anchor_bin_ - bins_per_octave_ + 1);
-    max_win_len = std::max(
-        max_win_len,
-        static_cast<int>(std::ceil(q_factor_ * sr / lowest_template_hz)));
+        frequency_scale_ * BinToHz(lowest_ref_bin);
+    if (lowest_template_hz > 0.0 && lowest_template_hz < nyquist_guard_hz) {
+      max_win_len = std::max(
+          max_win_len,
+          static_cast<int>(std::ceil(q_factor_ * sr / lowest_template_hz)));
+    }
   }
 
   const int num_high = num_bins_ - (anchor_bin_ + 1);
@@ -247,6 +278,7 @@ void CqtKernelBank::BuildKernels() {
   if (anchor_bin_ >= 0) {
     for (int k = 0; k < bins_per_octave_; ++k) {
       const int ref_bin = anchor_bin_ - bins_per_octave_ + 1 + k;
+      if (ref_bin < 0) continue;
       octave_kernels_[static_cast<std::size_t>(k)] =
           BuildSingleKernel(frequency_scale_ * BinToHz(ref_bin));
     }
@@ -276,14 +308,20 @@ CqtSpectrogram CqtKernelBank::Compute(
 
   if (audio.empty()) return out;
 
-  overtone::core::AudioBuffer mono =
-      (audio.channels == 1) ? audio : audio.ToMono();
-  if (mono.sample_rate > 0 && mono.sample_rate != config_.sample_rate) {
-    mono = overtone::core::ResampleAudio(mono, config_.sample_rate);
+  overtone::core::AudioBuffer owned_mono;
+  const overtone::core::AudioBuffer* mono_ptr = &audio;
+  if (audio.channels != 1) {
+    owned_mono = audio.ToMono();
+    mono_ptr = &owned_mono;
   }
-  if (mono.empty()) return out;
+  if (mono_ptr->sample_rate > 0 &&
+      mono_ptr->sample_rate != config_.sample_rate) {
+    owned_mono = overtone::core::ResampleAudio(*mono_ptr, config_.sample_rate);
+    mono_ptr = &owned_mono;
+  }
+  if (mono_ptr->empty()) return out;
 
-  const std::size_t total_samples = mono.samples.size();
+  const std::size_t total_samples = mono_ptr->samples.size();
   const int num_frames =
       1 + static_cast<int>((total_samples - 1) /
                            static_cast<std::size_t>(config_.hop_size));
@@ -292,16 +330,18 @@ CqtSpectrogram CqtKernelBank::Compute(
                             static_cast<std::size_t>(num_bins_),
                         0.0f);
 
-  std::vector<float> oct_signal = std::move(mono.samples);
+  std::vector<float> decimated;
+  const std::vector<float>* oct_signal = &mono_ptr->samples;
   std::vector<std::complex<float>> fft_buf(static_cast<std::size_t>(fft_size_));
   const std::ptrdiff_t half_fft = static_cast<std::ptrdiff_t>(fft_size_ / 2);
 
   const int total_passes = std::max(num_octaves_, high_kernels_.empty() ? 0 : 1);
   for (int oct = 0; oct < total_passes; ++oct) {
     if (oct > 0) {
-      oct_signal = DecimateByTwo(oct_signal);
+      decimated = DecimateByTwo(*oct_signal);
+      oct_signal = &decimated;
     }
-    if (oct_signal.empty()) break;
+    if (oct_signal->empty()) break;
 
     const bool has_high = (oct == 0) && !high_kernels_.empty();
     const bool has_template = (oct < num_octaves_) && (anchor_bin_ >= 0);
@@ -309,23 +349,28 @@ CqtSpectrogram CqtKernelBank::Compute(
     const int oct_low_bin =
         std::max(0, oct_high_bin - bins_per_octave_ + 1);
     const double decim_factor = std::ldexp(1.0, oct);
-    const std::ptrdiff_t sig_len = static_cast<std::ptrdiff_t>(oct_signal.size());
+    const std::ptrdiff_t sig_len = static_cast<std::ptrdiff_t>(oct_signal->size());
 
+    std::ptrdiff_t prev_center = -1;
+    bool have_prev_center = false;
     for (int f = 0; f < num_frames; ++f) {
       const std::ptrdiff_t center = static_cast<std::ptrdiff_t>(std::llround(
           static_cast<double>(f) * static_cast<double>(config_.hop_size) /
           decim_factor));
-      const std::ptrdiff_t start = center - half_fft;
-
-      for (int i = 0; i < fft_size_; ++i) {
-        const std::ptrdiff_t idx = start + i;
-        const float sample =
-            (idx >= 0 && idx < sig_len)
-                ? oct_signal[static_cast<std::size_t>(idx)]
-                : 0.0f;
-        fft_buf[static_cast<std::size_t>(i)] = {sample, 0.0f};
+      if (!have_prev_center || center != prev_center) {
+        const std::ptrdiff_t start = center - half_fft;
+        for (int i = 0; i < fft_size_; ++i) {
+          const std::ptrdiff_t idx = start + i;
+          const float sample =
+              (idx >= 0 && idx < sig_len)
+                  ? (*oct_signal)[static_cast<std::size_t>(idx)]
+                  : 0.0f;
+          fft_buf[static_cast<std::size_t>(i)] = {sample, 0.0f};
+        }
+        overtone::core::FftInPlace(fft_buf, false);
+        prev_center = center;
+        have_prev_center = true;
       }
-      overtone::core::FftInPlace(fft_buf, false);
 
       const std::size_t row =
           static_cast<std::size_t>(f) * static_cast<std::size_t>(num_bins_);

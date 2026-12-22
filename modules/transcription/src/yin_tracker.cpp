@@ -6,6 +6,7 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -14,34 +15,83 @@ namespace {
 
 constexpr double kRefVelocityRms = 0.35;
 
-double ComputeSegmentMedian(const std::vector<double>& values) {
-  if (values.empty()) return 0.0;
-  std::vector<double> copy = values;
-  const std::size_t mid = copy.size() / 2;
-  std::nth_element(copy.begin(),
-                   copy.begin() + static_cast<std::ptrdiff_t>(mid), copy.end());
-  const double high = copy[mid];
-  if ((copy.size() & 1u) != 0) return high;
-  const double low = *std::max_element(
-      copy.begin(), copy.begin() + static_cast<std::ptrdiff_t>(mid));
-  return 0.5 * (low + high);
+// Two-heap running median (O(log L) push, O(1) median, retains capacity).
+class RunningMedian {
+ public:
+  void Clear() {
+    low_.clear();
+    high_.clear();
+  }
+
+  void Push(double value) {
+    if (low_.empty() || value <= low_.front()) {
+      low_.push_back(value);
+      std::push_heap(low_.begin(), low_.end());
+    } else {
+      high_.push_back(value);
+      std::push_heap(high_.begin(), high_.end(), std::greater<double>{});
+    }
+    if (low_.size() > high_.size() + 1) {
+      std::pop_heap(low_.begin(), low_.end());
+      const double moved = low_.back();
+      low_.pop_back();
+      high_.push_back(moved);
+      std::push_heap(high_.begin(), high_.end(), std::greater<double>{});
+    } else if (high_.size() > low_.size()) {
+      std::pop_heap(high_.begin(), high_.end(), std::greater<double>{});
+      const double moved = high_.back();
+      high_.pop_back();
+      low_.push_back(moved);
+      std::push_heap(low_.begin(), low_.end());
+    }
+  }
+
+  double Median() const {
+    if (low_.empty()) return 0.0;
+    if (low_.size() > high_.size()) return low_.front();
+    return 0.5 * (low_.front() + high_.front());
+  }
+
+ private:
+  std::vector<double> low_;
+  std::vector<double> high_;
+};
+
+float ComputeRangeRms(const overtone::core::AudioBuffer& mono,
+                      double start_sec, double end_sec) {
+  if (mono.empty() || end_sec <= start_sec || mono.sample_rate <= 0) {
+    return 0.0f;
+  }
+  const std::size_t total = mono.num_frames();
+  const double sr = static_cast<double>(mono.sample_rate);
+  const std::size_t f0 = std::min(
+      total,
+      static_cast<std::size_t>(std::llround(std::max(0.0, start_sec) * sr)));
+  const std::size_t f1 = std::min(
+      total,
+      static_cast<std::size_t>(std::llround(std::max(0.0, end_sec) * sr)));
+  if (f1 <= f0) return 0.0f;
+
+  double sum_sq = 0.0;
+  for (std::size_t i = f0; i < f1; ++i) {
+    const double dv = static_cast<double>(mono.samples[i]);
+    sum_sq += dv * dv;
+  }
+  return static_cast<float>(std::sqrt(sum_sq / static_cast<double>(f1 - f0)));
 }
 
 overtone::core::NoteEvent BuildNoteEvent(
     const overtone::core::AudioBuffer& mono, const std::vector<PitchFrame>& seg,
+    const std::vector<double>& midis, double median_midi,
     const std::vector<double>& onsets, double hop_sec,
     bool include_pitch_bends, const std::string& instrument) {
-  std::vector<double> midis;
-  midis.reserve(seg.size());
   double conf_sum = 0.0;
   for (const auto& f : seg) {
-    midis.push_back(overtone::core::HzToMidi(f.freq_hz));
     conf_sum += static_cast<double>(f.confidence);
   }
 
   const int midi_pitch =
-      std::clamp(static_cast<int>(std::llround(ComputeSegmentMedian(midis))),
-                 0, 127);
+      std::clamp(static_cast<int>(std::llround(median_midi)), 0, 127);
 
   const double duration = mono.duration_sec();
   double start_sec = std::max(0.0, seg.front().time_sec - 0.5 * hop_sec);
@@ -64,9 +114,10 @@ overtone::core::NoteEvent BuildNoteEvent(
     }
   }
 
-  const overtone::core::AudioBuffer slice = mono.Slice(start_sec, end_sec);
-  const float velocity =
-      std::clamp(static_cast<float>(slice.Rms() / kRefVelocityRms), 0.1f, 1.0f);
+  const float velocity = std::clamp(
+      static_cast<float>(ComputeRangeRms(mono, start_sec, end_sec) /
+                         kRefVelocityRms),
+      0.1f, 1.0f);
   const float confidence = std::clamp(
       static_cast<float>(conf_sum / static_cast<double>(seg.size())), 0.0f,
       1.0f);
@@ -110,14 +161,18 @@ std::vector<PitchFrame> EstimateYinPitch(const overtone::core::AudioBuffer& audi
     return {};
   }
 
-  const overtone::core::AudioBuffer mono =
-      audio.channels == 1 ? audio : audio.ToMono();
-  const int n_samples = static_cast<int>(mono.samples.size());
+  overtone::core::AudioBuffer owned_mono;
+  const overtone::core::AudioBuffer* mono_ptr = &audio;
+  if (audio.channels != 1) {
+    owned_mono = audio.ToMono();
+    mono_ptr = &owned_mono;
+  }
+  const int n_samples = static_cast<int>(mono_ptr->samples.size());
   const int frame_size = config.frame_size;
   if (n_samples < frame_size) return {};
 
   const int w_int = frame_size / 2;
-  const double sr = static_cast<double>(mono.sample_rate);
+  const double sr = static_cast<double>(mono_ptr->sample_rate);
   const int tau_min =
       std::max(2, static_cast<int>(std::floor(sr / config.max_hz)));
   const int tau_max =
@@ -127,7 +182,8 @@ std::vector<PitchFrame> EstimateYinPitch(const overtone::core::AudioBuffer& audi
   // Double-precision prefix sums keep d(tau) energy terms free of drift.
   std::vector<double> prefix_sq(static_cast<std::size_t>(n_samples) + 1, 0.0);
   for (int i = 0; i < n_samples; ++i) {
-    const double s = static_cast<double>(mono.samples[static_cast<std::size_t>(i)]);
+    const double s =
+        static_cast<double>(mono_ptr->samples[static_cast<std::size_t>(i)]);
     prefix_sq[static_cast<std::size_t>(i + 1)] =
         prefix_sq[static_cast<std::size_t>(i)] + s * s;
   }
@@ -164,12 +220,12 @@ std::vector<PitchFrame> EstimateYinPitch(const overtone::core::AudioBuffer& audi
     std::fill(fft_b.begin(), fft_b.end(), std::complex<float>{0.0f, 0.0f});
     for (int j = 0; j < w_int; ++j) {
       fft_a[static_cast<std::size_t>(j)] = {
-          mono.samples[static_cast<std::size_t>(start + j)], 0.0f};
+          mono_ptr->samples[static_cast<std::size_t>(start + j)], 0.0f};
     }
     const int b_len = w_int + tau_max;
     for (int j = 0; j < b_len; ++j) {
       fft_b[static_cast<std::size_t>(j)] = {
-          mono.samples[static_cast<std::size_t>(start + j)], 0.0f};
+          mono_ptr->samples[static_cast<std::size_t>(start + j)], 0.0f};
     }
 
     overtone::core::FftInPlace(fft_a, false);
@@ -261,31 +317,39 @@ std::vector<overtone::core::NoteEvent> YinTranscriber::Transcribe(
     const overtone::core::AudioBuffer& audio, const std::string& instrument) const {
   if (audio.empty() || audio.sample_rate <= 0) return {};
 
-  const overtone::core::AudioBuffer mono =
-      audio.channels == 1 ? audio : audio.ToMono();
-  const std::vector<PitchFrame> frames = EstimateYinPitch(mono, config_.yin);
+  overtone::core::AudioBuffer owned_mono;
+  const overtone::core::AudioBuffer* mono_ptr = &audio;
+  if (audio.channels != 1) {
+    owned_mono = audio.ToMono();
+    mono_ptr = &owned_mono;
+  }
+  const std::vector<PitchFrame> frames =
+      EstimateYinPitch(*mono_ptr, config_.yin);
   if (frames.empty()) return {};
 
   const std::vector<double> onsets =
-      config_.use_onsets ? DetectOnsets(mono, config_.onset)
+      config_.use_onsets ? DetectOnsets(*mono_ptr, config_.onset)
                          : std::vector<double>{};
   const double hop_sec = static_cast<double>(config_.yin.hop_size) /
-                         static_cast<double>(mono.sample_rate);
+                         static_cast<double>(mono_ptr->sample_rate);
 
   std::vector<overtone::core::NoteEvent> notes;
   std::vector<PitchFrame> seg;
   std::vector<double> seg_midis;
+  RunningMedian seg_median;
   std::size_t onset_idx = 0;
 
   auto flush_segment = [&]() {
     if (seg.empty()) return;
-    overtone::core::NoteEvent ev = BuildNoteEvent(
-        mono, seg, onsets, hop_sec, config_.include_pitch_bends, instrument);
+    overtone::core::NoteEvent ev =
+        BuildNoteEvent(*mono_ptr, seg, seg_midis, seg_median.Median(), onsets,
+                       hop_sec, config_.include_pitch_bends, instrument);
     if (ev.duration_sec() >= config_.min_note_duration_sec) {
       notes.push_back(std::move(ev));
     }
     seg.clear();
     seg_midis.clear();
+    seg_median.Clear();
   };
 
   for (std::size_t i = 0; i < frames.size(); ++i) {
@@ -305,7 +369,7 @@ std::vector<overtone::core::NoteEvent> YinTranscriber::Transcribe(
 
     const double cur_midi = overtone::core::HzToMidi(cur.freq_hz);
     if (!seg.empty()) {
-      const double ref_midi = ComputeSegmentMedian(seg_midis);
+      const double ref_midi = seg_median.Median();
       const bool pitch_changed =
           std::abs(cur_midi - ref_midi) > config_.pitch_change_semitones;
       if (onset_crossed || pitch_changed) {
@@ -315,6 +379,7 @@ std::vector<overtone::core::NoteEvent> YinTranscriber::Transcribe(
 
     seg.push_back(cur);
     seg_midis.push_back(cur_midi);
+    seg_median.Push(cur_midi);
   }
   flush_segment();
 

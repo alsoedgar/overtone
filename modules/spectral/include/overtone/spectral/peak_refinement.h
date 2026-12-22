@@ -34,6 +34,17 @@ std::vector<RefinedPeak> ExtractRefinedPeaks(
     const overtone::core::Spectrogram& spec, int frame,
     float min_db_below_peak = -30.0f, std::size_t max_peaks = 12);
 
+// Signed cents deviation from the nearest 12-TET semitone relative to
+// `reference_a4_hz` (in [-50, 50]). Returns 0.0 for non-positive or non-finite
+// frequencies.
+double ComputeCentsError(double freq_hz, double reference_a4_hz = 440.0);
+
+// Estimates global tuning deviation in cents (relative to A4 = 440 Hz) as the
+// circular median across strong phase-coherent spectral peaks within
+// [min_hz, max_hz]. Returns 0.0 on empty or silent spectrograms.
+double EstimateTuningCentsOffset(const overtone::core::Spectrogram& spec,
+                                 double min_hz = 60.0, double max_hz = 2000.0);
+
 }  // namespace overtone::spectral
 
 #endif  // OVT_SPECTRAL_PEAK_REFINEMENT_H_

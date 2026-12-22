@@ -8,7 +8,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -184,9 +186,136 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
   return notes;
 }
 
+struct OnnxBasicPitchTranscriber::Impl {
+#ifdef OVT_USE_ONNXRUNTIME
+  Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "ovt_basic_pitch"};
+  Ort::SessionOptions session_options;
+  Ort::Session session;
+  std::string input_name;
+  std::vector<std::string> output_names;
+  std::size_t note_idx = 0;
+  std::size_t onset_idx = 1;
+  std::size_t contour_idx = 2;
+
+  explicit Impl(const std::string& model_path, const BasicPitchConfig& config)
+      : session(nullptr) {
+    session_options.SetIntraOpNumThreads(1);
+#ifdef _WIN32
+    const std::wstring wide_path = std::filesystem::path(model_path).wstring();
+    session = Ort::Session(env, wide_path.c_str(), session_options);
+#else
+    session = Ort::Session(env, model_path.c_str(), session_options);
+#endif
+    Ort::AllocatorWithDefaultOptions allocator;
+    if (session.GetInputCount() < 1) {
+      throw std::runtime_error(
+          "Basic Pitch ONNX model must expose at least 1 input");
+    }
+    input_name = session.GetInputNameAllocated(0, allocator).get();
+
+    const std::size_t num_outputs = session.GetOutputCount();
+    if (num_outputs < 3) {
+      throw std::runtime_error(
+          "Basic Pitch ONNX model must expose 3 outputs "
+          "(note, onset, contour)");
+    }
+    output_names.reserve(num_outputs);
+    for (std::size_t i = 0; i < num_outputs; ++i) {
+      output_names.emplace_back(
+          session.GetOutputNameAllocated(i, allocator).get());
+    }
+
+    bool matched_name = false;
+    bool has_note = false;
+    bool has_onset = false;
+    bool has_contour = false;
+    for (std::size_t i = 0; i < output_names.size(); ++i) {
+      const std::string& name = output_names[i];
+      if (name.find("onset") != std::string::npos) {
+        onset_idx = i;
+        has_onset = true;
+      } else if (name.find("contour") != std::string::npos) {
+        contour_idx = i;
+        has_contour = true;
+      } else if (name.find("note") != std::string::npos) {
+        note_idx = i;
+        has_note = true;
+      }
+    }
+    matched_name = (has_note && has_onset && has_contour);
+    if (!matched_name) {
+      // Official Basic Pitch nmp.onnx exposes StatefulPartitionedCall:{0,1,2}
+      // ordered as [contour (3*P), note (P), onset (P)].
+      const int64_t expected_contour =
+          static_cast<int64_t>(config.num_pitches) *
+          static_cast<int64_t>(std::max(1, config.contour_bins_per_semitone));
+      std::vector<std::size_t> pitch_heads;
+      bool found_contour = false;
+      for (std::size_t i = 0; i < num_outputs; ++i) {
+        const auto shape =
+            session.GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
+        const int64_t last_dim = shape.empty() ? -1 : shape.back();
+        if (last_dim == expected_contour && !found_contour) {
+          contour_idx = i;
+          found_contour = true;
+        } else if (last_dim == static_cast<int64_t>(config.num_pitches)) {
+          pitch_heads.push_back(i);
+        }
+      }
+      if (found_contour && pitch_heads.size() >= 2) {
+        std::size_t sp_note = pitch_heads[0];
+        std::size_t sp_onset = pitch_heads[1];
+        bool has_sp1 = false;
+        bool has_sp2 = false;
+        for (std::size_t idx : pitch_heads) {
+          const std::string& nm = output_names[idx];
+          if (nm == "StatefulPartitionedCall:1") {
+            sp_note = idx;
+            has_sp1 = true;
+          } else if (nm == "StatefulPartitionedCall:2") {
+            sp_onset = idx;
+            has_sp2 = true;
+          }
+        }
+        if (has_sp1 && has_sp2) {
+          note_idx = sp_note;
+          onset_idx = sp_onset;
+        } else {
+          note_idx = pitch_heads[0];
+          onset_idx = pitch_heads[1];
+        }
+      }
+    }
+    if (note_idx == onset_idx || note_idx == contour_idx ||
+        onset_idx == contour_idx) {
+      throw std::runtime_error(
+          "Basic Pitch ONNX output head indices must be distinct");
+    }
+  }
+#endif
+};
+
 OnnxBasicPitchTranscriber::OnnxBasicPitchTranscriber(std::string model_path,
                                                      BasicPitchConfig config)
     : model_path_(std::move(model_path)), config_(std::move(config)) {}
+
+OnnxBasicPitchTranscriber::~OnnxBasicPitchTranscriber() = default;
+
+OnnxBasicPitchTranscriber::OnnxBasicPitchTranscriber(
+    OnnxBasicPitchTranscriber&& other) noexcept
+    : model_path_(std::move(other.model_path_)),
+      config_(std::move(other.config_)),
+      impl_(std::move(other.impl_)) {}
+
+OnnxBasicPitchTranscriber& OnnxBasicPitchTranscriber::operator=(
+    OnnxBasicPitchTranscriber&& other) noexcept {
+  if (this != &other) {
+    model_path_ = std::move(other.model_path_);
+    config_ = std::move(other.config_);
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
 
 bool OnnxBasicPitchTranscriber::IsAvailable() {
 #ifdef OVT_USE_ONNXRUNTIME
@@ -197,7 +326,8 @@ bool OnnxBasicPitchTranscriber::IsAvailable() {
 }
 
 std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
-    const overtone::core::AudioBuffer& audio, const std::string& instrument) const {
+    const overtone::core::AudioBuffer& audio,
+    const std::string& instrument) const {
 #ifndef OVT_USE_ONNXRUNTIME
   (void)audio;
   (void)instrument;
@@ -220,58 +350,33 @@ std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
           : overtone::core::ResampleAudio(mono_src, kBasicPitchSampleRate);
   if (mono.empty()) return {};
 
-  Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ovt_basic_pitch");
-  Ort::SessionOptions opts;
-  opts.SetIntraOpNumThreads(1);
-#ifdef _WIN32
-  const std::wstring wide_path = std::filesystem::path(model_path_).wstring();
-  Ort::Session session(env, wide_path.c_str(), opts);
-#else
-  Ort::Session session(env, model_path_.c_str(), opts);
-#endif
-
-  Ort::AllocatorWithDefaultOptions allocator;
-  const auto input_name_alloc = session.GetInputNameAllocated(0, allocator);
-  const std::array<const char*, 1> input_names = {input_name_alloc.get()};
-
-  const std::size_t num_outputs = session.GetOutputCount();
-  if (num_outputs < 3) {
-    throw std::runtime_error(
-        "Basic Pitch ONNX model must expose 3 outputs (note, onset, contour)");
-  }
-  std::vector<Ort::AllocatedStringPtr> output_name_allocs;
-  std::vector<const char*> output_names;
-  output_name_allocs.reserve(num_outputs);
-  output_names.reserve(num_outputs);
-  for (std::size_t i = 0; i < num_outputs; ++i) {
-    output_name_allocs.push_back(session.GetOutputNameAllocated(i, allocator));
-    output_names.push_back(output_name_allocs.back().get());
-  }
-
-  std::size_t note_idx = 0;
-  std::size_t onset_idx = 1;
-  std::size_t contour_idx = 2;
-  for (std::size_t i = 0; i < output_names.size(); ++i) {
-    const std::string name(output_names[i]);
-    if (name.find("onset") != std::string::npos) {
-      onset_idx = i;
-    } else if (name.find("contour") != std::string::npos) {
-      contour_idx = i;
-    } else if (name.find("note") != std::string::npos) {
-      note_idx = i;
+  Impl* impl = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(impl_mutex_);
+    if (!impl_) {
+      impl_ = std::make_unique<Impl>(model_path_, config_);
     }
+    impl = impl_.get();
   }
-  if (note_idx == onset_idx || note_idx == contour_idx ||
-      onset_idx == contour_idx) {
-    throw std::runtime_error(
-        "Basic Pitch ONNX output head indices must be distinct");
+
+  const std::array<const char*, 1> input_names = {impl->input_name.c_str()};
+  std::vector<const char*> output_names;
+  output_names.reserve(impl->output_names.size());
+  for (const auto& name : impl->output_names) {
+    output_names.push_back(name.c_str());
   }
+  const std::size_t note_idx = impl->note_idx;
+  const std::size_t onset_idx = impl->onset_idx;
+  const std::size_t contour_idx = impl->contour_idx;
+  const std::size_t max_output_idx =
+      std::max({note_idx, onset_idx, contour_idx});
+
   Ort::MemoryInfo mem_info =
       Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-  // Sliding 43,844-sample window matching the Basic Pitch ONNX contract.
+  // Integer-frame hop (86 * 256) avoids drift across Basic Pitch windows.
   constexpr std::size_t kWindowSamples = 43844u;
-  constexpr std::size_t kHopSamples = kWindowSamples / 2u;
+  constexpr std::size_t kHopSamples = 86u * 256u;
   const std::size_t total_samples = mono.samples.size();
   const std::size_t num_pitches = static_cast<std::size_t>(config_.num_pitches);
   const std::size_t contour_bins =
@@ -295,11 +400,12 @@ std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
     Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
         mem_info, win.data(), win.size(), win_shape.data(), win_shape.size());
 
-    auto outputs = session.Run(Ort::RunOptions{nullptr}, input_names.data(),
-                               &input_tensor, input_names.size(),
-                               output_names.data(), output_names.size());
-    if (outputs.empty()) {
-      throw std::runtime_error("Basic Pitch ONNX session returned no outputs");
+    auto outputs = impl->session.Run(
+        Ort::RunOptions{nullptr}, input_names.data(), &input_tensor,
+        input_names.size(), output_names.data(), output_names.size());
+    if (outputs.size() <= max_output_idx) {
+      throw std::runtime_error(
+          "Basic Pitch ONNX session returned fewer outputs than expected");
     }
     const auto note_shape =
         outputs[note_idx].GetTensorTypeAndShapeInfo().GetShape();

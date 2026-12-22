@@ -42,6 +42,10 @@ export function safeExternalHref(raw: string | undefined): string | null {
   return null;
 }
 
+export function buildYouTubeSearchUrl(query: string): string {
+  return `https://www.youtube.com/results?search_query=${encodeURIComponent(query.trim())}`;
+}
+
 export function formatTime(sec: number): string {
   const t = Math.max(0, Math.round((Number(sec) || 0) * 10));
   const m = Math.floor(t / 600);
@@ -61,4 +65,8 @@ const NOTE_NAMES = [
 export function midiName(midi: number): string {
   const n = Math.round(Number(midi) || 0);
   return `${NOTE_NAMES[((n % 12) + 12) % 12]}${Math.floor(n / 12) - 1}`;
+}
+
+export function midiToHz(midi: number, a4 = 440): number {
+  return a4 * Math.pow(2, (midi - 69) / 12);
 }

@@ -1,8 +1,26 @@
-import { apiFetch, clamp, formatTime, midiName, safeExternalHref } from './api';
-import { renderVexScore, secToTick, tickToSec, type RenderedScoreMetrics } from './score';
+import './styles.css';
+import {
+  apiFetch,
+  buildYouTubeSearchUrl,
+  clamp,
+  formatTime,
+  midiName,
+  midiToHz,
+  safeExternalHref,
+} from './api';
+import {
+  renderVexScore,
+  resolveNoteBends,
+  secToTick,
+  summarizeBend,
+  tickToSec,
+  type RenderedScoreMetrics,
+} from './score';
 import type {
   AnalysisSnapshot,
   DominantFreq,
+  ImportUrlLink,
+  ImportUrlResponse,
   ScoreData,
   ScoreViewMode,
   ServerStatus,
@@ -12,19 +30,28 @@ import type {
 const STEMS = ['vocals', 'bass', 'drums', 'other'] as const;
 const STEM_COLORS: Record<string, string> = {
   vocals: '#e5a93c',
-  bass: '#c27b48',
-  drums: '#cf564c',
+  bass: '#c9814c',
+  drums: '#d65e53',
   other: '#4cc38a',
 };
+const ALLOWED_EXT_RE = /\.(wav|mp3|flac|ogg|opus|m4a|webm)$/i;
 
 const state = {
   sessionRev: -1,
   durationSec: 0,
   bpm: 120,
+  refA4: 440,
   stem: 'mix',
   scoreView: 'both' as ScoreViewMode,
+  capo: 0,
   score: null as ScoreData | null,
-  metrics: { measureWidth: 280, startX: 106, ticksPerMeasure: 16, totalMeasures: 1 } as RenderedScoreMetrics,
+  metrics: {
+    measureWidth: 280,
+    startX: 110,
+    ticksPerMeasure: 16,
+    totalMeasures: 1,
+    outOfRangeCount: 0,
+  } as RenderedScoreMetrics,
   selIdx: -1,
   dirty: false,
   undoStack: [] as TabNote[][],
@@ -32,15 +59,23 @@ const state = {
   loopA: null as number | null,
   loopB: null as number | null,
   loopOn: false,
+  isScrubbing: false,
   snapInFlight: false,
   lastSnapFetch: 0,
   peakHold: new Map<string, { val: number; time: number }>(),
+  meterWidths: new Map<string, number>(),
+  lastPeaks: undefined as number[] | undefined,
+  wfHasData: false,
+  oscHasData: false,
+  activeChordIdx: -1,
+  chordButtons: [] as HTMLButtonElement[],
   rafId: 0,
   synthTimers: [] as number[],
   editedPlaying: false,
   liveStream: null as MediaStream | null,
   liveCtx: null as AudioContext | null,
   liveRaf: 0,
+  liveMode: null as 'mic' | 'tab' | null,
   recActive: false,
   recChunks: [] as Float32Array[],
   recTotal: 0,
@@ -49,7 +84,6 @@ const state = {
   recStream: null as MediaStream | null,
   recTimerId: 0,
   recStartMs: 0,
-  recRaf: 0,
 };
 
 function el<K extends HTMLElement>(id: string): K {
@@ -59,24 +93,66 @@ function el<K extends HTMLElement>(id: string): K {
 const audioEl = el<HTMLAudioElement>('audioEl');
 const wfCanvas = el<HTMLCanvasElement>('waterfall');
 const oscCanvas = el<HTMLCanvasElement>('waveform');
+const wfBackCanvas = document.createElement('canvas');
+wfBackCanvas.width = 760;
+wfBackCanvas.height = 224;
 
-function setupCanvasDpr(canvas: HTMLCanvasElement, cssW: number, cssH: number): CanvasRenderingContext2D {
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
+function makeSvgIcon(pathData: string, viewBox: string, fillMode: 'fill' | 'stroke'): SVGSVGElement {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('width', '12');
+  svg.setAttribute('height', '12');
+  svg.setAttribute('viewBox', viewBox);
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  p.setAttribute('d', pathData);
+  if (fillMode === 'fill') {
+    svg.setAttribute('fill', 'currentColor');
+  } else {
+    svg.setAttribute('fill', 'none');
+    p.setAttribute('stroke', 'currentColor');
+    p.setAttribute('stroke-width', '1.6');
+    p.setAttribute('stroke-linecap', 'round');
   }
-  const ctx = canvas.getContext('2d')!;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return ctx;
+  svg.appendChild(p);
+  return svg;
 }
 
-function setNotice(text: string, tone: 'info' | 'ok' | 'warn' | 'err' = 'info', links?: Array<{ label: string; url: string }>): void {
+function setPlayButtonState(playing: boolean): void {
+  const btn = el<HTMLButtonElement>('btnPlay');
+  while (btn.firstChild) btn.removeChild(btn.firstChild);
+  const icon = playing
+    ? makeSvgIcon('M2.5 2h2.5v8H2.5zM7 2h2.5v8H7z', '0 0 12 12', 'fill')
+    : makeSvgIcon('M2.5 1.5l8 4.5-8 4.5V1.5z', '0 0 12 12', 'fill');
+  const label = document.createElement('span');
+  label.id = 'playLabel';
+  label.textContent = playing ? 'Pause' : 'Play';
+  btn.setAttribute('aria-label', playing ? 'Pause audio' : 'Play audio');
+  btn.append(icon, label);
+}
+
+function clearEl(node: HTMLElement): void {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function setNotice(
+  text: string,
+  tone: 'info' | 'ok' | 'warn' | 'err' = 'info',
+  links?: ImportUrlLink[],
+  extraAction?: { label: string; onClick: () => void },
+): void {
   const box = el('statusNotice');
   box.className = `notice ${tone}`;
   el('noticeText').textContent = text;
   const actions = el('noticeActions');
-  while (actions.firstChild) actions.removeChild(actions.firstChild);
+  clearEl(actions);
+  if (extraAction) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = extraAction.label;
+    btn.addEventListener('click', extraAction.onClick);
+    actions.appendChild(btn);
+  }
   if (links) {
     for (const item of links) {
       const href = safeExternalHref(item.url);
@@ -92,31 +168,217 @@ function setNotice(text: string, tone: 'info' | 'ok' | 'warn' | 'err' = 'info', 
   }
 }
 
+function clearSourceCard(): void {
+  const card = el('sourceCard');
+  clearEl(card);
+  card.classList.add('hidden');
+}
+
+function renderSpotifyCard(d: ImportUrlResponse): void {
+  const card = el('sourceCard');
+  clearEl(card);
+
+  const thumbUrl = safeExternalHref(d.thumbnail_url);
+  if (thumbUrl) {
+    const img = document.createElement('img');
+    img.className = 'source-art';
+    img.src = thumbUrl;
+    img.width = 56;
+    img.height = 56;
+    img.alt = d.title ? `Cover art for ${d.title}` : 'Track cover art';
+    img.loading = 'lazy';
+    img.addEventListener('error', () => {
+      img.remove();
+    });
+    card.appendChild(img);
+  }
+
+  const meta = document.createElement('div');
+  meta.className = 'source-meta';
+
+  const titleRow = document.createElement('div');
+  titleRow.className = 'source-title-row';
+
+  const providerTag = document.createElement('span');
+  providerTag.className = 'source-provider-tag';
+  providerTag.textContent = 'Spotify';
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'source-title';
+  titleEl.textContent = d.title?.trim() || 'Spotify Track';
+
+  titleRow.append(providerTag, titleEl);
+
+  if (d.artist?.trim()) {
+    const artistEl = document.createElement('span');
+    artistEl.className = 'source-artist';
+    artistEl.textContent = d.artist.trim();
+    titleRow.appendChild(artistEl);
+  }
+
+  const desc = document.createElement('p');
+  desc.className = 'source-desc';
+  desc.textContent =
+    d.message?.trim() ||
+    'Spotify streams are DRM-protected and cannot be downloaded directly. Play the track in a browser tab and use Capture Tab Audio for live analysis, or load a local audio file you own.';
+
+  meta.append(titleRow, desc);
+  card.appendChild(meta);
+
+  const actions = document.createElement('div');
+  actions.className = 'source-actions';
+
+  const captureBtn = document.createElement('button');
+  captureBtn.type = 'button';
+  captureBtn.className = 'btn-primary';
+  captureBtn.textContent = 'Capture Tab Audio';
+  captureBtn.addEventListener('click', () => {
+    void startLive('tab');
+  });
+  actions.appendChild(captureBtn);
+
+  const ytSearchRaw =
+    d.youtube_search_url ||
+    (d.title || d.artist ? buildYouTubeSearchUrl(`${d.artist ?? ''} ${d.title ?? ''}`.trim()) : undefined);
+  const ytHref = safeExternalHref(ytSearchRaw);
+  if (ytHref) {
+    const ytLink = document.createElement('a');
+    ytLink.className = 'btn-link';
+    ytLink.href = ytHref;
+    ytLink.target = '_blank';
+    ytLink.rel = 'noopener noreferrer';
+    ytLink.textContent = 'Find on YouTube';
+    actions.appendChild(ytLink);
+  }
+
+  const spotifyHref = safeExternalHref(d.official_url);
+  if (spotifyHref) {
+    const spLink = document.createElement('a');
+    spLink.className = 'btn-link';
+    spLink.href = spotifyHref;
+    spLink.target = '_blank';
+    spLink.rel = 'noopener noreferrer';
+    spLink.textContent = 'Open in Spotify';
+    actions.appendChild(spLink);
+  }
+
+  const dismissBtn = document.createElement('button');
+  dismissBtn.type = 'button';
+  dismissBtn.className = 'btn-ghost';
+  dismissBtn.setAttribute('aria-label', 'Dismiss source card');
+  dismissBtn.textContent = 'Dismiss';
+  dismissBtn.addEventListener('click', clearSourceCard);
+  actions.appendChild(dismissBtn);
+
+  card.appendChild(actions);
+  card.classList.remove('hidden');
+}
+
+function updateToolStatus(st?: ServerStatus): void {
+  const ffEl = el('stFfmpeg');
+  const ytEl = el('stYtdlp');
+  const modeEl = el('stUrlMode');
+  const modeLabel = el('stUrlModeLabel');
+
+  const apply = (node: HTMLElement, stateClass: 'is-ok' | 'is-warn' | 'is-off', title: string) => {
+    node.classList.remove('is-ok', 'is-warn', 'is-off');
+    node.classList.add(stateClass);
+    node.title = title;
+  };
+
+  if (!st) {
+    apply(ffEl, 'is-off', 'ffmpeg status unknown');
+    apply(ytEl, 'is-off', 'yt-dlp status unknown');
+    apply(modeEl, 'is-off', 'URL import status unknown');
+    modeLabel.textContent = 'url: --';
+    return;
+  }
+
+  if (typeof st.ffmpeg_available === 'boolean') {
+    apply(
+      ffEl,
+      st.ffmpeg_available ? 'is-ok' : 'is-warn',
+      st.ffmpeg_available
+        ? 'ffmpeg available for MP3/FLAC/OGG/M4A/WebM decoding'
+        : 'ffmpeg not found; only WAV decoding is active',
+    );
+  } else {
+    apply(ffEl, 'is-off', 'ffmpeg availability not reported');
+  }
+
+  if (typeof st.ytdlp_available === 'boolean') {
+    apply(
+      ytEl,
+      st.ytdlp_available ? 'is-ok' : 'is-off',
+      st.ytdlp_available
+        ? 'yt-dlp found on PATH'
+        : 'yt-dlp not found on PATH (install for opt-in URL import)',
+    );
+  } else {
+    apply(ytEl, 'is-off', 'yt-dlp availability not reported');
+  }
+
+  const providersHint = st.supported_providers?.length
+    ? ` (${st.supported_providers.join(', ')})`
+    : '';
+  if (typeof st.ytdlp_allowed === 'boolean') {
+    if (st.ytdlp_allowed && st.ytdlp_available !== false) {
+      apply(
+        modeEl,
+        'is-ok',
+        `URL import enabled via --allow-ytdlp${providersHint}`,
+      );
+      modeLabel.textContent = 'url: on';
+    } else if (st.ytdlp_allowed) {
+      apply(
+        modeEl,
+        'is-warn',
+        `--allow-ytdlp is enabled, but yt-dlp is missing${providersHint}`,
+      );
+      modeLabel.textContent = 'url: no bin';
+    } else {
+      apply(
+        modeEl,
+        'is-off',
+        `Direct URL import disabled. Restart server with --allow-ytdlp to enable${providersHint}`,
+      );
+      modeLabel.textContent = 'url: off';
+    }
+  } else {
+    apply(modeEl, 'is-off', 'URL import mode not reported');
+    modeLabel.textContent = 'url: --';
+  }
+}
+
 function cloneTabs(arr: TabNote[]): TabNote[] {
   return arr.map((n) => ({ ...n }));
 }
 
 function buildStemList(): void {
   const host = el('stemsList');
-  while (host.firstChild) host.removeChild(host.firstChild);
+  clearEl(host);
   for (const name of STEMS) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'stem-btn';
     btn.id = `stBtn-${name}`;
+    btn.setAttribute('aria-label', `Audition ${name} stem`);
     btn.addEventListener('click', () => switchStem(name));
 
     const top = document.createElement('div');
-    top.className = 'stem-top mono';
+    top.className = 'stem-top';
     const label = document.createElement('span');
+    label.className = 'stem-name';
     label.textContent = name[0].toUpperCase() + name.slice(1);
-    const pct = document.createElement('span');
-    pct.id = `stPct-${name}`;
-    pct.textContent = '0%';
-    top.append(label, pct);
+    const val = document.createElement('span');
+    val.className = 'stem-val mono';
+    val.id = `stPct-${name}`;
+    val.textContent = '0%';
+    top.append(label, val);
 
     const meter = document.createElement('div');
     meter.className = 'meter';
+    meter.id = `stMeter-${name}`;
     const fill = document.createElement('div');
     fill.className = 'meter-fill';
     fill.id = `stFill-${name}`;
@@ -131,62 +393,174 @@ function buildStemList(): void {
   }
 }
 
+function cacheMeterWidths(): void {
+  for (const name of STEMS) {
+    const m = document.getElementById(`stMeter-${name}`);
+    if (m) state.meterWidths.set(name, m.clientWidth);
+  }
+}
+
+function sizeCanvasToParent(canvas: HTMLCanvasElement): {
+  ctx: CanvasRenderingContext2D;
+  w: number;
+  h: number;
+} | null {
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(1, Math.round(rect.width));
+  const cssH = Math.max(1, Math.round(rect.height));
+  if (cssW < 2 || cssH < 2) return null;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: cssW, h: cssH };
+}
+
+function clearWaterfall(): void {
+  const bCtx = wfBackCanvas.getContext('2d');
+  if (bCtx) {
+    bCtx.fillStyle = '#101012';
+    bCtx.fillRect(0, 0, wfBackCanvas.width, wfBackCanvas.height);
+  }
+  paintWaterfallToDisplay();
+}
+
+function paintWaterfallToDisplay(): void {
+  const sized = sizeCanvasToParent(wfCanvas);
+  if (!sized) return;
+  const { ctx, w, h } = sized;
+  ctx.fillStyle = '#101012';
+  ctx.fillRect(0, 0, w, h);
+  if (state.wfHasData) {
+    ctx.drawImage(wfBackCanvas, 0, 0, wfBackCanvas.width, wfBackCanvas.height, 0, 0, w, h);
+  }
+  // Subtle frequency reference grid lines.
+  ctx.strokeStyle = 'rgba(237, 237, 240, 0.06)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) {
+    const y = Math.round((h * i) / 4) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+    ctx.stroke();
+  }
+}
+
 function drawThermal(norm: number): string {
   const v = clamp(norm, 0, 1);
   if (v < 0.35) {
     const k = v / 0.35;
-    return `rgb(${(16 + k * 68) | 0},${(16 + k * 34) | 0},${(18 + k * 14) | 0})`;
+    return `rgb(${(16 + k * 66) | 0},${(16 + k * 32) | 0},${(18 + k * 14) | 0})`;
   }
   if (v < 0.7) {
     const k = (v - 0.35) / 0.35;
-    return `rgb(${(84 + k * 145) | 0},${(50 + k * 119) | 0},${(32 + k * 28) | 0})`;
+    return `rgb(${(82 + k * 147) | 0},${(48 + k * 121) | 0},${(32 + k * 28) | 0})`;
   }
   const k = (v - 0.7) / 0.3;
-  return `rgb(${(229 + k * 20) | 0},${(169 + k * 66) | 0},${(60 + k * 165) | 0})`;
+  return `rgb(${(229 + k * 22) | 0},${(169 + k * 66) | 0},${(60 + k * 165) | 0})`;
 }
 
 function drawWaterfall(fftDb: number[] | undefined): void {
   if (!fftDb?.length) return;
-  const cssW = wfCanvas.clientWidth || 760;
-  const cssH = 200;
-  const ctx = setupCanvasDpr(wfCanvas, cssW, cssH);
-  ctx.drawImage(wfCanvas, 2, 0, wfCanvas.width - 2, wfCanvas.height, 0, 0, cssW - 2, cssH);
+  const bCtx = wfBackCanvas.getContext('2d');
+  if (!bCtx) return;
+  const bw = wfBackCanvas.width;
+  const bh = wfBackCanvas.height;
+  bCtx.drawImage(wfBackCanvas, 2, 0, bw - 2, bh, 0, 0, bw - 2, bh);
   const n = fftDb.length;
-  for (let y = 0; y < cssH; y += 2) {
-    const idx = Math.min(n - 1, Math.floor(((cssH - 1 - y) / cssH) * n));
-    ctx.fillStyle = drawThermal((fftDb[idx] + 78) / 72);
-    ctx.fillRect(cssW - 2, y, 2, 2);
+  for (let y = 0; y < bh; y += 2) {
+    const idx = Math.min(n - 1, Math.floor(((bh - 1 - y) / bh) * n));
+    bCtx.fillStyle = drawThermal((fftDb[idx] + 78) / 72);
+    bCtx.fillRect(bw - 2, y, 2, 2);
   }
+  if (!state.wfHasData) {
+    state.wfHasData = true;
+    el('wfEmpty').classList.add('hidden');
+  }
+  paintWaterfallToDisplay();
 }
 
 function drawWaveform(peaks: number[] | undefined): void {
-  const cssW = oscCanvas.clientWidth || 760;
-  const cssH = 84;
-  const ctx = setupCanvasDpr(oscCanvas, cssW, cssH);
+  if (peaks?.length) {
+    state.lastPeaks = peaks;
+    if (!state.oscHasData) {
+      state.oscHasData = true;
+      el('oscEmpty').classList.add('hidden');
+    }
+  }
+  const sized = sizeCanvasToParent(oscCanvas);
+  if (!sized) return;
+  const { ctx, w, h } = sized;
   ctx.fillStyle = '#101012';
-  ctx.fillRect(0, 0, cssW, cssH);
-  ctx.strokeStyle = 'rgba(237,237,237,0.08)';
+  ctx.fillRect(0, 0, w, h);
+
+  // Reference lines (-0.5, 0, +0.5).
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(237, 237, 240, 0.045)';
+  for (const frac of [0.25, 0.75]) {
+    const gy = Math.round(h * frac) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, gy);
+    ctx.lineTo(w, gy);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(237, 237, 240, 0.1)';
+  const midY = Math.round(h / 2) + 0.5;
   ctx.beginPath();
-  ctx.moveTo(0, cssH / 2);
-  ctx.lineTo(cssW, cssH / 2);
+  ctx.moveTo(0, midY);
+  ctx.lineTo(w, midY);
   ctx.stroke();
-  if (!peaks?.length) return;
+
+  const src = peaks?.length ? peaks : state.lastPeaks;
+  if (!src?.length) return;
   ctx.strokeStyle = '#e5a93c';
   ctx.lineWidth = 1.5;
+  ctx.lineJoin = 'round';
   ctx.beginPath();
-  const denom = Math.max(1, peaks.length - 1);
-  for (let i = 0; i < peaks.length; i++) {
-    const x = (i / denom) * cssW;
-    const y = cssH / 2 - clamp(peaks[i], -1, 1) * (cssH * 0.42);
+  const denom = Math.max(1, src.length - 1);
+  for (let i = 0; i < src.length; i++) {
+    const x = (i / denom) * w;
+    const y = h / 2 - clamp(src[i], -1, 1) * (h * 0.42);
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   }
   ctx.stroke();
 }
 
+function setupResizeObservers(): void {
+  if (typeof ResizeObserver === 'undefined') return;
+  const canvasObs = new ResizeObserver(() => {
+    paintWaterfallToDisplay();
+    drawWaveform(undefined);
+  });
+  canvasObs.observe(wfCanvas);
+  canvasObs.observe(oscCanvas);
+
+  const stemsObs = new ResizeObserver(() => {
+    cacheMeterWidths();
+  });
+  stemsObs.observe(el('stemsList'));
+}
+
 function renderFreqRows(items: DominantFreq[]): void {
   const tbody = el('freqRows');
-  while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+  clearEl(tbody);
+  if (!items.length) {
+    const tr = document.createElement('tr');
+    tr.className = 'freq-empty';
+    const td = document.createElement('td');
+    td.colSpan = 4;
+    td.textContent = 'No dominant peaks detected';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
   for (const df of items.slice(0, 5)) {
     const tr = document.createElement('tr');
     const c1 = document.createElement('td');
@@ -195,6 +569,8 @@ function renderFreqRows(items: DominantFreq[]): void {
     c2.textContent = df.note_name || '--';
     const c3 = document.createElement('td');
     const ce = Number(df.cents_error) || 0;
+    const absCe = Math.abs(ce);
+    c3.className = absCe <= 8 ? 'cents-ok' : absCe <= 25 ? 'cents-warn' : 'cents-off';
     c3.textContent = `${ce >= 0 ? '+' : ''}${ce.toFixed(1)}c`;
     const c4 = document.createElement('td');
     c4.className = 'num';
@@ -205,17 +581,26 @@ function renderFreqRows(items: DominantFreq[]): void {
 }
 
 function applySnapshot(s: AnalysisSnapshot): void {
-  if (s.track_title) el('trackTitle').textContent = s.track_title;
+  if (s.track_title) {
+    const t = el('trackTitle');
+    t.textContent = s.track_title;
+    t.title = s.track_title;
+  }
   if (s.tempo_bpm && s.tempo_bpm > 0) {
     state.bpm = s.tempo_bpm;
     el('bpm').textContent = s.tempo_bpm.toFixed(1);
   }
   el('keyName').textContent = s.key?.name ?? '--';
   el('chordName').textContent = s.chord?.symbol ?? 'N/C';
-  if (s.reference_a4_hz) el('refA4').textContent = s.reference_a4_hz.toFixed(1);
+  if (s.reference_a4_hz && s.reference_a4_hz > 0) {
+    state.refA4 = s.reference_a4_hz;
+    el('refA4').textContent = s.reference_a4_hz.toFixed(1);
+  }
   if (state.liveCtx || state.recActive) return;
 
-  el('lvlDb').textContent = `${(s.db_fs ?? -96).toFixed(1)} dB`;
+  const db = s.db_fs ?? -96;
+  el('lvlDb').textContent = `${db.toFixed(1)} dB`;
+  el('lvlBar').style.transform = `scaleX(${clamp((db + 60) / 60, 0, 1).toFixed(3)})`;
   drawWaterfall(s.spectrum?.fft_db);
   drawWaveform(s.waveform_peaks);
   if (s.decomposition) {
@@ -234,31 +619,36 @@ function applySnapshot(s: AnalysisSnapshot): void {
       const pctEl = document.getElementById(`stPct-${st.name}`);
       const fillEl = document.getElementById(`stFill-${st.name}`);
       const peakEl = document.getElementById(`stPeak-${st.name}`);
-      if (pctEl) pctEl.textContent = `${Math.round(ratio * 100)}%`;
+      if (pctEl) {
+        const dbStr = Number.isFinite(st.db_fs) && st.db_fs > -90 ? ` · ${st.db_fs.toFixed(0)} dB` : '';
+        pctEl.textContent = `${Math.round(ratio * 100)}%${dbStr}`;
+      }
       if (fillEl) fillEl.style.transform = `scaleX(${ratio.toFixed(3)})`;
       if (peakEl) {
         const prev = state.peakHold.get(st.name);
         const nextVal = !prev || ratio >= prev.val || now - prev.time > 900 ? ratio : prev.val;
         const nextTime = !prev || ratio >= prev.val ? now : prev.time;
         state.peakHold.set(st.name, { val: nextVal, time: nextTime });
-        const width = peakEl.parentElement?.clientWidth || 120;
+        const width = state.meterWidths.get(st.name) ?? 120;
         peakEl.style.transform = `translateX(${Math.round(nextVal * width)}px)`;
       }
     }
   }
   renderFreqRows(s.dominant_freqs ?? []);
   const notes = el('activeNotes');
-  while (notes.firstChild) notes.removeChild(notes.firstChild);
+  clearEl(notes);
   for (const n of (s.active_notes ?? []).filter((x) => x.is_active_now).slice(0, 8)) {
     const chip = document.createElement('span');
     chip.className = 'note-chip';
-    chip.textContent = `${n.note_name} ${Math.round(n.freq_hz)}Hz`;
+    chip.textContent = `${n.note_name} ${Math.round(n.freq_hz)} Hz`;
     notes.appendChild(chip);
   }
 }
 
 function updateSelectionUi(): void {
-  const has = Boolean(state.score && state.selIdx >= 0 && state.selIdx < state.score.tab_notes.length);
+  const has = Boolean(
+    state.score && state.selIdx >= 0 && state.selIdx < state.score.tab_notes.length,
+  );
   for (const id of [
     'edOctDown', 'edSemiDown', 'edSemiUp', 'edOctUp',
     'edStrUp', 'edStrDown', 'edStartMinus', 'edStartPlus',
@@ -268,36 +658,182 @@ function updateSelectionUi(): void {
   }
   el<HTMLButtonElement>('edUndo').disabled = state.undoStack.length === 0;
   el<HTMLButtonElement>('edRedo').disabled = state.redoStack.length === 0;
+
+  const info = el('selInfo');
+  clearEl(info);
   if (!has || !state.score) {
-    el('selInfo').textContent = 'Select a note';
+    info.textContent = 'Select a note to inspect or edit';
     return;
   }
+
   const n = state.score.tab_notes[state.selIdx];
-  el('selInfo').textContent = `S${n.string_number} F${n.fret} · ${midiName(n.midi_pitch)} · ${tickToSec(state.score, n.tick).toFixed(2)}s`;
+  const name = midiName(n.midi_pitch);
+  const hz = midiToHz(n.midi_pitch, state.refA4);
+  const startSec = tickToSec(state.score, n.tick);
+  const endSec = tickToSec(state.score, n.tick + n.duration_ticks);
+  const durSec = Math.max(0, endSec - startSec);
+  const dispFret = n.fret - state.capo;
+
+  const primary = document.createElement('span');
+  primary.className = 'sel-info-primary';
+  primary.textContent = `${name} · MIDI ${n.midi_pitch} · ${hz.toFixed(1)} Hz`;
+  info.appendChild(primary);
+
+  const posText = document.createElement('span');
+  posText.textContent = ` · S${n.string_number} F${n.fret}`;
+  info.appendChild(posText);
+
+  if (state.capo > 0) {
+    const capoSpan = document.createElement('span');
+    if (dispFret < 0) {
+      capoSpan.className = 'sel-info-oob';
+      capoSpan.textContent = ` (capo ${dispFret}, below capo)`;
+    } else {
+      capoSpan.textContent = ` (capo F${dispFret})`;
+    }
+    info.appendChild(capoSpan);
+  }
+
+  const timeSpan = document.createElement('span');
+  timeSpan.textContent = ` · ${startSec.toFixed(2)}s · ${durSec.toFixed(2)}s`;
+  info.appendChild(timeSpan);
+
+  const bend = summarizeBend(resolveNoteBends(state.score, n));
+  if (bend) {
+    const bendSpan = document.createElement('span');
+    bendSpan.className = 'sel-info-bend';
+    const sign = bend.peakCents >= 0 ? '+' : '';
+    bendSpan.textContent = ` · bend ${sign}${Math.round(bend.peakCents)}c (${bend.label})`;
+    info.appendChild(bendSpan);
+  }
+
   el<HTMLInputElement>('edFret').value = String(n.fret);
+}
+
+function buildChordStrip(): void {
+  const wrap = el('chordStripWrap');
+  const strip = el('chordStrip');
+  clearEl(strip);
+  state.chordButtons = [];
+  state.activeChordIdx = -1;
+
+  const chords = state.score?.chords ?? [];
+  if (!chords.length || !state.score) {
+    wrap.classList.add('hidden');
+    return;
+  }
+
+  chords.forEach((ch) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chord-chip';
+    const startSec =
+      typeof ch.start_sec === 'number'
+        ? ch.start_sec
+        : typeof ch.tick === 'number'
+          ? tickToSec(state.score!, ch.tick)
+          : 0;
+    btn.dataset.startSec = String(startSec);
+    btn.dataset.endSec = String(typeof ch.end_sec === 'number' ? ch.end_sec : startSec + 1);
+    btn.setAttribute('aria-label', `Chord ${ch.symbol} at ${formatTime(startSec)}`);
+
+    const sym = document.createElement('span');
+    sym.textContent = ch.symbol || 'N/C';
+    const tm = document.createElement('span');
+    tm.className = 'chord-chip-time';
+    tm.textContent = formatTime(startSec);
+    btn.append(sym, tm);
+
+    btn.addEventListener('click', () => {
+      seekTo(startSec);
+    });
+    strip.appendChild(btn);
+    state.chordButtons.push(btn);
+  });
+  wrap.classList.remove('hidden');
+  updateActiveChord(audioEl.currentTime || 0);
+}
+
+function updateActiveChord(sec: number): void {
+  if (!state.chordButtons.length) return;
+  let found = -1;
+  for (let i = 0; i < state.chordButtons.length; i++) {
+    const btn = state.chordButtons[i];
+    const s = Number(btn.dataset.startSec) || 0;
+    const e = Number(btn.dataset.endSec) || s;
+    const nextStart =
+      i + 1 < state.chordButtons.length
+        ? Number(state.chordButtons[i + 1].dataset.startSec) || e
+        : Number.POSITIVE_INFINITY;
+    if (sec >= s && sec < Math.max(e, nextStart)) {
+      found = i;
+      break;
+    }
+  }
+  if (found === state.activeChordIdx) return;
+  if (state.activeChordIdx >= 0 && state.chordButtons[state.activeChordIdx]) {
+    state.chordButtons[state.activeChordIdx].classList.remove('is-active');
+  }
+  state.activeChordIdx = found;
+  if (found >= 0) {
+    const activeBtn = state.chordButtons[found];
+    activeBtn.classList.add('is-active');
+    const strip = el('chordStrip');
+    const left = activeBtn.offsetLeft - strip.clientWidth / 2 + activeBtn.offsetWidth / 2;
+    if (Math.abs(strip.scrollLeft - left) > 24 && !audioEl.paused) {
+      strip.scrollTo({ left: Math.max(0, left), behavior: 'smooth' });
+    }
+  }
 }
 
 function renderScore(): void {
   const host = el('vexScore');
   const wrap = el('scoreWrap');
   wrap.classList.toggle('hidden', state.scoreView === 'hidden');
-  if (!state.score || state.scoreView === 'hidden') return;
-  state.metrics = renderVexScore(host, state.score, state.scoreView, state.selIdx, (idx) => {
-    state.selIdx = idx;
-    updateSelectionUi();
-    renderScore();
-    if (state.score) seekTo(tickToSec(state.score, state.score.tab_notes[idx].tick));
-  });
+  if (!state.score || state.scoreView === 'hidden') {
+    el('capoWarn').classList.add('hidden');
+    return;
+  }
+  state.metrics = renderVexScore(
+    host,
+    state.score,
+    state.scoreView,
+    state.selIdx,
+    state.capo,
+    (idx) => {
+      state.selIdx = idx;
+      updateSelectionUi();
+      renderScore();
+      if (state.score) seekTo(tickToSec(state.score, state.score.tab_notes[idx].tick));
+    },
+  );
+  const capoWarn = el('capoWarn');
+  if (state.capo > 0 && state.metrics.outOfRangeCount > 0) {
+    const count = state.metrics.outOfRangeCount;
+    capoWarn.textContent = `${count} below capo`;
+    capoWarn.classList.remove('hidden');
+  } else {
+    capoWarn.classList.add('hidden');
+  }
   updatePlayhead(audioEl.currentTime || 0);
 }
 
 function updatePlayhead(sec: number): void {
+  updateActiveChord(sec);
   if (!state.score || state.scoreView === 'hidden') return;
   const tick = secToTick(state.score, sec);
   const m = Math.floor(tick / state.metrics.ticksPerMeasure);
   const localFrac = (tick % state.metrics.ticksPerMeasure) / state.metrics.ticksPerMeasure;
   const x = state.metrics.startX + (m + localFrac) * state.metrics.measureWidth;
   el('scorePlayhead').style.transform = `translateX(${Math.round(x)}px)`;
+  if (!audioEl.paused) {
+    const wrap = el('scoreWrap');
+    const visLeft = wrap.scrollLeft;
+    const visRight = visLeft + wrap.clientWidth;
+    if (x < visLeft + 40 || x > visRight - 80) {
+      wrap.scrollLeft = Math.max(0, x - Math.round(wrap.clientWidth * 0.25));
+    }
+  }
 }
 
 function setDirty(dirty: boolean, saved = false): void {
@@ -335,6 +871,22 @@ function nudgePitch(delta: number): void {
   renderScore();
 }
 
+function stepNote(dir: -1 | 1): void {
+  if (!state.score || !state.score.tab_notes.length) return;
+  const order = state.score.tab_notes
+    .map((note, idx) => ({ note, idx }))
+    .sort((a, b) => a.note.tick - b.note.tick || a.note.string_number - b.note.string_number);
+  const curPos = order.findIndex((o) => o.idx === state.selIdx);
+  const nextPos =
+    curPos < 0 ? (dir > 0 ? 0 : order.length - 1) : clamp(curPos + dir, 0, order.length - 1);
+  const nextIdx = order[nextPos].idx;
+  if (nextIdx === state.selIdx) return;
+  state.selIdx = nextIdx;
+  updateSelectionUi();
+  renderScore();
+  seekTo(tickToSec(state.score, state.score.tab_notes[nextIdx].tick));
+}
+
 function shiftString(dir: number): void {
   if (!state.score || state.selIdx < 0) return;
   const n = state.score.tab_notes[state.selIdx];
@@ -362,7 +914,9 @@ function seekTo(sec: number): void {
   }
   el('timeCur').textContent = formatTime(clamped);
   if (state.durationSec > 0) {
-    el<HTMLInputElement>('scrubber').value = String(Math.round((clamped / state.durationSec) * 1000));
+    const frac = clamp(clamped / state.durationSec, 0, 1);
+    el<HTMLInputElement>('scrubber').value = String(Math.round(frac * 1000));
+    el('scrubFill').style.transform = `scaleX(${frac.toFixed(4)})`;
   }
   updatePlayhead(clamped);
   void fetchSnapshot(clamped);
@@ -418,7 +972,15 @@ async function fetchScore(): Promise<void> {
   state.undoStack = [];
   state.redoStack = [];
   setDirty(false);
-  el('scoreTitle').textContent = `${res.data.title || 'Score'} (${res.data.tuning_name || 'Standard'})`;
+  el('scoreTitle').textContent = `${res.data.title || 'Score'} · ${res.data.tuning_name || 'Standard'}`;
+  const fb = el('fallbackBadge');
+  if (res.data.fallback_note?.trim()) {
+    fb.textContent = res.data.fallback_note.trim();
+    fb.classList.remove('hidden');
+  } else {
+    fb.classList.add('hidden');
+  }
+  buildChordStrip();
   updateSelectionUi();
   renderScore();
 }
@@ -428,14 +990,22 @@ async function applyStatus(st: ServerStatus): Promise<void> {
   state.sessionRev = st.session_rev;
   state.durationSec = st.duration_sec;
   state.bpm = st.bpm;
-  el('trackTitle').textContent = st.track_title;
+  const titleEl = el('trackTitle');
+  titleEl.textContent = st.track_title;
+  titleEl.title = st.track_title;
   el('timeTot').textContent = formatTime(st.duration_sec);
   el('bpm').textContent = st.bpm.toFixed(1);
   el<HTMLSelectElement>('selInstrument').value = st.instrument;
   el<HTMLSelectElement>('selSeparator').value = st.separator;
   el<HTMLSelectElement>('selTranscriber').value = st.transcriber;
   el('statusFoot').textContent = `${st.sample_rate} Hz · rev ${st.session_rev}`;
+  updateToolStatus(st);
   if (changed) {
+    state.wfHasData = false;
+    state.oscHasData = false;
+    el('wfEmpty').classList.remove('hidden');
+    el('oscEmpty').classList.remove('hidden');
+    clearWaterfall();
     audioEl.src = `/api/audio?stem=${encodeURIComponent(state.stem)}&g=${state.sessionRev}`;
     audioEl.load();
     await Promise.all([fetchScore(), fetchSnapshot(0)]);
@@ -458,6 +1028,8 @@ async function saveScore(resolveTab: boolean): Promise<void> {
   }
   state.score = res.data;
   setDirty(false, true);
+  buildChordStrip();
+  updateSelectionUi();
   renderScore();
   setNotice(resolveTab ? 'Auto-fret voicing saved.' : 'Changes saved.', 'ok');
 }
@@ -469,29 +1041,50 @@ function stopLive(): void {
   void state.liveCtx?.close();
   state.liveStream = null;
   state.liveCtx = null;
-  el('btnMic').textContent = 'Live mic';
-  el('btnTabAudio').textContent = 'Tab audio';
+  state.liveMode = null;
+  const micBtn = el('btnMic');
+  const tabBtn = el('btnTabAudio');
+  micBtn.textContent = 'Live Mic';
+  micBtn.classList.remove('is-active');
+  tabBtn.textContent = 'Tab Audio';
+  tabBtn.classList.remove('is-active');
   el('modeBadge').textContent = 'Track';
 }
 
 async function startLive(mode: 'mic' | 'tab'): Promise<void> {
-  const already = Boolean(state.liveCtx);
+  const sameMode = state.liveMode === mode;
   stopLive();
-  if (already) return;
+  if (sameMode) return;
   try {
     const stream =
       mode === 'mic'
         ? await navigator.mediaDevices.getUserMedia({ audio: true })
         : await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-    if (mode === 'tab') stream.getVideoTracks().forEach((t) => t.stop());
+    if (mode === 'tab') {
+      stream.getVideoTracks().forEach((t) => t.stop());
+      if (!stream.getAudioTracks().length) {
+        setNotice(
+          'No tab audio track shared. Select a browser tab and enable "Share tab audio".',
+          'warn',
+        );
+        return;
+      }
+    }
+    const audioTrack = stream.getAudioTracks()[0];
+    if (audioTrack) {
+      audioTrack.addEventListener('ended', stopLive, { once: true });
+    }
     const ctx = new AudioContext();
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 2048;
     ctx.createMediaStreamSource(stream).connect(analyser);
     state.liveStream = stream;
     state.liveCtx = ctx;
-    el('modeBadge').textContent = mode === 'mic' ? 'Live mic' : 'Tab audio';
-    el(mode === 'mic' ? 'btnMic' : 'btnTabAudio').textContent = 'Stop';
+    state.liveMode = mode;
+    el('modeBadge').textContent = mode === 'mic' ? 'Live Mic' : 'Tab Audio';
+    const activeBtn = el(mode === 'mic' ? 'btnMic' : 'btnTabAudio');
+    activeBtn.textContent = mode === 'mic' ? 'Stop Mic' : 'Stop Tab';
+    activeBtn.classList.add('is-active');
     const td = new Float32Array(2048);
     const fd = new Float32Array(analyser.frequencyBinCount);
     const tick = () => {
@@ -504,8 +1097,14 @@ async function startLive(mode: 'mic' | 'tab'): Promise<void> {
         const k = Math.min(fd.length - 1, Math.max(1, Math.round(hz / (ctx.sampleRate / 2048))));
         bands.push(Math.max(-96, fd[k]));
       }
+      let sumSq = 0;
+      for (let i = 0; i < td.length; i++) sumSq += td[i] * td[i];
+      const rms = Math.sqrt(sumSq / td.length);
+      const db = rms > 1e-6 ? Math.max(-96, 20 * Math.log10(rms)) : -96;
+      el('lvlDb').textContent = `${db.toFixed(1)} dB`;
+      el('lvlBar').style.transform = `scaleX(${clamp((db + 60) / 60, 0, 1).toFixed(3)})`;
       drawWaterfall(bands);
-      const peaks = Array.from({ length: 96 }, (_, i) => td[Math.floor((i * td.length) / 96)]);
+      const peaks = Array.from({ length: 120 }, (_, i) => td[Math.floor((i * td.length) / 120)]);
       drawWaveform(peaks);
       state.liveRaf = requestAnimationFrame(tick);
     };
@@ -562,18 +1161,21 @@ async function uploadBlob(blob: Blob, filename: string): Promise<void> {
     setNotice(res.error || `Upload failed (HTTP ${res.status}).`, 'err');
     return;
   }
+  clearSourceCard();
   await applyStatus(res.data);
   setNotice(`Loaded ${filename}.`, 'ok');
 }
 
 async function toggleRecord(): Promise<void> {
+  const btn = el('btnRecord');
+  const label = el('btnRecordLabel');
   if (state.recActive) {
     state.recActive = false;
     if (state.recTimerId) clearInterval(state.recTimerId);
-    if (state.recRaf) cancelAnimationFrame(state.recRaf);
     state.recStream?.getTracks().forEach((t) => t.stop());
     await state.recCtx?.close();
-    el('btnRecord').textContent = 'Record clip';
+    btn.classList.remove('is-recording');
+    label.textContent = 'Record Clip';
     el('recTimer').classList.add('hidden');
     if (state.recTotal > state.recSr * 0.1) {
       const blob = encodeWavPcm16(state.recChunks, state.recTotal, state.recSr);
@@ -603,7 +1205,8 @@ async function toggleRecord(): Promise<void> {
     };
     src.connect(proc);
     proc.connect(ctx.destination);
-    el('btnRecord').textContent = 'Stop and analyze';
+    btn.classList.add('is-recording');
+    label.textContent = 'Stop & Analyze';
     el('recTimer').classList.remove('hidden');
     state.recTimerId = window.setInterval(() => {
       el('recTimer').textContent = formatTime((performance.now() - state.recStartMs) / 1000);
@@ -617,7 +1220,8 @@ function stopEdited(): void {
   for (const id of state.synthTimers) clearTimeout(id);
   state.synthTimers = [];
   state.editedPlaying = false;
-  el('edPlayEdited').textContent = 'Play edited';
+  el('edPlayEdited').textContent = 'Play Edited';
+  el('edPlayEdited').classList.remove('is-active');
 }
 
 function playEdited(): void {
@@ -631,7 +1235,8 @@ function playEdited(): void {
   const base = ctx.currentTime + 0.05;
   const startSec = audioEl.currentTime || 0;
   state.editedPlaying = true;
-  el('edPlayEdited').textContent = 'Stop edited';
+  el('edPlayEdited').textContent = 'Stop Edited';
+  el('edPlayEdited').classList.add('is-active');
   const sorted = state.score.tab_notes.slice().sort((a, b) => a.tick - b.tick);
   let maxEnd = 0;
   for (const n of sorted) {
@@ -643,7 +1248,7 @@ function playEdited(): void {
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = 'triangle';
-    osc.frequency.value = 440 * Math.pow(2, (n.midi_pitch - 69) / 12);
+    osc.frequency.value = midiToHz(n.midi_pitch, state.refA4);
     g.gain.setValueAtTime(0.0001, base + rel);
     g.gain.linearRampToValueAtTime(clamp(n.velocity * 0.25, 0.05, 0.28), base + rel + 0.01);
     g.gain.exponentialRampToValueAtTime(0.0001, base + rel + dur);
@@ -671,8 +1276,10 @@ function startTransport(): void {
         t = state.loopA;
       }
       el('timeCur').textContent = formatTime(t);
-      if (state.durationSec > 0) {
-        el<HTMLInputElement>('scrubber').value = String(Math.round(clamp(t / state.durationSec, 0, 1) * 1000));
+      if (state.durationSec > 0 && !state.isScrubbing) {
+        const frac = clamp(t / state.durationSec, 0, 1);
+        el<HTMLInputElement>('scrubber').value = String(Math.round(frac * 1000));
+        el('scrubFill').style.transform = `scaleX(${frac.toFixed(4)})`;
       }
       updatePlayhead(t);
       void fetchSnapshot(t);
@@ -687,14 +1294,57 @@ function updateLoop(): void {
   if (state.loopA !== null) parts.push(`A ${formatTime(state.loopA)}`);
   if (state.loopB !== null) parts.push(`B ${formatTime(state.loopB)}`);
   el('loopInfo').textContent = parts.join(' – ');
+  el('btnLoopToggle').classList.toggle('is-active', state.loopOn);
   const band = el('loopBand');
-  if (state.durationSec > 0 && state.loopA !== null && state.loopB !== null && state.loopB > state.loopA) {
+  if (
+    state.durationSec > 0 &&
+    state.loopA !== null &&
+    state.loopB !== null &&
+    state.loopB > state.loopA
+  ) {
     band.style.left = `${(state.loopA / state.durationSec) * 100}%`;
     band.style.width = `${((state.loopB - state.loopA) / state.durationSec) * 100}%`;
     band.classList.remove('hidden');
   } else {
     band.classList.add('hidden');
   }
+}
+
+function bindDragAndDrop(): void {
+  const host = el('dropHost');
+  const overlay = el('dropOverlay');
+  let depth = 0;
+
+  window.addEventListener('dragenter', (ev) => {
+    if (!ev.dataTransfer?.types.includes('Files')) return;
+    depth += 1;
+    host.classList.add('is-dragover');
+    overlay.classList.remove('hidden');
+  });
+  window.addEventListener('dragover', (ev) => {
+    if (!ev.dataTransfer?.types.includes('Files')) return;
+    ev.preventDefault();
+  });
+  window.addEventListener('dragleave', () => {
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) {
+      host.classList.remove('is-dragover');
+      overlay.classList.add('hidden');
+    }
+  });
+  window.addEventListener('drop', (ev) => {
+    depth = 0;
+    host.classList.remove('is-dragover');
+    overlay.classList.add('hidden');
+    const file = ev.dataTransfer?.files?.[0];
+    if (!file) return;
+    ev.preventDefault();
+    if (!ALLOWED_EXT_RE.test(file.name)) {
+      setNotice('Unsupported file format. Drop WAV, MP3, FLAC, OGG, Opus, M4A, or WebM.', 'warn');
+      return;
+    }
+    void uploadBlob(file, file.name);
+  });
 }
 
 function bindEvents(): void {
@@ -707,72 +1357,98 @@ function bindEvents(): void {
   el('btnRecord').addEventListener('click', () => void toggleRecord());
   el('btnMic').addEventListener('click', () => void startLive('mic'));
   el('btnTabAudio').addEventListener('click', () => void startLive('tab'));
-  el('btnReanalyze').addEventListener('click', async () => {
+
+  const btnReanalyze = el<HTMLButtonElement>('btnReanalyze');
+  btnReanalyze.addEventListener('click', async () => {
+    btnReanalyze.disabled = true;
+    btnReanalyze.textContent = 'Analyzing…';
     setNotice('Re-analyzing track…', 'info');
-    const res = await apiFetch<ServerStatus>('/api/reanalyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        instrument: el<HTMLSelectElement>('selInstrument').value,
-        separator: el<HTMLSelectElement>('selSeparator').value,
-        transcriber: el<HTMLSelectElement>('selTranscriber').value,
-      }),
-    });
-    if (res.ok && res.data) {
-      await applyStatus(res.data);
-      setNotice('Analysis updated.', 'ok');
-    } else {
-      setNotice(res.error || 'Re-analysis failed.', 'err');
+    try {
+      const res = await apiFetch<ServerStatus>('/api/reanalyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          instrument: el<HTMLSelectElement>('selInstrument').value,
+          separator: el<HTMLSelectElement>('selSeparator').value,
+          transcriber: el<HTMLSelectElement>('selTranscriber').value,
+        }),
+      });
+      if (res.ok && res.data) {
+        await applyStatus(res.data);
+        setNotice('Analysis updated.', 'ok');
+      } else {
+        setNotice(res.error || 'Re-analysis failed.', 'err');
+      }
+    } finally {
+      btnReanalyze.disabled = false;
+      btnReanalyze.textContent = 'Analyze';
     }
   });
 
+  const btnUrlGo = el<HTMLButtonElement>('btnUrlGo');
   el<HTMLFormElement>('urlForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const input = el<HTMLInputElement>('urlInput').value.trim();
-    if (!input) return;
-    setNotice('Checking source…', 'info');
-    const res = await apiFetch<{
-      kind?: string;
-      message?: string;
-      official_url?: string;
-      search_links?: Array<{ label: string; url: string }>;
-      session_rev?: number;
-      track_title?: string;
-      duration_sec?: number;
-      sample_rate?: number;
-      bpm?: number;
-      instrument?: string;
-      separator?: string;
-      transcriber?: string;
-    }>('/api/import-url', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        input,
-        confirm_rights: el<HTMLInputElement>('chkRights').checked,
-        instrument: el<HTMLSelectElement>('selInstrument').value,
-        separator: el<HTMLSelectElement>('selSeparator').value,
-        transcriber: el<HTMLSelectElement>('selTranscriber').value,
-      }),
-    });
-    const d = res.data;
-    if (res.ok && d && typeof d.session_rev === 'number') {
-      await applyStatus(d as ServerStatus);
-      setNotice(`Imported ${d.track_title ?? 'track'}.`, 'ok');
+    if (!input) {
+      el<HTMLInputElement>('urlInput').focus();
+      setNotice('Paste a song link or type a track title to import or search.', 'warn');
       return;
     }
-    const links: Array<{ label: string; url: string }> = [];
-    if (d?.official_url) links.push({ label: 'Open link', url: d.official_url });
-    if (d?.search_links) links.push(...d.search_links);
-    setNotice(d?.message || res.error || 'Source unavailable.', res.ok ? 'info' : 'warn', links);
+    btnUrlGo.disabled = true;
+    btnUrlGo.textContent = 'Importing…';
+    clearSourceCard();
+    setNotice('Checking source…', 'info');
+    try {
+      const res = await apiFetch<ImportUrlResponse>('/api/import-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          input,
+          confirm_rights: el<HTMLInputElement>('chkRights').checked,
+          instrument: el<HTMLSelectElement>('selInstrument').value,
+          separator: el<HTMLSelectElement>('selSeparator').value,
+          transcriber: el<HTMLSelectElement>('selTranscriber').value,
+        }),
+      });
+      const d = res.data;
+      if (res.ok && d && typeof d.session_rev === 'number') {
+        await applyStatus(d as ServerStatus);
+        setNotice(`Imported ${d.track_title ?? 'track'}.`, 'ok');
+        return;
+      }
+      if (d?.provider === 'spotify') {
+        el('statusNotice').classList.add('hidden');
+        renderSpotifyCard(d);
+        return;
+      }
+      const links: ImportUrlLink[] = [];
+      if (d?.official_url) links.push({ label: 'Open Link', url: d.official_url });
+      if (d?.youtube_search_url) links.push({ label: 'Find on YouTube', url: d.youtube_search_url });
+      if (d?.search_links) links.push(...d.search_links);
+      const captureAction =
+        d?.supports_live_tab_capture || d?.code === 'ytdlp_disabled' || d?.code === 'ytdlp_missing'
+          ? { label: 'Capture Tab Audio', onClick: () => void startLive('tab') }
+          : undefined;
+      setNotice(
+        d?.message || d?.error || res.error || 'Source unavailable.',
+        res.ok ? 'info' : 'warn',
+        links,
+        captureAction,
+      );
+    } finally {
+      btnUrlGo.disabled = false;
+      btnUrlGo.textContent = 'Import';
+    }
   });
 
   el('btnPlay').addEventListener('click', () => {
     if (audioEl.paused) void audioEl.play();
     else audioEl.pause();
   });
-  audioEl.addEventListener('play', () => { el('btnPlay').textContent = 'Pause'; });
-  audioEl.addEventListener('pause', () => { el('btnPlay').textContent = 'Play'; });
+  audioEl.addEventListener('play', () => setPlayButtonState(true));
+  audioEl.addEventListener('pause', () => setPlayButtonState(false));
+  audioEl.addEventListener('ended', () => setPlayButtonState(false));
+
   el('btnRestart').addEventListener('click', () => {
     seekTo(state.loopOn && state.loopA !== null ? state.loopA : 0);
     void audioEl.play();
@@ -780,21 +1456,45 @@ function bindEvents(): void {
   el<HTMLSelectElement>('selSpeed').addEventListener('change', (ev) => {
     audioEl.playbackRate = parseFloat((ev.target as HTMLSelectElement).value) || 1;
   });
-  el<HTMLInputElement>('scrubber').addEventListener('change', (ev) => {
+
+  const scrubber = el<HTMLInputElement>('scrubber');
+  scrubber.addEventListener('pointerdown', () => {
+    state.isScrubbing = true;
+  });
+  scrubber.addEventListener('input', (ev) => {
+    state.isScrubbing = true;
+    if (state.durationSec > 0) {
+      const frac = clamp(parseFloat((ev.target as HTMLInputElement).value) / 1000, 0, 1);
+      el('scrubFill').style.transform = `scaleX(${frac.toFixed(4)})`;
+      el('timeCur').textContent = formatTime(frac * state.durationSec);
+    }
+  });
+  scrubber.addEventListener('change', (ev) => {
+    state.isScrubbing = false;
     if (state.durationSec > 0) {
       seekTo((parseFloat((ev.target as HTMLInputElement).value) / 1000) * state.durationSec);
     }
   });
+  window.addEventListener('pointerup', () => {
+    state.isScrubbing = false;
+  });
+
   document.querySelectorAll('#stemSwitcher button').forEach((b) => {
     b.addEventListener('click', () => switchStem((b as HTMLButtonElement).dataset.stem || 'mix'));
   });
-  el('btnLoopA').addEventListener('click', () => { state.loopA = audioEl.currentTime || 0; updateLoop(); });
+  el('btnLoopA').addEventListener('click', () => {
+    state.loopA = audioEl.currentTime || 0;
+    updateLoop();
+  });
   el('btnLoopB').addEventListener('click', () => {
     state.loopB = audioEl.currentTime || 0;
     if (state.loopA !== null && state.loopB > state.loopA) state.loopOn = true;
     updateLoop();
   });
-  el('btnLoopToggle').addEventListener('click', () => { state.loopOn = !state.loopOn; updateLoop(); });
+  el('btnLoopToggle').addEventListener('click', () => {
+    state.loopOn = !state.loopOn;
+    updateLoop();
+  });
   el('btnLoopClear').addEventListener('click', () => {
     state.loopA = null;
     state.loopB = null;
@@ -805,9 +1505,17 @@ function bindEvents(): void {
   document.querySelectorAll('#viewSwitcher button').forEach((b) => {
     b.addEventListener('click', () => {
       state.scoreView = ((b as HTMLButtonElement).dataset.view || 'both') as ScoreViewMode;
-      document.querySelectorAll('#viewSwitcher button').forEach((x) => x.classList.toggle('is-active', x === b));
+      document
+        .querySelectorAll('#viewSwitcher button')
+        .forEach((x) => x.classList.toggle('is-active', x === b));
       renderScore();
     });
+  });
+
+  el<HTMLSelectElement>('selCapo').addEventListener('change', (ev) => {
+    state.capo = clamp(Math.round(Number((ev.target as HTMLSelectElement).value) || 0), 0, 12);
+    updateSelectionUi();
+    renderScore();
   });
 
   el('edOctDown').addEventListener('click', () => nudgePitch(-12));
@@ -819,7 +1527,11 @@ function bindEvents(): void {
   el<HTMLInputElement>('edFret').addEventListener('change', (ev) => {
     if (!state.score || state.selIdx < 0) return;
     const n = state.score.tab_notes[state.selIdx];
-    const f = clamp(Math.round(Number((ev.target as HTMLInputElement).value) || 0), 0, state.score.max_fret);
+    const f = clamp(
+      Math.round(Number((ev.target as HTMLInputElement).value) || 0),
+      0,
+      state.score.max_fret,
+    );
     pushUndo();
     n.fret = f;
     n.midi_pitch = state.score.open_midi[n.string_number - 1] + f;
@@ -830,8 +1542,12 @@ function bindEvents(): void {
   el('edStartMinus').addEventListener('click', () => {
     if (!state.score || state.selIdx < 0) return;
     pushUndo();
-    state.score.tab_notes[state.selIdx].tick = Math.max(0, state.score.tab_notes[state.selIdx].tick - 1);
+    state.score.tab_notes[state.selIdx].tick = Math.max(
+      0,
+      state.score.tab_notes[state.selIdx].tick - 1,
+    );
     setDirty(true);
+    updateSelectionUi();
     renderScore();
   });
   el('edStartPlus').addEventListener('click', () => {
@@ -839,13 +1555,18 @@ function bindEvents(): void {
     pushUndo();
     state.score.tab_notes[state.selIdx].tick += 1;
     setDirty(true);
+    updateSelectionUi();
     renderScore();
   });
   el('edDurMinus').addEventListener('click', () => {
     if (!state.score || state.selIdx < 0) return;
     pushUndo();
-    state.score.tab_notes[state.selIdx].duration_ticks = Math.max(1, state.score.tab_notes[state.selIdx].duration_ticks - 1);
+    state.score.tab_notes[state.selIdx].duration_ticks = Math.max(
+      1,
+      state.score.tab_notes[state.selIdx].duration_ticks - 1,
+    );
     setDirty(true);
+    updateSelectionUi();
     renderScore();
   });
   el('edDurPlus').addEventListener('click', () => {
@@ -853,13 +1574,16 @@ function bindEvents(): void {
     pushUndo();
     state.score.tab_notes[state.selIdx].duration_ticks += 1;
     setDirty(true);
+    updateSelectionUi();
     renderScore();
   });
   el('edAdd').addEventListener('click', () => {
     if (!state.score) return;
     const tick = secToTick(state.score, audioEl.currentTime || 0);
     const sNum = Math.min(3, state.score.open_midi.length);
-    const dup = state.score.tab_notes.findIndex((n) => n.tick === tick && n.string_number === sNum);
+    const dup = state.score.tab_notes.findIndex(
+      (n) => n.tick === tick && n.string_number === sNum,
+    );
     if (dup >= 0) {
       state.selIdx = dup;
       updateSelectionUi();
@@ -893,6 +1617,7 @@ function bindEvents(): void {
     if (!state.score || !state.undoStack.length) return;
     state.redoStack.push(cloneTabs(state.score.tab_notes));
     state.score.tab_notes = state.undoStack.pop()!;
+    state.selIdx = Math.min(state.selIdx, state.score.tab_notes.length - 1);
     setDirty(true);
     updateSelectionUi();
     renderScore();
@@ -901,6 +1626,7 @@ function bindEvents(): void {
     if (!state.score || !state.redoStack.length) return;
     state.undoStack.push(cloneTabs(state.score.tab_notes));
     state.score.tab_notes = state.redoStack.pop()!;
+    state.selIdx = Math.min(state.selIdx, state.score.tab_notes.length - 1);
     setDirty(true);
     updateSelectionUi();
     renderScore();
@@ -910,11 +1636,21 @@ function bindEvents(): void {
   el('edPlayEdited').addEventListener('click', playEdited);
 
   window.addEventListener('keydown', (ev) => {
-    const tag = (ev.target as HTMLElement | null)?.tagName;
+    const target = ev.target as HTMLElement | null;
+    const tag = target?.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    const onInteractive = tag === 'BUTTON' || tag === 'A' || target?.getAttribute('role') === 'button';
+
     if (ev.code === 'Space') {
+      if (onInteractive) return;
       ev.preventDefault();
       el('btnPlay').click();
+    } else if (ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      stepNote(-1);
+    } else if (ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      stepNote(1);
     } else if (ev.key === 'ArrowUp') {
       ev.preventDefault();
       nudgePitch(ev.shiftKey ? 12 : 1);
@@ -927,9 +1663,11 @@ function bindEvents(): void {
       el('btnLoopB').click();
     } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
       ev.preventDefault();
-      el('edUndo').click();
+      if (ev.shiftKey) el('edRedo').click();
+      else el('edUndo').click();
     } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
-      el('edDel').click();
+      const isNoteHit = Boolean(target?.classList?.contains('vf-note-hit'));
+      if (!onInteractive || isNoteHit) el('edDel').click();
     }
   });
 
@@ -939,16 +1677,25 @@ function bindEvents(): void {
       ev.returnValue = '';
     }
   });
+
+  bindDragAndDrop();
 }
 
 async function boot(): Promise<void> {
   buildStemList();
+  cacheMeterWidths();
+  clearWaterfall();
+  drawWaveform(undefined);
+  setupResizeObservers();
   bindEvents();
   startTransport();
   await document.fonts.ready;
   const res = await apiFetch<ServerStatus>('/api/status');
   if (res.ok && res.data) await applyStatus(res.data);
-  else setNotice('Could not reach local Overtone server.', 'err');
+  else {
+    updateToolStatus(undefined);
+    setNotice('Could not reach local Overtone server.', 'err');
+  }
 }
 
 void boot();

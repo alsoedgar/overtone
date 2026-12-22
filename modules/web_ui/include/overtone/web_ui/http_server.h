@@ -36,6 +36,9 @@ struct WebServerConfig {
   std::string ffmpeg_path = "ffmpeg";
   bool allow_ytdlp = false;
   std::string ytdlp_path = "yt-dlp";
+  bool allow_direct_url = true;
+  bool enable_spotify_oembed = true;
+  std::string curl_path = "curl";
   std::string default_unet_model;
   std::string default_cnn_model;
   std::uint64_t max_upload_bytes = 64ULL * 1024ULL * 1024ULL;
@@ -96,6 +99,15 @@ class WebServer {
   void HandleReanalyze(SocketHandle client, const HttpRequest& req);
   void HandleNotesEdit(SocketHandle client, const HttpRequest& req);
   void HandleImportUrl(SocketHandle client, const HttpRequest& req);
+  void HandleDirectAudioImport(SocketHandle client, const HttpRequest& req,
+                               const std::string& url, const std::string& host,
+                               const std::string& ext,
+                               const std::string& instrument,
+                               const std::string& sep, const std::string& tr);
+  void FinalizeImportedAudio(SocketHandle client, const std::string& path,
+                             const std::string& title,
+                             const std::string& instrument,
+                             const std::string& sep, const std::string& tr);
 
   std::shared_ptr<overtone::analysis::LiveAnalyzer> GetActiveAnalyzer(
       std::uint64_t* out_rev = nullptr);

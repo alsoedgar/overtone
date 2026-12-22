@@ -1,6 +1,8 @@
 #include "overtone/web_ui/http_server.h"
 
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -105,6 +107,227 @@ OVT_TEST(JsonParserAndUrlGuardHardening) {
   OVT_EXPECT_TRUE(sp.kind == overtone::web_ui::UrlKind::kSpotifyResource);
 }
 
+OVT_TEST(MultiProviderClassificationAndSsrfGuards) {
+  using overtone::web_ui::ClassifySongInput;
+  using overtone::web_ui::IsBlockedHostLiteral;
+  using overtone::web_ui::IsSafePublicHttpUrl;
+  using overtone::web_ui::UrlKind;
+
+  // SoundCloud.
+  const auto sc = ClassifySongInput(
+      "https://m.soundcloud.com/artist-one/cool-track?utm_source=web");
+  OVT_EXPECT_TRUE(sc.kind == UrlKind::kSoundCloudResource);
+  OVT_EXPECT_EQ(sc.provider, std::string("soundcloud"));
+  OVT_EXPECT_EQ(sc.canonical_url,
+                std::string("https://soundcloud.com/artist-one/cool-track"));
+  const auto sc_set = ClassifySongInput(
+      "https://soundcloud.com/artist-one/sets/live-ep");
+  OVT_EXPECT_TRUE(sc_set.kind == UrlKind::kSoundCloudResource);
+  const auto sc_short = ClassifySongInput("https://on.soundcloud.com/AbCd12");
+  OVT_EXPECT_TRUE(sc_short.kind == UrlKind::kSoundCloudResource);
+  OVT_EXPECT_TRUE(
+      ClassifySongInput("https://soundcloud.com/discover").kind ==
+      UrlKind::kUnsupported);
+
+  // Bandcamp.
+  const auto bc_track = ClassifySongInput(
+      "https://indie-band.bandcamp.com/track/riff-one?from=search");
+  OVT_EXPECT_TRUE(bc_track.kind == UrlKind::kBandcampResource);
+  OVT_EXPECT_EQ(bc_track.provider, std::string("bandcamp"));
+  OVT_EXPECT_EQ(bc_track.canonical_url,
+                std::string("https://indie-band.bandcamp.com/track/riff-one"));
+  OVT_EXPECT_TRUE(
+      ClassifySongInput("https://indie-band.bandcamp.com/album/demo").kind ==
+      UrlKind::kBandcampResource);
+  OVT_EXPECT_TRUE(
+      ClassifySongInput("https://www.bandcamp.com/track/riff").kind ==
+      UrlKind::kUnsupported);
+  OVT_EXPECT_TRUE(
+      ClassifySongInput("https://bandcamp.com/track/riff").kind ==
+      UrlKind::kUnsupported);
+
+  // Vimeo.
+  const auto vm = ClassifySongInput("https://vimeo.com/123456789/");
+  OVT_EXPECT_TRUE(vm.kind == UrlKind::kVimeoVideo);
+  OVT_EXPECT_EQ(vm.provider, std::string("vimeo"));
+  OVT_EXPECT_EQ(vm.canonical_url, std::string("https://vimeo.com/123456789"));
+  const auto vm_player =
+      ClassifySongInput("https://player.vimeo.com/video/98765?h=abc");
+  OVT_EXPECT_TRUE(vm_player.kind == UrlKind::kVimeoVideo);
+  OVT_EXPECT_EQ(vm_player.canonical_url,
+                std::string("https://vimeo.com/98765"));
+  OVT_EXPECT_TRUE(
+      ClassifySongInput("https://vimeo.com/channels/staffpicks").kind ==
+      UrlKind::kUnsupported);
+
+  // Direct public audio URLs (extension checked with query string stripped).
+  const std::vector<std::string> valid_direct = {
+      "https://cdn.example.com/a.wav",
+      "http://cdn.example.com/a.mp3?token=abc#t=5",
+      "https://cdn.example.com/a.FLAC",
+      "https://cdn.example.com/a.ogg",
+      "https://cdn.example.com/a.opus",
+      "https://cdn.example.com/a.m4a",
+      "https://cdn.example.com/a.webm?sig=xyz",
+      "http://93.184.216.34/sample.mp3",
+  };
+  for (const auto& u : valid_direct) {
+    const auto res = ClassifySongInput(u);
+    OVT_EXPECT_TRUE(res.kind == UrlKind::kDirectAudioUrl);
+    OVT_EXPECT_EQ(res.provider, std::string("direct"));
+    OVT_EXPECT_TRUE(IsSafePublicHttpUrl(res.canonical_url));
+  }
+  OVT_EXPECT_TRUE(
+      ClassifySongInput("https://cdn.example.com/a.mp4").kind ==
+      UrlKind::kUnsupported);
+  OVT_EXPECT_TRUE(
+      ClassifySongInput("https://cdn.example.com/a.wav.html").kind ==
+      UrlKind::kUnsupported);
+  OVT_EXPECT_TRUE(
+      ClassifySongInput("http://soundcloud.com/artist-one/cool-track").kind ==
+      UrlKind::kUnsupported);
+
+  // SSRF host and scheme rejections.
+  const std::vector<std::string> blocked_urls = {
+      "http://localhost/a.wav",
+      "https://sub.localhost/a.mp3",
+      "http://127.0.0.1/a.wav",
+      "http://10.0.0.1/a.mp3",
+      "http://169.254.169.254/a.wav",
+      "http://192.168.1.5/a.flac",
+      "http://172.16.0.1/a.ogg",
+      "http://0.0.0.0/a.wav",
+      "http://224.0.0.1/a.wav",
+      "http://100.64.0.1/a.wav",
+      "http://[::1]/a.wav",
+      "http://[fc00::1]/a.wav",
+      "http://[fe80::1]/a.wav",
+      "http://[::]/a.wav",
+      "http://[::ffff:127.0.0.1]/a.wav",
+      "http://user:pass@example.com/a.mp3",
+      "http://2130706433/a.wav",
+      "http://0x7f000001/a.wav",
+      "http://0177.0.0.1/a.wav",
+      "http://127.1/a.wav",
+      "http://example.com:8080/a.wav",
+      "ftp://example.com/a.wav",
+      "file:///tmp/a.wav",
+      "javascript:alert(1)",
+  };
+  for (const auto& u : blocked_urls) {
+    OVT_EXPECT_TRUE(ClassifySongInput(u).kind == UrlKind::kUnsupported);
+    OVT_EXPECT_TRUE(!IsSafePublicHttpUrl(u));
+  }
+  OVT_EXPECT_TRUE(IsBlockedHostLiteral("localhost"));
+  OVT_EXPECT_TRUE(IsBlockedHostLiteral("2130706433"));
+  OVT_EXPECT_TRUE(IsBlockedHostLiteral("[::1]"));
+  OVT_EXPECT_TRUE(!IsBlockedHostLiteral("cdn.example.com"));
+}
+
+OVT_TEST(WebServerServesStaticDistMimeCacheAndTraversalGuards) {
+  namespace fs = std::filesystem;
+  struct DirGuard {
+    fs::path dir;
+    ~DirGuard() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  };
+  const fs::path base = fs::temp_directory_path() / "ovt_web_ui_static_test";
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  DirGuard guard{base};
+  const fs::path dist = base / "dist";
+  fs::create_directories(dist / "assets", ec);
+  OVT_EXPECT_TRUE(!ec);
+
+  auto write_file = [](const fs::path& p, const std::string& data) {
+    std::ofstream out(p, std::ios::binary);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+  };
+  write_file(base / "secret.txt", "TOP_SECRET");
+  write_file(dist / "index.html", "<!doctype html><title>Static</title>");
+  write_file(dist / "assets" / "app-abc123.css", "body{color:#fff}");
+  write_file(dist / "assets" / "app-abc123.mjs", "export const ok = 1;");
+  write_file(dist / "assets" / "icon.webp", "RIFFWEBP");
+  write_file(dist / "assets" / "app.js.map", "{\"version\":3}");
+
+  const auto audio = overtone::core::SynthNotes(
+      {{0.0, 0.5, 60, 0.3f, 3}}, 16000, 0.5);
+  overtone::analysis::LiveAnalyzerConfig acfg;
+  acfg.track_title = "Static Test";
+  auto analyzer = std::make_shared<overtone::analysis::LiveAnalyzer>(audio, acfg);
+
+  overtone::web_ui::WebServerConfig wcfg;
+  wcfg.host = "127.0.0.1";
+  wcfg.port = 0;
+  wcfg.web_dist_dir = dist.string();
+  wcfg.enable_spotify_oembed = false;
+  overtone::web_ui::WebServer server(analyzer, wcfg);
+  std::string err;
+  OVT_EXPECT_TRUE(server.Start(&err));
+  const std::uint16_t port = server.bound_port();
+
+  const std::string idx = SendGet(port, "/");
+  OVT_EXPECT_TRUE(idx.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      idx.find("Content-Type: text/html; charset=utf-8") != std::string::npos);
+  OVT_EXPECT_TRUE(idx.find("Cache-Control: no-cache") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      idx.find("style-src 'self' 'unsafe-inline'") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      idx.find("font-src 'self' data:") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      idx.find("https://i.scdn.co") != std::string::npos);
+  OVT_EXPECT_TRUE(idx.find("connect-src 'self'") != std::string::npos);
+
+  const std::string css = SendGet(port, "/assets/app-abc123.css");
+  OVT_EXPECT_TRUE(css.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      css.find("Content-Type: text/css; charset=utf-8") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      css.find("Cache-Control: public, max-age=31536000, immutable") !=
+      std::string::npos);
+  OVT_EXPECT_TRUE(css.find("body{color:#fff}") != std::string::npos);
+
+  const std::string mjs = SendGet(port, "/assets/app-abc123.mjs");
+  OVT_EXPECT_TRUE(
+      mjs.find("Content-Type: application/javascript; charset=utf-8") !=
+      std::string::npos);
+
+  const std::string webp = SendGet(port, "/assets/icon.webp");
+  OVT_EXPECT_TRUE(webp.find("Content-Type: image/webp") != std::string::npos);
+
+  const std::string map = SendGet(port, "/assets/app.js.map");
+  OVT_EXPECT_TRUE(
+      map.find("Content-Type: application/json; charset=utf-8") !=
+      std::string::npos);
+
+  const std::string head_css = SendLoopbackRequest(
+      port,
+      "HEAD /assets/app-abc123.css HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+      "Connection: close\r\n\r\n");
+  OVT_EXPECT_TRUE(head_css.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(head_css.find("Content-Length: 16\r\n") != std::string::npos);
+  const auto sep = head_css.find("\r\n\r\n");
+  OVT_EXPECT_TRUE(sep != std::string::npos && sep + 4 == head_css.size());
+
+  OVT_EXPECT_TRUE(
+      SendGet(port, "/../secret.txt").find("404 Not Found") !=
+      std::string::npos);
+  OVT_EXPECT_TRUE(
+      SendGet(port, "/%2e%2e/secret.txt").find("404 Not Found") !=
+      std::string::npos);
+  OVT_EXPECT_TRUE(
+      SendGet(port, "/assets/../../secret.txt").find("404 Not Found") !=
+      std::string::npos);
+  OVT_EXPECT_TRUE(
+      SendGet(port, "/..%2fsecret.txt").find("404 Not Found") !=
+      std::string::npos);
+
+  server.Stop();
+}
+
 OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const auto audio = overtone::core::SynthNotes(
       {{0.0, 0.8, 60, 0.4f, 3}, {0.0, 0.8, 64, 0.4f, 3}, {0.0, 0.8, 67, 0.4f, 3}},
@@ -118,6 +341,7 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   wcfg.port = 0;
   wcfg.stream_fps = 10;
   wcfg.allow_ytdlp = false;
+  wcfg.enable_spotify_oembed = false;
   overtone::web_ui::WebServer server(analyzer, wcfg);
   std::string err;
   OVT_EXPECT_TRUE(server.Start(&err));
@@ -132,6 +356,8 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const std::string status = SendGet(port, "/api/status");
   OVT_EXPECT_TRUE(status.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"track_title\":\"Loopback Test\"") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"curl_available\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"supported_providers\":") != std::string::npos);
 
   const std::string snap = SendGet(port, "/api/snapshot?t=0.25");
   OVT_EXPECT_TRUE(snap.find("200 OK") != std::string::npos);
@@ -217,9 +443,20 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const std::string spot = SendPost(port, "/api/import-url",
                                     "{\"input\":\"https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC\"}");
   OVT_EXPECT_TRUE(spot.find("drm_protected") != std::string::npos);
+  OVT_EXPECT_TRUE(spot.find("Capture Tab Audio") != std::string::npos);
   const std::string yt = SendPost(port, "/api/import-url",
                                   "{\"input\":\"https://youtu.be/dQw4w9WgXcQ\",\"confirm_rights\":true}");
   OVT_EXPECT_TRUE(yt.find("ytdlp_disabled") != std::string::npos);
+  const std::string sc = SendPost(
+      port, "/api/import-url",
+      "{\"input\":\"https://soundcloud.com/artist-one/cool-track\","
+      "\"confirm_rights\":true}");
+  OVT_EXPECT_TRUE(sc.find("ytdlp_disabled") != std::string::npos);
+  const std::string direct_no_rights = SendPost(
+      port, "/api/import-url",
+      "{\"input\":\"https://cdn.example.com/sample.wav\"}");
+  OVT_EXPECT_TRUE(direct_no_rights.find("permission_required") !=
+                  std::string::npos);
   const std::string ssrf = SendPost(port, "/api/import-url",
                                     "{\"input\":\"http://127.0.0.1:8080/secret\"}");
   OVT_EXPECT_TRUE(ssrf.find("400 Bad Request") != std::string::npos);

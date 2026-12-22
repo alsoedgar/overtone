@@ -15,12 +15,18 @@
 #include "overtone/notation/tab_solver.h"
 #include "overtone/recognition/database.h"
 #include "overtone/separation/hpss_separator.h"
+#include "overtone/separation/onnx_demucs_separator.h"
 #include "overtone/terminal_viz/renderer.h"
 #include "overtone/terminal_viz/terminal_platform.h"
+#include "overtone/transcription/basic_pitch_decoder.h"
 #include "overtone/transcription/midi_writer.h"
 #include "overtone/transcription/polyphonic_transcriber.h"
 #include "overtone/transcription/yin_tracker.h"
 #include "overtone/unet_separator/spectral_unet.h"
+
+#ifdef OVT_USE_MINIAUDIO
+#include "overtone/audio_capture/capture_device.h"
+#endif
 
 #ifdef OVT_BUILD_WEB
 #include "overtone/web_ui/http_server.h"
@@ -88,6 +94,7 @@ using overtone::notation::UkuleleStandardTuning;
 using overtone::notation::WriteMusicXml;
 using overtone::recognition::FingerprintDatabase;
 using overtone::separation::HpssSeparator;
+using overtone::separation::OnnxDemucsSeparator;
 using overtone::terminal_viz::InterruptRequested;
 using overtone::terminal_viz::QueryTerminalSize;
 using overtone::terminal_viz::RenderOptions;
@@ -95,6 +102,7 @@ using overtone::terminal_viz::RenderSnapshotFrame;
 using overtone::terminal_viz::ShouldEnableAnsi;
 using overtone::terminal_viz::TerminalSession;
 using overtone::transcription::MidiWriteOptions;
+using overtone::transcription::OnnxBasicPitchTranscriber;
 using overtone::transcription::PolyphonicTranscriber;
 using overtone::transcription::WriteMidiFile;
 using overtone::transcription::YinTranscriber;
@@ -106,9 +114,9 @@ namespace fs = std::filesystem;
 constexpr float kMinStemRmsRatio = 0.05f;
 constexpr char kOvertoneVersion[] = "0.4.0";
 
-std::atomic<bool> g_serve_stop{false};
+std::atomic<bool> g_stop_requested{false};
 
-void OnServeSignal(int /*signum*/) { g_serve_stop.store(true); }
+void OnStopSignal(int /*signum*/) { g_stop_requested.store(true); }
 
 int ParseStrictInt(const std::string& s, const std::string& flag, int min_v,
                    int max_v) {
@@ -140,6 +148,24 @@ double ParseStrictDouble(const std::string& s, const std::string& flag,
   return v;
 }
 
+std::string FindLivePositionalArg(int argc, char** argv) {
+  for (int i = 2; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--input" || a == "--device" || a == "--viz" ||
+        a == "--json-out" || a == "--fps" || a == "--window-sec" ||
+        a == "--speed" || a == "--max-frames" || a == "--sep" ||
+        a == "--sep-model" || a == "--transcribe" ||
+        a == "--transcribe-model" || a == "--instrument") {
+      ++i;
+      continue;
+    }
+    if (!a.empty() && a[0] == '-') continue;
+    return a;
+  }
+  return {};
+}
+
+#ifdef OVT_BUILD_WEB
 std::string FindServePositionalArg(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -155,6 +181,7 @@ std::string FindServePositionalArg(int argc, char** argv) {
   }
   return {};
 }
+#endif
 
 std::string GetFlagValue(int argc, char** argv, const std::string& flag,
                          const std::string& default_value = {}) {
@@ -202,6 +229,30 @@ std::string ResolveModelPath(const std::string& backend,
   return std::string(default_path);
 }
 
+void ValidateOnnxSeparator(const std::string& model_path) {
+  if (!OnnxDemucsSeparator::IsAvailable()) {
+    throw std::runtime_error(
+        "ONNX separator backend is disabled; rebuild with "
+        "-DOVERTONE_USE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=<path>");
+  }
+  if (model_path.empty()) {
+    throw std::invalid_argument(
+        "ONNX separator requires --model / --sep-model <path>");
+  }
+}
+
+void ValidateOnnxTranscriber(const std::string& model_path) {
+  if (!OnnxBasicPitchTranscriber::IsAvailable()) {
+    throw std::runtime_error(
+        "ONNX transcriber backend is disabled; rebuild with "
+        "-DOVERTONE_USE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=<path>");
+  }
+  if (model_path.empty()) {
+    throw std::invalid_argument(
+        "ONNX transcriber requires --model / --transcribe-model <path>");
+  }
+}
+
 std::unique_ptr<Separator> MakeSeparator(const std::string& backend,
                                          const std::string& model_path) {
   if (backend == "unet") {
@@ -212,8 +263,12 @@ std::unique_ptr<Separator> MakeSeparator(const std::string& backend,
   if (backend == "hpss") {
     return std::make_unique<HpssSeparator>();
   }
+  if (backend == "onnx") {
+    ValidateOnnxSeparator(model_path);
+    return std::make_unique<OnnxDemucsSeparator>(model_path);
+  }
   throw std::invalid_argument("Unknown separator backend: " + backend +
-                              " (expected hpss or unet)");
+                              " (expected hpss, unet, or onnx)");
 }
 
 std::unique_ptr<Transcriber> MakeTranscriber(const std::string& backend,
@@ -225,8 +280,12 @@ std::unique_ptr<Transcriber> MakeTranscriber(const std::string& backend,
         ResolveModelPath(backend, model_path, OVT_DEFAULT_CNN_MODEL);
     return std::make_unique<CqtCnnTranscriber>(path);
   }
+  if (backend == "onnx") {
+    ValidateOnnxTranscriber(model_path);
+    return std::make_unique<OnnxBasicPitchTranscriber>(model_path);
+  }
   throw std::invalid_argument("Unknown transcriber backend: " + backend +
-                              " (expected yin, poly, or cnn)");
+                              " (expected yin, poly, cnn, or onnx)");
 }
 
 void SaveStems(const StemSet& stems, const fs::path& out_dir) {
@@ -242,27 +301,28 @@ void PrintUsage() {
       << "Usage:\n"
       << "  overtone index <db_path> <audio_path> <title>\n"
       << "  overtone recognize <db_path> <query_audio>\n"
-      << "  overtone separate <input_audio> <out_dir> [--backend hpss|unet] "
-         "[--model path]\n"
+      << "  overtone separate <input_audio> <out_dir> "
+         "[--backend hpss|unet|onnx] [--model path]\n"
       << "  overtone transcribe <input_audio> <out_midi> "
-         "[--backend yin|poly|cnn] [--model path]\n"
+         "[--backend yin|poly|cnn|onnx] [--model path]\n"
       << "  overtone score <input_audio> <out_musicxml> "
-         "[--instrument guitar|dropd|bass|ukulele] [--backend yin|poly|cnn] "
-         "[--model path] [--chords]\n"
+         "[--instrument guitar|dropd|bass|ukulele] "
+         "[--backend yin|poly|cnn|onnx] [--model path] [--chords]\n"
       << "  overtone pipeline <input_audio> <out_dir> "
-         "[--instrument guitar|dropd|bass|ukulele] [--sep hpss|unet] "
-         "[--transcribe yin|poly|cnn] [--sep-model path] "
+         "[--instrument guitar|dropd|bass|ukulele] [--sep hpss|unet|onnx] "
+         "[--transcribe yin|poly|cnn|onnx] [--sep-model path] "
          "[--transcribe-model path] [--chords]\n"
-      << "  overtone live <input_audio> [--viz ansi|plain] [--no-color] "
-         "[--no-tab] [--sep hpss|unet] [--sep-model path] "
-         "[--transcribe yin|poly|cnn] [--transcribe-model path] "
+      << "  overtone live [<input_audio> | --input mic|loopback [--device N]] "
+         "[--viz ansi|plain] [--no-color] [--no-tab] "
+         "[--sep hpss|unet|onnx] [--sep-model path] "
+         "[--transcribe yin|poly|cnn|onnx] [--transcribe-model path] "
          "[--instrument guitar|dropd|bass|ukulele] [--fps N] "
          "[--window-sec F] [--speed F] [--loop] [--json-out path|-] "
          "[--max-frames N]\n"
       << "  overtone serve [input_audio] [--host 127.0.0.1] [--port 8765] "
          "[--no-open] [--allow-ytdlp] [--ytdlp-path path] [--ffmpeg-path path] "
-         "[--sep hpss|unet] [--sep-model path] "
-         "[--transcribe yin|poly|cnn] [--transcribe-model path] "
+         "[--sep hpss|unet|onnx] [--sep-model path] "
+         "[--transcribe yin|poly|cnn|onnx] [--transcribe-model path] "
          "[--instrument guitar|dropd|bass|ukulele] [--fps N] "
          "[--window-sec F]\n"
       << "  overtone demo <out_dir>\n"
@@ -499,11 +559,20 @@ int CmdPipeline(int argc, char** argv) {
 }
 
 int CmdLive(int argc, char** argv) {
-  if (argc < 3) {
+  const std::string input_mode = GetFlagValue(argc, argv, "--input");
+  if (!input_mode.empty() && input_mode != "file" && input_mode != "mic" &&
+      input_mode != "loopback") {
+    throw std::invalid_argument("Unknown --input mode: " + input_mode +
+                                " (expected file, mic, or loopback)");
+  }
+  const bool is_live_capture =
+      (input_mode == "mic" || input_mode == "loopback");
+  const std::string audio_path =
+      is_live_capture ? std::string() : FindLivePositionalArg(argc, argv);
+  if (!is_live_capture && audio_path.empty()) {
     PrintUsage();
     return 1;
   }
-  const std::string audio_path = argv[2];
   const std::string viz_mode = GetFlagValue(argc, argv, "--viz", "ansi");
   if (viz_mode != "ansi" && viz_mode != "plain") {
     throw std::invalid_argument("Unknown --viz mode: " + viz_mode +
@@ -525,7 +594,10 @@ int CmdLive(int argc, char** argv) {
       10000000);
 
   LiveAnalyzerConfig cfg;
-  cfg.track_title = fs::path(audio_path).stem().string();
+  cfg.track_title = is_live_capture
+                        ? (input_mode == "loopback" ? "System Loopback"
+                                                    : "Microphone")
+                        : fs::path(audio_path).stem().string();
   cfg.separator_backend = GetFlagValue(argc, argv, "--sep", "hpss");
   cfg.separator_model_path = ResolveModelPath(
       cfg.separator_backend, GetFlagValue(argc, argv, "--sep-model"),
@@ -537,12 +609,131 @@ int CmdLive(int argc, char** argv) {
   cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
   cfg.window_sec = window_sec;
 
+  if (cfg.separator_backend == "onnx") {
+    ValidateOnnxSeparator(cfg.separator_model_path);
+  }
+  if (cfg.transcriber_backend == "onnx") {
+    ValidateOnnxTranscriber(cfg.transcriber_model_path);
+  }
+
   const bool force_plain = (viz_mode == "plain");
   const bool use_ansi =
       json_out_path == "-" ? false : ShouldEnableAnsi(force_plain, no_color);
   cfg.tab_use_ansi = use_ansi;
   const auto term_sz = QueryTerminalSize();
   cfg.tab_width_chars = std::clamp(term_sz.cols - 2, 48, 120);
+
+  if (is_live_capture) {
+#ifndef OVT_USE_MINIAUDIO
+    throw std::runtime_error(
+        "Live capture (--input " + input_mode +
+        ") is disabled in this build; rebuild with "
+        "-DOVERTONE_USE_MINIAUDIO=ON");
+#else
+    const int device_index = ParseStrictInt(
+        GetFlagValue(argc, argv, "--device", "-1"), "--device", -1, 1024);
+    overtone::audio_capture::CaptureConfig cap_cfg;
+    cap_cfg.mode = (input_mode == "loopback")
+                       ? overtone::audio_capture::CaptureMode::kLoopback
+                       : overtone::audio_capture::CaptureMode::kMicrophone;
+    cap_cfg.device_index = device_index;
+    cap_cfg.sample_rate = 44100;
+    cap_cfg.channels = 2;
+    cap_cfg.ring_capacity_frames = 131072;
+
+    overtone::audio_capture::CaptureDevice capture(cap_cfg);
+    std::string cap_err;
+    if (!capture.Start(&cap_err)) {
+      throw std::runtime_error("Failed to start " + input_mode +
+                               " capture: " + cap_err);
+    }
+
+    const double rolling_sec = std::clamp(std::max(window_sec, 2.5), 2.0, 4.0);
+    const std::size_t rolling_frames = static_cast<std::size_t>(
+        std::llround(rolling_sec * static_cast<double>(cap_cfg.sample_rate)));
+    const std::size_t channels = static_cast<std::size_t>(cap_cfg.channels);
+    std::vector<float> rolling(rolling_frames * channels, 0.0f);
+    std::vector<float> scratch(capture.ring_buffer().capacity() * channels,
+                               0.0f);
+
+    std::ofstream json_file;
+    if (!json_out_path.empty() && json_out_path != "-") {
+      json_file.open(json_out_path, std::ios::out | std::ios::trunc);
+      if (!json_file) {
+        throw std::runtime_error("Failed to open --json-out file: " +
+                                 json_out_path);
+      }
+    }
+
+    TerminalSession session(use_ansi);
+    if (use_ansi) session.EnterFrameScreen();
+    g_stop_requested.store(false);
+    auto prev_sigint = std::signal(SIGINT, OnStopSignal);
+    auto prev_sigterm = std::signal(SIGTERM, OnStopSignal);
+
+    RenderOptions render_opts;
+    render_opts.width_cols = term_sz.cols;
+    render_opts.use_ansi = session.ansi_active();
+    render_opts.use_utf8 = session.ansi_active();
+    render_opts.show_tab = !no_tab;
+
+    const auto frame_period = std::chrono::milliseconds(1000 / fps);
+    const double half_win_sec =
+        0.5 * static_cast<double>(cfg.fft_size + 256) /
+        static_cast<double>(cap_cfg.sample_rate);
+    const double cursor_sec = std::max(0.0, rolling_sec - half_win_sec);
+    std::uint64_t frame_idx = 0;
+    std::unique_ptr<LiveAnalyzer> live_analyzer;
+
+    while (!InterruptRequested() && !g_stop_requested.load()) {
+      const auto tick_start = std::chrono::steady_clock::now();
+      const std::size_t got = capture.ring_buffer().Read(
+          scratch.data(), capture.ring_buffer().capacity());
+      if (got > 0) {
+        if (got >= rolling_frames) {
+          const std::size_t src_off = (got - rolling_frames) * channels;
+          std::copy_n(scratch.data() + src_off, rolling_frames * channels,
+                      rolling.data());
+        } else {
+          const std::size_t keep_samples = (rolling_frames - got) * channels;
+          const std::size_t drop_samples = got * channels;
+          std::move(rolling.begin() + static_cast<std::ptrdiff_t>(drop_samples),
+                    rolling.end(), rolling.begin());
+          std::copy_n(scratch.data(), drop_samples,
+                      rolling.data() + keep_samples);
+        }
+      }
+
+      if (got > 0 || !live_analyzer) {
+        AudioBuffer buf;
+        buf.sample_rate = cap_cfg.sample_rate;
+        buf.channels = cap_cfg.channels;
+        buf.samples = rolling;
+        live_analyzer = std::make_unique<LiveAnalyzer>(std::move(buf), cfg);
+      }
+
+      const auto snap = live_analyzer->AnalyzeFrame(cursor_sec, frame_idx);
+      if (json_out_path == "-") {
+        std::cout << SnapshotToJson(snap) << "\n" << std::flush;
+      } else {
+        if (json_file.is_open()) {
+          json_file << SnapshotToJson(snap) << "\n";
+        }
+        const std::string rendered = RenderSnapshotFrame(snap, render_opts);
+        session.WriteFrame(rendered.data(), rendered.size());
+      }
+
+      ++frame_idx;
+      if (max_frames > 0 && static_cast<int>(frame_idx) >= max_frames) break;
+      std::this_thread::sleep_until(tick_start + frame_period);
+    }
+
+    std::signal(SIGINT, prev_sigint);
+    std::signal(SIGTERM, prev_sigterm);
+    capture.Stop();
+    return 0;
+#endif
+  }
 
   const AudioBuffer mix = ReadAudio(audio_path);
   LiveAnalyzer analyzer(mix, cfg);
@@ -686,6 +877,13 @@ int CmdServe(int argc, char** argv) {
   cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
   cfg.window_sec = window_sec;
 
+  if (cfg.separator_backend == "onnx") {
+    ValidateOnnxSeparator(cfg.separator_model_path);
+  }
+  if (cfg.transcriber_backend == "onnx") {
+    ValidateOnnxTranscriber(cfg.transcriber_model_path);
+  }
+
   const AudioBuffer mix = has_audio_arg ? ReadAudio(audio_path) : BuildDemoMix();
   std::cout << "Analyzing \"" << cfg.track_title << "\" via "
             << cfg.separator_backend << " + " << cfg.transcriber_backend
@@ -729,9 +927,9 @@ int CmdServe(int argc, char** argv) {
 #else
   (void)no_open;
 #endif
-  g_serve_stop.store(false);
-  auto prev_sigint = std::signal(SIGINT, OnServeSignal);
-  auto prev_sigterm = std::signal(SIGTERM, OnServeSignal);
+  g_stop_requested.store(false);
+  auto prev_sigint = std::signal(SIGINT, OnStopSignal);
+  auto prev_sigterm = std::signal(SIGTERM, OnStopSignal);
   std::atomic<bool> stdin_done{false};
   std::thread stdin_thread([&stdin_done]() {
     std::string line;
@@ -740,7 +938,7 @@ int CmdServe(int argc, char** argv) {
     }
   });
   stdin_thread.detach();
-  while (!g_serve_stop.load() && !stdin_done.load()) {
+  while (!g_stop_requested.load() && !stdin_done.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
   std::signal(SIGINT, prev_sigint);

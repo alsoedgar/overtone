@@ -19,6 +19,11 @@ if(TARGET ovt_web_ui)
     target_compile_definitions(overtone PRIVATE OVT_BUILD_WEB=1)
 endif()
 
+if(TARGET ovt_audio_capture)
+    target_link_libraries(overtone PRIVATE ovt_audio_capture)
+    target_compile_definitions(overtone PRIVATE OVT_USE_MINIAUDIO=1)
+endif()
+
 target_compile_definitions(overtone PRIVATE
     OVT_DEFAULT_UNET_MODEL="${CMAKE_SOURCE_DIR}/modules/unet_separator/models/unet_synth.ovtmlw"
     OVT_DEFAULT_CNN_MODEL="${CMAKE_SOURCE_DIR}/modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw"

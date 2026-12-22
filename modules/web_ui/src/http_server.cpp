@@ -48,12 +48,17 @@ constexpr int kBodyIdleTimeoutMs = 5000;
 constexpr int kAudioSendTimeoutMs = 15000;
 constexpr std::size_t kIoChunkBytes = 65536;
 constexpr int kYtdlpTimeoutMs = 90000;
+constexpr int kSpotifyOembedTimeoutMs = 5500;
+constexpr std::size_t kSpotifyOembedMaxBytes = 262144u;
+constexpr int kDirectDownloadTimeoutMs = 35000;
+constexpr std::uint64_t kMaxStaticAssetBytes = 32ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kMaxDecodedBytes = 256ULL * 1024ULL * 1024ULL;
 constexpr char kIndexCspHeader[] =
     "Content-Security-Policy: default-src 'self'; "
     "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+    "font-src 'self' data:; "
     "media-src 'self' blob:; worker-src 'self' blob:; "
-    "connect-src 'self'; img-src 'self' data: blob:; "
+    "connect-src 'self'; img-src 'self' data: blob: https://i.scdn.co; "
     "frame-ancestors 'none'\r\n";
 
 namespace fs = std::filesystem;
@@ -250,44 +255,117 @@ bool IsMissingFfmpegError(const std::string& msg) {
          msg.find("ffprobe") != std::string::npos;
 }
 
+int HexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+bool PercentDecodeStaticPath(std::string_view raw, std::string* out) {
+  out->clear();
+  out->reserve(raw.size());
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    unsigned char ch = static_cast<unsigned char>(raw[i]);
+    if (ch == '%') {
+      if (i + 2 >= raw.size()) return false;
+      const int hi = HexVal(raw[i + 1]);
+      const int lo = HexVal(raw[i + 2]);
+      if (hi < 0 || lo < 0) return false;
+      ch = static_cast<unsigned char>((hi << 4) | lo);
+      i += 2;
+    }
+    if (ch <= 0x1Fu || ch == 0x7Fu || ch == '\\') return false;
+    out->push_back(static_cast<char>(ch));
+  }
+  return true;
+}
+
+bool HasUnsafeRelativePath(std::string_view rel) {
+  if (rel.empty() || rel.front() == '/' ||
+      rel.find(':') != std::string_view::npos) {
+    return true;
+  }
+  std::size_t pos = 0;
+  while (pos <= rel.size()) {
+    const std::size_t slash = rel.find('/', pos);
+    const std::string_view seg = (slash == std::string_view::npos)
+                                     ? rel.substr(pos)
+                                     : rel.substr(pos, slash - pos);
+    if (seg.empty() || seg == "." || seg == "..") return true;
+    if (slash == std::string_view::npos) break;
+    pos = slash + 1;
+  }
+  return false;
+}
+
 std::string StaticMimeType(const fs::path& p) {
   const std::string ext = ToLowerAscii(p.extension().string());
   if (ext == ".html") return "text/html; charset=utf-8";
-  if (ext == ".js" || ext == ".mjs") return "application/javascript; charset=utf-8";
   if (ext == ".css") return "text/css; charset=utf-8";
+  if (ext == ".js" || ext == ".mjs") {
+    return "application/javascript; charset=utf-8";
+  }
+  if (ext == ".json" || ext == ".map") return "application/json; charset=utf-8";
   if (ext == ".svg") return "image/svg+xml";
-  if (ext == ".json") return "application/json; charset=utf-8";
   if (ext == ".png") return "image/png";
   if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+  if (ext == ".webp") return "image/webp";
   if (ext == ".woff2") return "font/woff2";
   if (ext == ".ico") return "image/x-icon";
   return "application/octet-stream";
 }
 
 bool TryServeStaticDist(SocketHandle client, const std::string& dist_dir,
-                        const std::string& req_path) {
+                        const std::string& req_path, bool head_only) {
   if (dist_dir.empty() || req_path.empty() || req_path[0] != '/') return false;
-  if (req_path.find("..") != std::string::npos ||
-      req_path.find('\\') != std::string::npos) {
-    return false;
-  }
+  std::string decoded;
+  if (!PercentDecodeStaticPath(req_path, &decoded)) return false;
+  if (decoded.empty() || decoded[0] != '/') return false;
+  const std::string rel = (decoded == "/") ? "index.html" : decoded.substr(1);
+  if (HasUnsafeRelativePath(rel)) return false;
+
   std::error_code ec;
   const fs::path root = fs::weakly_canonical(fs::path(dist_dir), ec);
   if (ec || !fs::is_directory(root, ec)) return false;
-  const std::string rel = (req_path == "/") ? "index.html" : req_path.substr(1);
-  const fs::path candidate = fs::weakly_canonical(root / rel, ec);
+  const fs::path candidate = fs::weakly_canonical(root / fs::path(rel), ec);
   if (ec || !fs::is_regular_file(candidate, ec)) return false;
-  const std::string root_s = root.generic_string();
+
+  std::string root_prefix = root.generic_string();
+  if (!root_prefix.empty() && root_prefix.back() != '/') {
+    root_prefix.push_back('/');
+  }
   const std::string cand_s = candidate.generic_string();
-  if (cand_s.rfind(root_s + "/", 0) != 0) return false;
-  std::ifstream in(candidate, std::ios::binary);
-  if (!in) return false;
-  std::ostringstream buf;
-  buf << in.rdbuf();
-  const std::string bytes = buf.str();
+  if (cand_s.rfind(root_prefix, 0) != 0) return false;
+  const std::string rel_canon = cand_s.substr(root_prefix.size());
+
+  const std::uint64_t file_size = fs::file_size(candidate, ec);
+  if (ec || file_size > kMaxStaticAssetBytes) return false;
+
+  const bool is_index = (rel_canon == "index.html");
+  const bool is_hashed_asset = (rel_canon.rfind("assets/", 0) == 0);
+  const char* cache_control =
+      is_hashed_asset ? "public, max-age=31536000, immutable" : "no-cache";
   const std::string extra =
-      (rel == "index.html") ? std::string(kIndexCspHeader) : std::string();
-  SendHttpString(client, 200, "OK", StaticMimeType(candidate), bytes, extra);
+      is_index ? std::string(kIndexCspHeader) : std::string();
+
+  if (head_only) {
+    SendHttpRaw(client, 200, "OK", StaticMimeType(candidate), nullptr,
+                static_cast<std::size_t>(file_size), extra, false,
+                cache_control);
+    return true;
+  }
+
+  std::string bytes;
+  if (file_size > 0) {
+    std::ifstream in(candidate, std::ios::binary);
+    if (!in) return false;
+    bytes.resize(static_cast<std::size_t>(file_size));
+    in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (static_cast<std::size_t>(in.gcount()) != bytes.size()) return false;
+  }
+  SendHttpRaw(client, 200, "OK", StaticMimeType(candidate), bytes.data(),
+              bytes.size(), extra, true, cache_control);
   return true;
 }
 
@@ -448,6 +526,126 @@ struct ScopedFlagReset {
   std::atomic<bool>& flag;
   ~ScopedFlagReset() { flag.store(false); }
 };
+
+std::string SanitizeMetadataField(std::string_view raw,
+                                  std::size_t max_bytes = 160u) {
+  std::string out;
+  out.reserve(std::min(raw.size(), max_bytes));
+  for (unsigned char c : raw) {
+    if (c <= 0x1Fu || c == 0x7Fu) continue;
+    out.push_back(static_cast<char>(c));
+  }
+  std::string trimmed = TrimAscii(out);
+  if (trimmed.size() > max_bytes) {
+    std::size_t len = max_bytes;
+    while (len > 0 &&
+           (static_cast<unsigned char>(trimmed[len]) & 0xC0u) == 0x80u) {
+      --len;
+    }
+    trimmed = TrimAscii(std::string_view(trimmed).substr(0, len));
+  }
+  return trimmed;
+}
+
+bool IsSafeSpotifyThumbnailUrl(std::string_view url) {
+  constexpr std::string_view kPrefix = "https://i.scdn.co/";
+  if (url.size() <= kPrefix.size() || url.size() > 512u) return false;
+  if (url.substr(0, kPrefix.size()) != kPrefix) return false;
+  for (unsigned char c : url) {
+    if (c <= 0x20u || c == 0x7Fu || c == '\\' || c == '"') return false;
+  }
+  return true;
+}
+
+struct SpotifyOembed {
+  bool ok = false;
+  std::string title;
+  std::string author_name;
+  std::string thumbnail_url;
+};
+
+SpotifyOembed FetchSpotifyOembed(const std::string& curl_path,
+                                 const std::string& spotify_url) {
+  SpotifyOembed result;
+  if (!overtone::core::IsExecutableAvailable(curl_path)) return result;
+
+  const std::string oembed_url =
+      "https://open.spotify.com/oembed?url=" + PercentEncode(spotify_url);
+  const std::vector<std::string> args = {
+      "-q",
+      "--silent",
+      "--show-error",
+      "--fail",
+      "--proto",
+      "=https",
+      "--max-redirs",
+      "0",
+      "--connect-timeout",
+      "3",
+      "--max-time",
+      "5",
+      "--max-filesize",
+      std::to_string(kSpotifyOembedMaxBytes),
+      "--",
+      oembed_url,
+  };
+  overtone::core::ProcessOptions popts;
+  popts.timeout_ms = kSpotifyOembedTimeoutMs;
+  popts.max_stdout_bytes = kSpotifyOembedMaxBytes;
+  popts.max_stderr_bytes = 4096;
+  const auto proc = overtone::core::RunProcess(curl_path, args, popts);
+  if (!proc.spawned || proc.timed_out || proc.stdout_limit_exceeded ||
+      proc.exit_code != 0 || proc.stdout_bytes.empty()) {
+    return result;
+  }
+
+  const std::string body(proc.stdout_bytes.begin(), proc.stdout_bytes.end());
+  JsonValue doc;
+  std::string err;
+  if (!ParseJson(body, &doc, &err) || !doc.IsObject()) return result;
+
+  result.title = SanitizeMetadataField(SafeJsonString(&doc, "title"));
+  result.author_name =
+      SanitizeMetadataField(SafeJsonString(&doc, "author_name"));
+  const std::string thumb = SafeJsonString(&doc, "thumbnail_url");
+  if (IsSafeSpotifyThumbnailUrl(thumb)) {
+    result.thumbnail_url = thumb;
+  }
+  result.ok = !result.title.empty() || !result.author_name.empty() ||
+              !result.thumbnail_url.empty();
+  return result;
+}
+
+std::string ProviderDisplayName(const std::string& provider) {
+  if (provider == "youtube") return "YouTube";
+  if (provider == "soundcloud") return "SoundCloud";
+  if (provider == "bandcamp") return "Bandcamp";
+  if (provider == "vimeo") return "Vimeo";
+  if (provider == "spotify") return "Spotify";
+  return "URL";
+}
+
+std::string DirectTitleFromUrl(std::string_view url) {
+  const std::size_t q = url.find('?');
+  const std::string_view no_q =
+      (q == std::string_view::npos) ? url : url.substr(0, q);
+  const std::size_t slash = no_q.rfind('/');
+  const std::string_view base =
+      (slash == std::string_view::npos) ? no_q : no_q.substr(slash + 1);
+  return SanitizeDisplayTitle(UrlDecode(base), "Direct Audio Import");
+}
+
+bool HasRecognizedAudioMagic(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::uint8_t header[512]{};
+  in.read(reinterpret_cast<char*>(header), sizeof(header));
+  const std::streamsize n = in.gcount();
+  if (n <= 0) return false;
+  return overtone::core::DetectAudioFormatFromBytes(
+             header, static_cast<std::size_t>(n)) !=
+         overtone::core::AudioFormat::kUnknown;
+}
 
 }  // namespace
 
@@ -766,6 +964,8 @@ std::string WebServer::BuildStatusJson(
       overtone::core::IsExecutableAvailable(config_.ffmpeg_path);
   const bool ytdlp_ok =
       overtone::core::IsExecutableAvailable(config_.ytdlp_path);
+  const bool curl_ok =
+      overtone::core::IsExecutableAvailable(config_.curl_path);
   std::ostringstream out;
   out.imbue(std::locale::classic());
   out << "{\"ok\":true,\"session_rev\":" << rev << ",\"track_title\":\""
@@ -785,6 +985,11 @@ std::string WebServer::BuildStatusJson(
       << "\",\"ffmpeg_available\":" << (ffmpeg_ok ? "true" : "false")
       << ",\"ytdlp_allowed\":" << (config_.allow_ytdlp ? "true" : "false")
       << ",\"ytdlp_available\":" << (ytdlp_ok ? "true" : "false")
+      << ",\"curl_available\":" << (curl_ok ? "true" : "false")
+      << ",\"direct_url_allowed\":"
+      << (config_.allow_direct_url ? "true" : "false")
+      << ",\"supported_providers\":[\"youtube\",\"spotify\",\"soundcloud\","
+         "\"bandcamp\",\"vimeo\",\"direct\"]"
       << ",\"stems\":[\"mix\",\"vocals\",\"bass\",\"drums\",\"other\"]}";
   return out.str();
 }
@@ -1297,6 +1502,176 @@ void WebServer::HandleNotesEdit(SocketHandle client, const HttpRequest& req) {
                  score_json);
 }
 
+void WebServer::FinalizeImportedAudio(SocketHandle client,
+                                      const std::string& path,
+                                      const std::string& title,
+                                      const std::string& instrument,
+                                      const std::string& sep,
+                                      const std::string& tr) {
+  overtone::core::AudioBuffer mix;
+  try {
+    overtone::core::DecodeOptions dopts;
+    dopts.allow_ffmpeg = config_.allow_ffmpeg;
+    dopts.ffmpeg_path = config_.ffmpeg_path;
+    dopts.max_bytes = static_cast<std::size_t>(kMaxDecodedBytes);
+    mix = overtone::core::ReadAudio(path, dopts);
+  } catch (const std::exception& e) {
+    const std::string msg = e.what();
+    if (IsMissingFfmpegError(msg)) {
+      SendJsonError(client, 415, "Unsupported Media Type", msg,
+                    "ffmpeg_missing");
+    } else {
+      SendJsonError(client, 422, "Unprocessable Entity", msg);
+    }
+    return;
+  }
+  if (mix.duration_sec() > config_.max_audio_duration_sec) {
+    SendJsonError(client, 422, "Unprocessable Entity",
+                  "Audio exceeds maximum allowed duration");
+    return;
+  }
+
+  overtone::analysis::LiveAnalyzerConfig acfg;
+  acfg.track_title = title;
+  acfg.instrument = instrument;
+  acfg.separator_backend = sep;
+  acfg.separator_model_path = ResolveModelPath(sep);
+  acfg.transcriber_backend = tr;
+  acfg.transcriber_model_path = ResolveModelPath(tr);
+
+  try {
+    auto next =
+        std::make_shared<overtone::analysis::LiveAnalyzer>(std::move(mix), acfg);
+    ReplaceSession(next);
+    std::uint64_t rev = 0;
+    auto active = GetActiveAnalyzer(&rev);
+    std::string json;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      json = BuildStatusJson(rev, *active);
+    }
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+  } catch (const std::exception& e) {
+    SendJsonError(client, 422, "Unprocessable Entity", e.what());
+  }
+}
+
+void WebServer::HandleDirectAudioImport(SocketHandle client,
+                                        const HttpRequest& req,
+                                        const std::string& url,
+                                        const std::string& host,
+                                        const std::string& ext,
+                                        const std::string& instrument,
+                                        const std::string& sep,
+                                        const std::string& tr) {
+  std::string ssrf_err;
+  if (!IsSafePublicHttpUrl(url, &ssrf_err) ||
+      !ResolveHostIsPublic(host, &ssrf_err)) {
+    SendJsonError(client, 400, "Bad Request",
+                  ssrf_err.empty() ? "Blocked non-public URL host" : ssrf_err,
+                  "ssrf_blocked");
+    return;
+  }
+  if (!overtone::core::IsExecutableAvailable(config_.curl_path)) {
+    SendJsonError(client, 503, "Service Unavailable",
+                  "curl was not found on PATH. Install curl or upload a local "
+                  "audio file.",
+                  "curl_missing");
+    return;
+  }
+  if (import_busy_.exchange(true)) {
+    SendJsonError(client, 409, "Conflict", "Another import is in progress");
+    return;
+  }
+  ScopedFlagReset reset{import_busy_};
+  if (ToLowerAscii(req.Header("expect")) == "100-continue") {
+    static constexpr char kCont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+    if (!SendAll(client, kCont, sizeof(kCont) - 1)) return;
+  }
+
+  ScopedTempFile tmp;
+  tmp.path = fs::temp_directory_path() /
+             ("overtone_direct_" + RandomHex32() + ext);
+
+  // ResolveHostIsPublic validated every DNS record before curl runs, and
+  // --max-redirs 0 prevents redirect-based SSRF. Standard DNS rebinding
+  // between lookup and connect remains a residual risk without IP pinning.
+  const std::string max_size_arg =
+      std::to_string(std::max<std::uint64_t>(1, config_.max_upload_bytes));
+  const std::vector<std::string> args = {
+      "-q",
+      "--silent",
+      "--show-error",
+      "--fail",
+      "--proto",
+      "=http,https",
+      "--proto-redir",
+      "=https",
+      "--max-redirs",
+      "0",
+      "--connect-timeout",
+      "5",
+      "--max-time",
+      "30",
+      "--max-filesize",
+      max_size_arg,
+      "--output",
+      tmp.path.string(),
+      "-w",
+      "%{http_code}",
+      "--",
+      url,
+  };
+  overtone::core::ProcessOptions popts;
+  popts.timeout_ms = kDirectDownloadTimeoutMs;
+  popts.max_stdout_bytes = 4096;
+  popts.max_stderr_bytes = 8192;
+  const auto proc = overtone::core::RunProcess(config_.curl_path, args, popts);
+  if (!proc.spawned) {
+    SendJsonError(client, 503, "Service Unavailable", "Failed to launch curl",
+                  "curl_missing");
+    return;
+  }
+  if (proc.timed_out) {
+    SendJsonError(client, 504, "Gateway Timeout",
+                  "Direct audio download timed out");
+    return;
+  }
+  const std::string status_str = TrimAscii(
+      std::string(proc.stdout_bytes.begin(), proc.stdout_bytes.end()));
+  std::uint64_t http_code = 0;
+  ParseUint64Strict(status_str, &http_code);
+  if (http_code >= 300 && http_code < 400) {
+    SendJsonError(client, 422, "Unprocessable Entity",
+                  "Direct URL redirected; redirects are disabled for safety. "
+                  "Use the final direct audio file URL.",
+                  "redirect_blocked");
+    return;
+  }
+  if (proc.exit_code != 0 || http_code < 200 || http_code >= 300) {
+    const std::string detail = SanitizeShortStderr(proc.stderr_text);
+    SendJsonError(client, 502, "Bad Gateway",
+                  detail.empty() ? "Failed to download direct audio URL"
+                                 : ("Download error: " + detail));
+    return;
+  }
+
+  std::error_code ec;
+  const auto file_size = fs::file_size(tmp.path, ec);
+  if (ec || file_size == 0 || file_size > config_.max_upload_bytes) {
+    SendJsonError(client, 422, "Unprocessable Entity",
+                  "Downloaded file is empty or exceeds size limit");
+    return;
+  }
+  if (!HasRecognizedAudioMagic(tmp.path)) {
+    SendJsonError(client, 415, "Unsupported Media Type",
+                  "Downloaded content did not match a supported audio header");
+    return;
+  }
+  FinalizeImportedAudio(client, tmp.path.string(), DirectTitleFromUrl(url),
+                        instrument, sep, tr);
+}
+
 void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
   std::string csrf_err;
   if (!CheckCsrfAndHost(req, &csrf_err)) {
@@ -1336,44 +1711,133 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
         << "\"},"
         << "{\"label\":\"Spotify\",\"url\":\""
         << overtone::analysis::EscapeJsonString(info.spotify_search_url) << "\"}"
-        << "],\"message\":\"Open a search link to listen and capture with Tab Audio, or upload a local audio file.\"}";
+        << "],\"message\":\"Open a search link to listen and capture with Tab "
+           "Audio, or upload a local audio file.\"}";
     SendHttpString(client, 200, "OK", "application/json; charset=utf-8",
                    oss.str());
     return;
   }
 
   if (info.kind == UrlKind::kSpotifyResource) {
+    SpotifyOembed oembed;
+    if (config_.enable_spotify_oembed) {
+      oembed = FetchSpotifyOembed(config_.curl_path, info.canonical_url);
+    }
+    std::string yt_search_url;
+    std::string search_terms = oembed.title;
+    if (!oembed.author_name.empty()) {
+      if (!search_terms.empty()) search_terms.push_back(' ');
+      search_terms += oembed.author_name;
+    }
+    if (!search_terms.empty()) {
+      yt_search_url = "https://www.youtube.com/results?search_query=" +
+                      PercentEncode(search_terms);
+    }
+    const std::string instructions =
+        "Open the official Spotify link in a browser tab, click Capture Tab "
+        "Audio in Overtone, enable Share tab audio, and press play for live "
+        "analysis.";
+    std::string message =
+        "Spotify streams are DRM-protected and cannot be downloaded directly. ";
+    if (!oembed.title.empty()) {
+      message += "Found \"" + oembed.title + "\"";
+      if (!oembed.author_name.empty()) {
+        message += " by " + oembed.author_name;
+      }
+      message += ". ";
+    }
+    message += instructions;
+
     std::ostringstream oss;
     oss << "{\"ok\":false,\"code\":\"drm_protected\",\"provider\":\"spotify\","
         << "\"official_url\":\""
         << overtone::analysis::EscapeJsonString(info.canonical_url)
-        << "\",\"supports_live_tab_capture\":true,"
-        << "\"message\":\"Spotify streams are DRM-protected and cannot be downloaded directly. Open the official link and click Capture Tab Audio for live analysis, or upload a local file you own.\"}";
+        << "\",\"supports_live_tab_capture\":true,\"oembed_available\":"
+        << (oembed.ok ? "true" : "false");
+    if (!oembed.title.empty()) {
+      oss << ",\"title\":\""
+          << overtone::analysis::EscapeJsonString(oembed.title) << "\"";
+    }
+    if (!oembed.author_name.empty()) {
+      const std::string esc_author =
+          overtone::analysis::EscapeJsonString(oembed.author_name);
+      oss << ",\"author_name\":\"" << esc_author << "\",\"artist\":\""
+          << esc_author << "\"";
+    }
+    if (!oembed.thumbnail_url.empty()) {
+      oss << ",\"thumbnail_url\":\""
+          << overtone::analysis::EscapeJsonString(oembed.thumbnail_url) << "\"";
+    }
+    if (!yt_search_url.empty()) {
+      oss << ",\"youtube_search_url\":\""
+          << overtone::analysis::EscapeJsonString(yt_search_url) << "\"";
+    }
+    oss << ",\"capture_instructions\":\""
+        << overtone::analysis::EscapeJsonString(instructions)
+        << "\",\"message\":\""
+        << overtone::analysis::EscapeJsonString(message) << "\"}";
     SendHttpString(client, 422, "Unprocessable Entity",
                    "application/json; charset=utf-8", oss.str());
     return;
   }
 
-  // YouTube video: strictly opt-in via --allow-ytdlp, no bypass/cookie flags.
+  std::string instrument = SafeJsonString(&doc, "instrument", "guitar");
+  std::string sep = SafeJsonString(&doc, "separator", "hpss");
+  std::string tr = SafeJsonString(&doc, "transcriber", "poly");
+  if (!IsValidInstrument(instrument) || !IsValidSeparator(sep) ||
+      !IsValidTranscriber(tr)) {
+    SendJsonError(client, 400, "Bad Request", "Invalid pipeline selection");
+    return;
+  }
+
+  if (info.kind == UrlKind::kDirectAudioUrl) {
+    if (!config_.allow_direct_url) {
+      SendJsonError(client, 403, "Forbidden",
+                    "Direct audio URL import is disabled.",
+                    "direct_url_disabled");
+      return;
+    }
+    if (!confirm_rights) {
+      SendJsonError(
+          client, 403, "Forbidden",
+          "Check the permission confirmation box before importing a URL.",
+          "permission_required");
+      return;
+    }
+    HandleDirectAudioImport(client, req, info.canonical_url, info.host,
+                            info.file_ext, instrument, sep, tr);
+    return;
+  }
+
+  // YouTube, SoundCloud, Bandcamp, and Vimeo: strictly opt-in via
+  // --allow-ytdlp with zero cookie or anti-bot bypass flags.
+  const std::string provider_label = ProviderDisplayName(info.provider);
   if (!config_.allow_ytdlp) {
     std::ostringstream oss;
-    oss << "{\"ok\":false,\"code\":\"ytdlp_disabled\",\"provider\":\"youtube\","
-        << "\"official_url\":\""
+    oss << "{\"ok\":false,\"code\":\"ytdlp_disabled\",\"provider\":\""
+        << overtone::analysis::EscapeJsonString(info.provider)
+        << "\",\"official_url\":\""
         << overtone::analysis::EscapeJsonString(info.canonical_url)
-        << "\",\"message\":\"Direct YouTube import is disabled. Restart with --allow-ytdlp (for audio you own or have permission to analyze), upload a local file, or use Capture Tab Audio.\"}";
+        << "\",\"message\":\"Direct "
+        << overtone::analysis::EscapeJsonString(provider_label)
+        << " import is disabled. Restart with --allow-ytdlp (for audio you "
+           "own or have permission to analyze), upload a local file, or use "
+           "Capture Tab Audio.\"}";
     SendHttpString(client, 403, "Forbidden",
                    "application/json; charset=utf-8", oss.str());
     return;
   }
   if (!confirm_rights) {
-    SendJsonError(client, 403, "Forbidden",
-                  "Check the permission confirmation box before importing a URL.",
-                  "permission_required");
+    SendJsonError(
+        client, 403, "Forbidden",
+        "Check the permission confirmation box before importing a URL.",
+        "permission_required");
     return;
   }
   if (!overtone::core::IsExecutableAvailable(config_.ytdlp_path)) {
     SendJsonError(client, 503, "Service Unavailable",
-                  "yt-dlp was not found on PATH. Install yt-dlp and ffmpeg, upload a local WAV/MP3, or use Tab Audio capture.",
+                  "yt-dlp was not found on PATH. Install yt-dlp and ffmpeg, "
+                  "upload a local WAV/MP3, or use Tab Audio capture.",
                   "ytdlp_missing");
     return;
   }
@@ -1385,15 +1849,6 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
   if (ToLowerAscii(req.Header("expect")) == "100-continue") {
     static constexpr char kCont[] = "HTTP/1.1 100 Continue\r\n\r\n";
     if (!SendAll(client, kCont, sizeof(kCont) - 1)) return;
-  }
-
-  std::string instrument = SafeJsonString(&doc, "instrument", "guitar");
-  std::string sep = SafeJsonString(&doc, "separator", "hpss");
-  std::string tr = SafeJsonString(&doc, "transcriber", "poly");
-  if (!IsValidInstrument(instrument) || !IsValidSeparator(sep) ||
-      !IsValidTranscriber(tr)) {
-    SendJsonError(client, 400, "Bad Request", "Invalid pipeline selection");
-    return;
   }
 
   ScopedTempDir tmp_dir;
@@ -1464,12 +1919,13 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
     return;
   }
 
-  std::string imported_title = "YouTube Import";
+  const std::string fallback_title = provider_label + " Import";
+  std::string imported_title = fallback_title;
   if (!proc.stdout_bytes.empty()) {
     std::string raw_title(proc.stdout_bytes.begin(), proc.stdout_bytes.end());
     const auto nl = raw_title.find_first_of("\r\n");
     if (nl != std::string::npos) raw_title.resize(nl);
-    imported_title = SanitizeDisplayTitle(raw_title, "YouTube Import");
+    imported_title = SanitizeDisplayTitle(raw_title, fallback_title);
   }
 
   fs::path downloaded;
@@ -1491,53 +1947,8 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
                   "No audio file produced within size/duration limit");
     return;
   }
-
-  overtone::core::AudioBuffer mix;
-  try {
-    overtone::core::DecodeOptions dopts;
-    dopts.allow_ffmpeg = config_.allow_ffmpeg;
-    dopts.ffmpeg_path = config_.ffmpeg_path;
-    dopts.max_bytes = static_cast<std::size_t>(kMaxDecodedBytes);
-    mix = overtone::core::ReadAudio(downloaded.string(), dopts);
-  } catch (const std::exception& e) {
-    const std::string msg = e.what();
-    if (IsMissingFfmpegError(msg)) {
-      SendJsonError(client, 415, "Unsupported Media Type", msg,
-                    "ffmpeg_missing");
-    } else {
-      SendJsonError(client, 422, "Unprocessable Entity", msg);
-    }
-    return;
-  }
-  if (mix.duration_sec() > config_.max_audio_duration_sec) {
-    SendJsonError(client, 422, "Unprocessable Entity",
-                  "Audio exceeds maximum allowed duration");
-    return;
-  }
-
-  overtone::analysis::LiveAnalyzerConfig acfg;
-  acfg.track_title = imported_title;
-  acfg.instrument = instrument;
-  acfg.separator_backend = sep;
-  acfg.separator_model_path = ResolveModelPath(sep);
-  acfg.transcriber_backend = tr;
-  acfg.transcriber_model_path = ResolveModelPath(tr);
-
-  try {
-    auto next =
-        std::make_shared<overtone::analysis::LiveAnalyzer>(std::move(mix), acfg);
-    ReplaceSession(next);
-    std::uint64_t rev = 0;
-    auto active = GetActiveAnalyzer(&rev);
-    std::string json;
-    {
-      std::lock_guard<std::mutex> alock(analyzer_mutex_);
-      json = BuildStatusJson(rev, *active);
-    }
-    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
-  } catch (const std::exception& e) {
-    SendJsonError(client, 422, "Unprocessable Entity", e.what());
-  }
+  FinalizeImportedAudio(client, downloaded.string(), imported_title, instrument,
+                        sep, tr);
 }
 
 void WebServer::HandleClient(ClientEntry* entry) {
@@ -1625,14 +2036,17 @@ void WebServer::HandleClient(ClientEntry* entry) {
     req.body.resize(static_cast<std::size_t>(content_len));
   }
 
-  if (req.method == "GET" && req.path == "/") {
-    if (!TryServeStaticDist(client, config_.web_dist_dir, "/")) {
+  if ((req.method == "GET" || req.method == "HEAD") && req.path == "/") {
+    const bool head_only = (req.method == "HEAD");
+    if (!TryServeStaticDist(client, config_.web_dist_dir, "/", head_only)) {
       const std::string html = BuildIndexHtml();
-      SendHttpString(client, 200, "OK", "text/html; charset=utf-8", html,
-                     kIndexCspHeader);
+      SendHttpRaw(client, 200, "OK", "text/html; charset=utf-8", html.data(),
+                  html.size(), kIndexCspHeader, !head_only, "no-cache");
     }
-  } else if (req.method == "GET" && req.path.rfind("/api/", 0) != 0 &&
-             TryServeStaticDist(client, config_.web_dist_dir, req.path)) {
+  } else if ((req.method == "GET" || req.method == "HEAD") &&
+             req.path.rfind("/api/", 0) != 0 &&
+             TryServeStaticDist(client, config_.web_dist_dir, req.path,
+                                req.method == "HEAD")) {
     // Served static asset from configured web_dist_dir.
   } else if (req.method == "GET" && req.path == "/api/status") {
     std::uint64_t rev = 0;

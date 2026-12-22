@@ -3,6 +3,7 @@
 #include "overtone/cnn_transcriber/cqt_cnn.h"
 #include "overtone/core/audio_io.h"
 #include "overtone/core/dsp.h"
+#include "overtone/core/process.h"
 #include "overtone/core/synth.h"
 #include "overtone/core/types.h"
 #include "overtone/core/wav.h"
@@ -34,6 +35,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -41,11 +43,13 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -203,18 +207,222 @@ bool HasFlag(int argc, char** argv, const std::string& flag) {
 }
 
 Tuning ResolveTuning(const std::string& instrument) {
-  if (instrument == "guitar") return GuitarStandardTuning();
+  if (instrument == "guitar" || instrument == "vocals") {
+    return GuitarStandardTuning();
+  }
   if (instrument == "dropd") return GuitarDropDTuning();
   if (instrument == "bass") return BassStandardTuning();
   if (instrument == "ukulele") return UkuleleStandardTuning();
-  throw std::invalid_argument("Unknown instrument: " + instrument +
-                              " (expected guitar, dropd, bass, or ukulele)");
+  throw std::invalid_argument(
+      "Unknown instrument: " + instrument +
+      " (expected guitar, dropd, bass, ukulele, or vocals)");
+}
+
+std::string PathToUtf8String(const fs::path& p) {
+  const std::u8string u8 = p.generic_u8string();
+  return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+bool IsRegularFileNoThrow(const fs::path& p) {
+  std::error_code ec;
+  return fs::is_regular_file(p, ec) && !ec;
+}
+
+#ifdef _WIN32
+std::string ToLowerAscii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    out.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return out;
+}
+
+bool StartsWithInsensitive(std::string_view s, std::string_view prefix) {
+  if (s.size() < prefix.size()) return false;
+  return ToLowerAscii(s.substr(0, prefix.size())) == ToLowerAscii(prefix);
+}
+
+bool EndsWithInsensitive(std::string_view s, std::string_view suffix) {
+  if (s.size() < suffix.size()) return false;
+  return ToLowerAscii(s.substr(s.size() - suffix.size())) ==
+         ToLowerAscii(suffix);
+}
+
+fs::path GetEnvPath(const char* name) {
+#ifdef _MSC_VER
+  char* buf = nullptr;
+  std::size_t len = 0;
+  if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return {};
+  fs::path result = (buf[0] != '\0') ? fs::path(buf) : fs::path{};
+  std::free(buf);
+  return result;
+#else
+  const char* val = std::getenv(name);
+  return (val != nullptr && val[0] != '\0') ? fs::path(val) : fs::path{};
+#endif
+}
+
+std::vector<fs::path> ListMatchingSubdirs(const fs::path& parent,
+                                          std::string_view dir_prefix) {
+  std::vector<fs::path> matches;
+  if (parent.empty()) return matches;
+  std::error_code ec;
+  const fs::directory_iterator end;
+  fs::directory_iterator it(
+      parent, fs::directory_options::skip_permission_denied, ec);
+  for (; !ec && it != end; it.increment(ec)) {
+    std::error_code d_ec;
+    if (!it->is_directory(d_ec) || d_ec) continue;
+    const std::string name = PathToUtf8String(it->path().filename());
+    if (dir_prefix.empty() || StartsWithInsensitive(name, dir_prefix)) {
+      matches.push_back(it->path());
+    }
+  }
+  std::sort(matches.begin(), matches.end(), std::greater<fs::path>());
+  return matches;
+}
+
+fs::path FindFileInSubdirGlob(const fs::path& parent,
+                              std::string_view dir_prefix,
+                              const fs::path& rel_file) {
+  for (const auto& dir : ListMatchingSubdirs(parent, dir_prefix)) {
+    const fs::path cand = dir / rel_file;
+    if (IsRegularFileNoThrow(cand)) return cand;
+  }
+  return {};
+}
+
+fs::path FindMatchingFileInDir(const fs::path& dir,
+                               std::string_view file_prefix,
+                               std::string_view file_suffix) {
+  if (dir.empty()) return {};
+  std::vector<fs::path> matches;
+  std::error_code ec;
+  const fs::directory_iterator end;
+  fs::directory_iterator it(
+      dir, fs::directory_options::skip_permission_denied, ec);
+  for (; !ec && it != end; it.increment(ec)) {
+    std::error_code f_ec;
+    if (!it->is_regular_file(f_ec) || f_ec) continue;
+    const std::string name = PathToUtf8String(it->path().filename());
+    if (StartsWithInsensitive(name, file_prefix) &&
+        EndsWithInsensitive(name, file_suffix)) {
+      matches.push_back(it->path());
+    }
+  }
+  if (matches.empty()) return {};
+  std::sort(matches.begin(), matches.end(), std::greater<fs::path>());
+  return matches.front();
+}
+#endif
+
+std::string DiscoverToolExecutable(const std::string& tool_name,
+                                   const std::string& explicit_flag_value) {
+  if (!explicit_flag_value.empty()) return explicit_flag_value;
+  if (overtone::core::IsExecutableAvailable(tool_name)) return tool_name;
+#ifdef _WIN32
+  const fs::path appdata = GetEnvPath("APPDATA");
+  const fs::path localappdata = GetEnvPath("LOCALAPPDATA");
+  const fs::path userprofile = GetEnvPath("USERPROFILE");
+  const fs::path programdata = GetEnvPath("ProgramData");
+
+  if (tool_name == "yt-dlp") {
+    if (!appdata.empty()) {
+      const fs::path hit = FindFileInSubdirGlob(
+          appdata / "Python", "Python", fs::path("Scripts") / "yt-dlp.exe");
+      if (!hit.empty()) return PathToUtf8String(hit);
+    }
+    if (!localappdata.empty()) {
+      const fs::path py_hit = FindFileInSubdirGlob(
+          localappdata / "Programs" / "Python", "Python",
+          fs::path("Scripts") / "yt-dlp.exe");
+      if (!py_hit.empty()) return PathToUtf8String(py_hit);
+      const fs::path wg_hit = FindFileInSubdirGlob(
+          localappdata / "Microsoft" / "WinGet" / "Packages", "yt-dlp.yt-dlp",
+          "yt-dlp.exe");
+      if (!wg_hit.empty()) return PathToUtf8String(wg_hit);
+    }
+    if (!userprofile.empty()) {
+      const fs::path hit = userprofile / ".local" / "bin" / "yt-dlp.exe";
+      if (IsRegularFileNoThrow(hit)) return PathToUtf8String(hit);
+    }
+  } else if (tool_name == "ffmpeg") {
+    if (!localappdata.empty()) {
+      const fs::path wg_root =
+          localappdata / "Microsoft" / "WinGet" / "Packages";
+      for (const auto& pkg : ListMatchingSubdirs(wg_root, "Gyan.FFmpeg")) {
+        const fs::path hit =
+            FindFileInSubdirGlob(pkg, "", fs::path("bin") / "ffmpeg.exe");
+        if (!hit.empty()) return PathToUtf8String(hit);
+      }
+    }
+    const fs::path fixed_ffmpeg("C:/ffmpeg/bin/ffmpeg.exe");
+    if (IsRegularFileNoThrow(fixed_ffmpeg)) {
+      return PathToUtf8String(fixed_ffmpeg);
+    }
+    if (!programdata.empty()) {
+      const fs::path choco = programdata / "chocolatey" / "bin" / "ffmpeg.exe";
+      if (IsRegularFileNoThrow(choco)) return PathToUtf8String(choco);
+    }
+    const fs::path fixed_choco("C:/ProgramData/chocolatey/bin/ffmpeg.exe");
+    if (IsRegularFileNoThrow(fixed_choco)) {
+      return PathToUtf8String(fixed_choco);
+    }
+    if (!appdata.empty()) {
+      for (const auto& py_dir :
+           ListMatchingSubdirs(appdata / "Python", "Python")) {
+        const fs::path hit = FindMatchingFileInDir(
+            py_dir / "site-packages" / "imageio_ffmpeg" / "binaries", "ffmpeg-",
+            ".exe");
+        if (!hit.empty()) return PathToUtf8String(hit);
+      }
+    }
+    if (!localappdata.empty()) {
+      for (const auto& py_dir : ListMatchingSubdirs(
+               localappdata / "Programs" / "Python", "Python")) {
+        const fs::path hit = FindMatchingFileInDir(
+            py_dir / "Lib" / "site-packages" / "imageio_ffmpeg" / "binaries",
+            "ffmpeg-", ".exe");
+        if (!hit.empty()) return PathToUtf8String(hit);
+      }
+    }
+  }
+#endif
+  return tool_name;
+}
+
+std::string DiscoverOnnxModelPath(bool is_separator,
+                                  const std::string& explicit_path) {
+  if (!explicit_path.empty()) return explicit_path;
+  const std::vector<const char*> candidates =
+      is_separator
+          ? std::vector<const char*>{
+                "models/onnx/htdemucs_6s_fp16weights.onnx",
+                "models/onnx/htdemucs_fp16weights.onnx"}
+          : std::vector<const char*>{"models/onnx/basic_pitch_nmp.onnx"};
+  std::error_code ec;
+  const fs::path cwd = fs::current_path(ec);
+  const std::vector<fs::path> roots =
+      ec ? std::vector<fs::path>{fs::path(".")}
+         : std::vector<fs::path>{cwd, cwd.parent_path()};
+  for (const auto& root : roots) {
+    if (root.empty()) continue;
+    for (const char* rel : candidates) {
+      const fs::path cand = root / rel;
+      if (IsRegularFileNoThrow(cand)) return PathToUtf8String(cand);
+    }
+  }
+  return {};
 }
 
 std::string ResolveModelPath(const std::string& backend,
                              const std::string& explicit_path,
-                             const char* default_path) {
+                             const char* default_path, bool is_separator) {
   if (!explicit_path.empty()) return explicit_path;
+  if (backend == "onnx") {
+    return DiscoverOnnxModelPath(is_separator, explicit_path);
+  }
   if (backend != "unet" && backend != "cnn") return {};
   const std::string filename =
       (backend == "unet") ? "unet_synth.ovtmlw" : "cqt_cnn_synth.ovtmlw";
@@ -257,15 +465,16 @@ std::unique_ptr<Separator> MakeSeparator(const std::string& backend,
                                          const std::string& model_path) {
   if (backend == "unet") {
     const std::string path =
-        ResolveModelPath(backend, model_path, OVT_DEFAULT_UNET_MODEL);
+        ResolveModelPath(backend, model_path, OVT_DEFAULT_UNET_MODEL, true);
     return std::make_unique<UNetSeparator>(path);
   }
   if (backend == "hpss") {
     return std::make_unique<HpssSeparator>();
   }
   if (backend == "onnx") {
-    ValidateOnnxSeparator(model_path);
-    return std::make_unique<OnnxDemucsSeparator>(model_path);
+    const std::string path = DiscoverOnnxModelPath(true, model_path);
+    ValidateOnnxSeparator(path);
+    return std::make_unique<OnnxDemucsSeparator>(path);
   }
   throw std::invalid_argument("Unknown separator backend: " + backend +
                               " (expected hpss, unet, or onnx)");
@@ -277,12 +486,13 @@ std::unique_ptr<Transcriber> MakeTranscriber(const std::string& backend,
   if (backend == "poly") return std::make_unique<PolyphonicTranscriber>();
   if (backend == "cnn") {
     const std::string path =
-        ResolveModelPath(backend, model_path, OVT_DEFAULT_CNN_MODEL);
+        ResolveModelPath(backend, model_path, OVT_DEFAULT_CNN_MODEL, false);
     return std::make_unique<CqtCnnTranscriber>(path);
   }
   if (backend == "onnx") {
-    ValidateOnnxTranscriber(model_path);
-    return std::make_unique<OnnxBasicPitchTranscriber>(model_path);
+    const std::string path = DiscoverOnnxModelPath(false, model_path);
+    ValidateOnnxTranscriber(path);
+    return std::make_unique<OnnxBasicPitchTranscriber>(path);
   }
   throw std::invalid_argument("Unknown transcriber backend: " + backend +
                               " (expected yin, poly, cnn, or onnx)");
@@ -320,7 +530,7 @@ void PrintUsage() {
          "[--window-sec F] [--speed F] [--loop] [--json-out path|-] "
          "[--max-frames N]\n"
       << "  overtone serve [input_audio] [--host 127.0.0.1] [--port 8765] "
-         "[--no-open] [--allow-ytdlp] [--ytdlp-path path] [--ffmpeg-path path] "
+         "[--no-open] [--no-ytdlp] [--ytdlp-path path] [--ffmpeg-path path] "
          "[--sep hpss|unet|onnx] [--sep-model path] "
          "[--transcribe yin|poly|cnn|onnx] [--transcribe-model path] "
          "[--instrument guitar|dropd|bass|ukulele] [--fps N] "
@@ -601,11 +811,11 @@ int CmdLive(int argc, char** argv) {
   cfg.separator_backend = GetFlagValue(argc, argv, "--sep", "hpss");
   cfg.separator_model_path = ResolveModelPath(
       cfg.separator_backend, GetFlagValue(argc, argv, "--sep-model"),
-      OVT_DEFAULT_UNET_MODEL);
+      OVT_DEFAULT_UNET_MODEL, true);
   cfg.transcriber_backend = GetFlagValue(argc, argv, "--transcribe", "poly");
   cfg.transcriber_model_path = ResolveModelPath(
       cfg.transcriber_backend, GetFlagValue(argc, argv, "--transcribe-model"),
-      OVT_DEFAULT_CNN_MODEL);
+      OVT_DEFAULT_CNN_MODEL, false);
   cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
   cfg.window_sec = window_sec;
 
@@ -852,28 +1062,32 @@ int CmdServe(int argc, char** argv) {
   const std::uint16_t port = static_cast<std::uint16_t>(ParseStrictInt(
       GetFlagValue(argc, argv, "--port", "8765"), "--port", 0, 65535));
   const bool no_open = HasFlag(argc, argv, "--no-open");
-  const bool allow_ytdlp = HasFlag(argc, argv, "--allow-ytdlp");
-  const std::string ytdlp_path =
-      GetFlagValue(argc, argv, "--ytdlp-path", "yt-dlp");
-  const std::string ffmpeg_path =
-      GetFlagValue(argc, argv, "--ffmpeg-path", "ffmpeg");
+  const bool no_ytdlp = HasFlag(argc, argv, "--no-ytdlp");
+  const bool allow_ytdlp = !no_ytdlp;
+  const std::string ytdlp_path = DiscoverToolExecutable(
+      "yt-dlp", GetFlagValue(argc, argv, "--ytdlp-path"));
+  const std::string ffmpeg_path = DiscoverToolExecutable(
+      "ffmpeg", GetFlagValue(argc, argv, "--ffmpeg-path"));
   const int fps =
       ParseStrictInt(GetFlagValue(argc, argv, "--fps", "15"), "--fps", 2, 30);
   const double window_sec = ParseStrictDouble(
       GetFlagValue(argc, argv, "--window-sec", "0.25"), "--window-sec", 0.05,
       10.0);
 
+  const std::string explicit_sep_model =
+      GetFlagValue(argc, argv, "--sep-model");
+  const std::string explicit_tr_model =
+      GetFlagValue(argc, argv, "--transcribe-model");
+
   LiveAnalyzerConfig cfg;
   cfg.track_title = has_audio_arg ? fs::path(audio_path).stem().string()
                                   : "Demo C Major";
   cfg.separator_backend = GetFlagValue(argc, argv, "--sep", "hpss");
   cfg.separator_model_path = ResolveModelPath(
-      cfg.separator_backend, GetFlagValue(argc, argv, "--sep-model"),
-      OVT_DEFAULT_UNET_MODEL);
+      cfg.separator_backend, explicit_sep_model, OVT_DEFAULT_UNET_MODEL, true);
   cfg.transcriber_backend = GetFlagValue(argc, argv, "--transcribe", "poly");
   cfg.transcriber_model_path = ResolveModelPath(
-      cfg.transcriber_backend, GetFlagValue(argc, argv, "--transcribe-model"),
-      OVT_DEFAULT_CNN_MODEL);
+      cfg.transcriber_backend, explicit_tr_model, OVT_DEFAULT_CNN_MODEL, false);
   cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
   cfg.window_sec = window_sec;
 
@@ -884,7 +1098,10 @@ int CmdServe(int argc, char** argv) {
     ValidateOnnxTranscriber(cfg.transcriber_model_path);
   }
 
-  const AudioBuffer mix = has_audio_arg ? ReadAudio(audio_path) : BuildDemoMix();
+  overtone::core::DecodeOptions dopts;
+  dopts.ffmpeg_path = ffmpeg_path;
+  const AudioBuffer mix =
+      has_audio_arg ? ReadAudio(audio_path, dopts) : BuildDemoMix();
   std::cout << "Analyzing \"" << cfg.track_title << "\" via "
             << cfg.separator_backend << " + " << cfg.transcriber_backend
             << "...\n";
@@ -899,6 +1116,12 @@ int CmdServe(int argc, char** argv) {
   wcfg.ffmpeg_path = ffmpeg_path;
   wcfg.default_unet_model = OVT_DEFAULT_UNET_MODEL;
   wcfg.default_cnn_model = OVT_DEFAULT_CNN_MODEL;
+  wcfg.default_onnx_sep_model = DiscoverOnnxModelPath(
+      true,
+      cfg.separator_backend == "onnx" ? explicit_sep_model : std::string{});
+  wcfg.default_onnx_transcribe_model = DiscoverOnnxModelPath(
+      false,
+      cfg.transcriber_backend == "onnx" ? explicit_tr_model : std::string{});
   {
     std::error_code dist_ec;
     const fs::path dist_cand = fs::current_path(dist_ec) / "web" / "dist";
@@ -912,12 +1135,32 @@ int CmdServe(int argc, char** argv) {
     throw std::runtime_error("Failed to start web UI server: " + err);
   }
 
+  const bool ytdlp_ok = overtone::core::IsExecutableAvailable(ytdlp_path);
+  const bool ffmpeg_ok = overtone::core::IsExecutableAvailable(ffmpeg_path);
   std::cout << "Overtone Studio UI running at " << server.url()
             << " (press Enter to stop)\n";
   if (allow_ytdlp) {
-    std::cout << "Note: --allow-ytdlp enabled (use only with audio you own or "
-                 "have permission to analyze).\n";
+    std::cout << "Permissions: URL import is active for audio you own or have "
+                 "permission to analyze (--no-ytdlp disables it; Spotify uses "
+                 "metadata + live Tab Audio capture).\n";
+  } else {
+    std::cout << "URL import disabled (--no-ytdlp).\n";
   }
+  std::cout << "Tools: yt-dlp=" << (ytdlp_ok ? ytdlp_path : "not found")
+            << " | ffmpeg=" << (ffmpeg_ok ? ffmpeg_path : "not found")
+            << " | onnx_sep="
+            << ((OnnxDemucsSeparator::IsAvailable() &&
+                 !wcfg.default_onnx_sep_model.empty())
+                    ? wcfg.default_onnx_sep_model
+                    : (OnnxDemucsSeparator::IsAvailable() ? "no model"
+                                                          : "disabled"))
+            << " | onnx_transcribe="
+            << ((OnnxBasicPitchTranscriber::IsAvailable() &&
+                 !wcfg.default_onnx_transcribe_model.empty())
+                    ? wcfg.default_onnx_transcribe_model
+                    : (OnnxBasicPitchTranscriber::IsAvailable() ? "no model"
+                                                                : "disabled"))
+            << "\n";
   if (!analyzer->fallback_note().empty()) {
     std::cout << "Note: melody/chord source fell back to "
               << analyzer->fallback_note() << ".\n";

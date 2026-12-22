@@ -29,6 +29,14 @@ target_compile_definitions(overtone PRIVATE
     OVT_DEFAULT_CNN_MODEL="${CMAKE_SOURCE_DIR}/modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw"
 )
 
+if(OVERTONE_ONNXRUNTIME_DLL)
+    add_custom_command(TARGET overtone POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${OVERTONE_ONNXRUNTIME_DLL}"
+            "$<TARGET_FILE_DIR:overtone>"
+        COMMENT "Copying onnxruntime.dll alongside overtone")
+endif()
+
 if(OVERTONE_BUILD_TESTS)
     add_executable(test_pipeline tests/test_pipeline.cpp)
     target_link_libraries(test_pipeline PRIVATE
@@ -48,5 +56,12 @@ if(OVERTONE_BUILD_TESTS)
         OVT_DEFAULT_UNET_MODEL="${CMAKE_SOURCE_DIR}/modules/unet_separator/models/unet_synth.ovtmlw"
         OVT_DEFAULT_CNN_MODEL="${CMAKE_SOURCE_DIR}/modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw"
     )
+    if(OVERTONE_ONNXRUNTIME_DLL)
+        add_custom_command(TARGET test_pipeline POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${OVERTONE_ONNXRUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:test_pipeline>"
+            COMMENT "Copying onnxruntime.dll alongside test_pipeline")
+    endif()
     add_test(NAME pipeline_integration_tests COMMAND test_pipeline)
 endif()

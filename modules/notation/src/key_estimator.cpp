@@ -94,54 +94,90 @@ overtone::core::KeySignature EstimateKey(
   return ScoreChromaProfile(chroma);
 }
 
-overtone::core::KeySignature EstimateKeyFromAudio(
-    const overtone::core::AudioBuffer& audio) {
-  if (audio.empty() || audio.sample_rate <= 0) return {};
+std::array<double, 12> ComputeChromaProfile(
+    const overtone::core::AudioBuffer& audio, double reference_a4_hz) {
+  std::array<double, 12> chroma{};
+  if (audio.empty() || audio.sample_rate <= 0 ||
+      !std::isfinite(reference_a4_hz) || reference_a4_hz <= 0.0) {
+    return chroma;
+  }
 
-  constexpr int kFftSize = 4096;
-  constexpr int kHopSize = 2048;
+  const int fft_size = (audio.sample_rate > 24000) ? 8192 : 4096;
+  const int hop_size = fft_size / 2;
   constexpr double kMinHz = 60.0;
   constexpr double kMaxHz = 4200.0;
   constexpr int kMinMidi = 36;
   constexpr int kMaxMidi = 95;
   constexpr int kNumMidi = kMaxMidi - kMinMidi + 1;
 
-  const overtone::core::Spectrogram spec =
-      overtone::core::Stft(audio, kFftSize, kHopSize, overtone::core::WindowType::kHann);
-  std::array<double, 12> chroma{};
+  const overtone::core::Spectrogram spec = overtone::core::Stft(
+      audio, fft_size, hop_size, overtone::core::WindowType::kHann);
+  if (spec.num_frames <= 0 || spec.num_bins <= 1) return chroma;
 
-  // Average magnitude per MIDI semitone before octave folding so upper octaves
-  // do not dominate due to denser linear FFT bin spacing.
+  const double bin_hz =
+      static_cast<double>(spec.sample_rate) / static_cast<double>(spec.fft_size);
+  const int b_min =
+      std::max(1, static_cast<int>(std::floor(kMinHz / bin_hz)));
+  const int b_max =
+      std::min(spec.num_bins - 1, static_cast<int>(std::ceil(kMaxHz / bin_hz)));
+
+  // Accumulate sequentially over row-major spectrogram frames before folding.
+  std::vector<double> bin_mag_sum(static_cast<std::size_t>(spec.num_bins), 0.0);
+  for (int f = 0; f < spec.num_frames; ++f) {
+    const std::size_t row =
+        static_cast<std::size_t>(f) * static_cast<std::size_t>(spec.num_bins);
+    for (int b = b_min; b <= b_max; ++b) {
+      bin_mag_sum[static_cast<std::size_t>(b)] += static_cast<double>(
+          std::abs(spec.data[row + static_cast<std::size_t>(b)]));
+    }
+  }
+
+  // Only accumulate local spectral peaks with parabolic frequency refinement so
+  // low-octave Hann main-lobe skirts do not bleed into neighboring semitones.
   std::array<double, kNumMidi> midi_energy{};
-  std::array<int, kNumMidi> midi_counts{};
+  for (int b = b_min; b <= b_max; ++b) {
+    const double cur = bin_mag_sum[static_cast<std::size_t>(b)];
+    const double prev = (b > 0) ? bin_mag_sum[static_cast<std::size_t>(b - 1)] : 0.0;
+    const double next = (b + 1 < spec.num_bins)
+                            ? bin_mag_sum[static_cast<std::size_t>(b + 1)]
+                            : 0.0;
+    if (cur <= 1e-12 || cur < prev || cur <= next) continue;
 
-  for (int b = 1; b < spec.num_bins; ++b) {
-    const double hz = spec.BinToHz(b);
+    double delta = 0.0;
+    const double denom = prev - 2.0 * cur + next;
+    if (std::abs(denom) > 1e-12) {
+      delta = std::clamp(0.5 * (prev - next) / denom, -0.5, 0.5);
+    }
+    const double hz = (static_cast<double>(b) + delta) * bin_hz;
     if (hz < kMinHz || hz > kMaxHz) continue;
-    const double midi_f = overtone::core::HzToMidi(hz);
+    const double midi_f = 69.0 + 12.0 * std::log2(hz / reference_a4_hz);
     const int midi = static_cast<int>(std::llround(midi_f));
     if (midi < kMinMidi || midi > kMaxMidi) continue;
     const double detune = midi_f - static_cast<double>(midi);
     const double tuning_w = std::exp(-0.5 * (detune / 0.25) * (detune / 0.25));
-
-    double mag_sum = 0.0;
-    for (int f = 0; f < spec.num_frames; ++f) {
-      mag_sum += static_cast<double>(spec.Mag(f, b));
-    }
-    const std::size_t idx = static_cast<std::size_t>(midi - kMinMidi);
-    midi_energy[idx] += mag_sum * tuning_w;
-    ++midi_counts[idx];
+    midi_energy[static_cast<std::size_t>(midi - kMinMidi)] += cur * tuning_w;
   }
 
   for (int i = 0; i < kNumMidi; ++i) {
-    if (midi_counts[static_cast<std::size_t>(i)] == 0) continue;
-    const double avg = midi_energy[static_cast<std::size_t>(i)] /
-                       static_cast<double>(midi_counts[static_cast<std::size_t>(i)]);
     const int pc = overtone::core::MidiToPitchClass(kMinMidi + i);
-    chroma[static_cast<std::size_t>(pc)] += avg;
+    chroma[static_cast<std::size_t>(pc)] +=
+        midi_energy[static_cast<std::size_t>(i)];
   }
 
-  return ScoreChromaProfile(chroma);
+  double norm_sq = 0.0;
+  for (double v : chroma) norm_sq += v * v;
+  const double norm = std::sqrt(norm_sq);
+  if (norm <= 1e-12) {
+    chroma.fill(0.0);
+    return chroma;
+  }
+  for (double& v : chroma) v /= norm;
+  return chroma;
+}
+
+overtone::core::KeySignature EstimateKeyFromAudio(
+    const overtone::core::AudioBuffer& audio) {
+  return ScoreChromaProfile(ComputeChromaProfile(audio, 440.0));
 }
 
 }  // namespace overtone::notation

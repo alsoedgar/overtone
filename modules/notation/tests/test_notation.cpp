@@ -2,6 +2,7 @@
 #include "overtone/core/types.h"
 #include "overtone/notation/ascii_tab.h"
 #include "overtone/notation/beat_tracker.h"
+#include "overtone/notation/chord_estimator.h"
 #include "overtone/notation/key_estimator.h"
 #include "overtone/notation/musicxml_writer.h"
 #include "overtone/notation/quantizer.h"
@@ -444,6 +445,308 @@ OVT_TEST(AsciiTabLayout) {
   OVT_EXPECT_TRUE(lines[1].find('1') != std::string::npos);
   OVT_EXPECT_TRUE(lines[3].find('2') != std::string::npos);
   OVT_EXPECT_TRUE(lines[4].find('3') != std::string::npos);
+}
+
+namespace {
+
+std::string StripAnsi(const std::string& input) {
+  std::string out;
+  out.reserve(input.size());
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    if (input[i] == '\x1b' && i + 1 < input.size() && input[i + 1] == '[') {
+      i += 2;
+      while (i < input.size() && input[i] != 'm') ++i;
+      continue;
+    }
+    out.push_back(input[i]);
+  }
+  return out;
+}
+
+}  // namespace
+
+OVT_TEST(ComputeChromaProfileTriadAndSilence) {
+  overtone::core::AudioBuffer silence;
+  silence.sample_rate = 44100;
+  silence.channels = 1;
+  silence.samples.assign(44100, 0.0f);
+  const auto zero_chroma = overtone::notation::ComputeChromaProfile(silence);
+  for (double v : zero_chroma) {
+    OVT_EXPECT_NEAR(v, 0.0, 1e-12);
+  }
+
+  const std::vector<overtone::core::SynthNoteSpec> c_triad = {
+      {0.0, 1.5, 48, 0.5f, 1},
+      {0.0, 1.5, 64, 0.5f, 1},
+      {0.0, 1.5, 67, 0.5f, 1},
+  };
+  const auto audio = overtone::core::SynthNotes(c_triad, 44100, 1.5);
+  const auto chroma = overtone::notation::ComputeChromaProfile(audio, 440.0);
+
+  double norm_sq = 0.0;
+  double triad_sq = 0.0;
+  for (int pc = 0; pc < 12; ++pc) {
+    const double v = chroma[static_cast<std::size_t>(pc)];
+    norm_sq += v * v;
+    if (pc == 0 || pc == 4 || pc == 7) {
+      triad_sq += v * v;
+      OVT_EXPECT_TRUE(v > 0.35);
+    }
+  }
+  OVT_EXPECT_NEAR(std::sqrt(norm_sq), 1.0, 1e-6);
+  OVT_EXPECT_TRUE(triad_sq > 0.90);
+}
+
+OVT_TEST(EstimateChordFromPitchClassesTemplatesAndSlash) {
+  using overtone::notation::ChordQuality;
+  using overtone::notation::EstimateChordFromPitchClasses;
+
+  std::array<double, 12> c_maj{};
+  c_maj[0] = 1.0;
+  c_maj[4] = 1.0;
+  c_maj[7] = 1.0;
+  const auto c = EstimateChordFromPitchClasses(c_maj);
+  OVT_EXPECT_EQ(static_cast<int>(c.quality), static_cast<int>(ChordQuality::kMajor));
+  OVT_EXPECT_EQ(c.root_pitch_class, 0);
+  OVT_EXPECT_EQ(c.bass_pitch_class, 0);
+  OVT_EXPECT_EQ(c.symbol, std::string("C"));
+  OVT_EXPECT_TRUE(c.confidence > 0.95f);
+
+  const auto c_over_e = EstimateChordFromPitchClasses(c_maj, 4);
+  OVT_EXPECT_EQ(static_cast<int>(c_over_e.quality),
+                static_cast<int>(ChordQuality::kMajor));
+  OVT_EXPECT_EQ(c_over_e.root_pitch_class, 0);
+  OVT_EXPECT_EQ(c_over_e.bass_pitch_class, 4);
+  OVT_EXPECT_EQ(c_over_e.symbol, std::string("C/E"));
+
+  std::array<double, 12> a_min{};
+  a_min[9] = 1.0;
+  a_min[0] = 1.0;
+  a_min[4] = 1.0;
+  const auto am = EstimateChordFromPitchClasses(a_min);
+  OVT_EXPECT_EQ(static_cast<int>(am.quality),
+                static_cast<int>(ChordQuality::kMinor));
+  OVT_EXPECT_EQ(am.root_pitch_class, 9);
+  OVT_EXPECT_EQ(am.symbol, std::string("Am"));
+
+  std::array<double, 12> g7_pc{};
+  g7_pc[7] = 1.0;
+  g7_pc[11] = 1.0;
+  g7_pc[2] = 1.0;
+  g7_pc[5] = 1.0;
+  const auto g7 = EstimateChordFromPitchClasses(g7_pc);
+  OVT_EXPECT_EQ(static_cast<int>(g7.quality),
+                static_cast<int>(ChordQuality::kDom7));
+  OVT_EXPECT_EQ(g7.root_pitch_class, 7);
+  OVT_EXPECT_EQ(g7.symbol, std::string("G7"));
+
+  std::array<double, 12> silence{};
+  const auto nc = EstimateChordFromPitchClasses(silence);
+  OVT_EXPECT_EQ(static_cast<int>(nc.quality),
+                static_cast<int>(ChordQuality::kNone));
+  OVT_EXPECT_EQ(nc.symbol, std::string("N/C"));
+  OVT_EXPECT_NEAR(nc.confidence, 0.0f, 1e-6f);
+
+  std::array<double, 12> flat_noise;
+  flat_noise.fill(1.0);
+  const auto nc_noise = EstimateChordFromPitchClasses(flat_noise);
+  OVT_EXPECT_EQ(static_cast<int>(nc_noise.quality),
+                static_cast<int>(ChordQuality::kNone));
+  OVT_EXPECT_EQ(nc_noise.symbol, std::string("N/C"));
+}
+
+OVT_TEST(EstimateChordsProgressionSymbolicAndAudio) {
+  overtone::core::BeatGrid grid;
+  grid.bpm = 120.0;
+  grid.time_signature = {4, 4};
+  for (int i = 0; i <= 16; ++i) {
+    grid.beats_sec.push_back(static_cast<double>(i) * 0.5);
+  }
+
+  // C -> G -> Am -> F, 2 seconds (4 beats) per chord.
+  const std::vector<std::vector<int>> prog = {
+      {48, 52, 55, 60},  // C
+      {43, 55, 59, 62},  // G
+      {45, 52, 57, 60},  // Am
+      {41, 53, 57, 60},  // F
+  };
+  std::vector<overtone::core::NoteEvent> notes;
+  std::vector<overtone::core::SynthNoteSpec> synth_specs;
+  for (std::size_t i = 0; i < prog.size(); ++i) {
+    const double t0 = static_cast<double>(i) * 2.0;
+    const double t1 = t0 + 2.0;
+    for (int midi : prog[i]) {
+      notes.push_back({t0, t1, midi, 0.85f, 1.0f, "guitar", {}});
+      synth_specs.push_back({t0, t1, midi, 0.35f, 3});
+    }
+  }
+
+  overtone::notation::ChordEstimatorConfig cfg;
+  cfg.beats_per_chord = 1;
+  cfg.min_confidence = 0.35f;
+  cfg.transition_penalty = 0.15f;
+
+  const auto sym_chords = overtone::notation::EstimateChords(notes, grid, cfg);
+  OVT_EXPECT_EQ(sym_chords.size(), std::size_t{4});
+  OVT_EXPECT_EQ(sym_chords[0].symbol, std::string("C"));
+  OVT_EXPECT_EQ(sym_chords[1].symbol, std::string("G"));
+  OVT_EXPECT_EQ(sym_chords[2].symbol, std::string("Am"));
+  OVT_EXPECT_EQ(sym_chords[3].symbol, std::string("F"));
+
+  const auto audio = overtone::core::SynthNotes(synth_specs, 44100, 8.0);
+  const auto aud_chords =
+      overtone::notation::EstimateChordsFromAudio(audio, grid, cfg);
+  OVT_EXPECT_EQ(aud_chords.size(), std::size_t{4});
+  OVT_EXPECT_EQ(aud_chords[0].symbol, std::string("C"));
+  OVT_EXPECT_EQ(aud_chords[1].symbol, std::string("G"));
+  OVT_EXPECT_EQ(aud_chords[2].symbol, std::string("Am"));
+  OVT_EXPECT_EQ(aud_chords[3].symbol, std::string("F"));
+}
+
+OVT_TEST(MusicXmlWriterHarmonyChords) {
+  overtone::notation::QuantizedScore score;
+  score.key = {0, false, 0, 0.9};
+  score.time_signature = {4, 4};
+  score.bpm = 120.0;
+  score.divisions = 4;
+
+  overtone::notation::QuantizedMeasure m1;
+  m1.number = 1;
+  m1.notes.push_back({60, 0, 16, 0.8f, false, false, false});
+  overtone::notation::QuantizedMeasure m2;
+  m2.number = 2;
+  m2.notes.push_back({55, 16, 8, 0.8f, false, false, false});
+  m2.notes.push_back({57, 24, 8, 0.8f, false, false, false});
+  score.measures = {m1, m2};
+
+  overtone::notation::ChordEvent c_over_e;
+  c_over_e.start_sec = 0.0;
+  c_over_e.end_sec = 1.0;
+  c_over_e.root_pitch_class = 0;
+  c_over_e.bass_pitch_class = 4;
+  c_over_e.quality = overtone::notation::ChordQuality::kMajor;
+  c_over_e.symbol = "C/E";
+
+  overtone::notation::ChordEvent g7;
+  g7.start_sec = 1.0;
+  g7.end_sec = 2.0;
+  g7.root_pitch_class = 7;
+  g7.bass_pitch_class = 7;
+  g7.quality = overtone::notation::ChordQuality::kDom7;
+  g7.symbol = "G7";
+
+  overtone::notation::ChordEvent am;
+  am.start_sec = 2.0;
+  am.end_sec = 4.0;
+  am.root_pitch_class = 9;
+  am.bass_pitch_class = 9;
+  am.quality = overtone::notation::ChordQuality::kMinor;
+  am.symbol = "Am";
+
+  overtone::notation::MusicXmlOptions opts_off;
+  opts_off.include_chords = false;
+  opts_off.chords = {c_over_e, g7, am};
+  const std::string xml_off = overtone::notation::RenderMusicXml(score, {}, opts_off);
+  const std::string xml_default = overtone::notation::RenderMusicXml(score, {});
+  OVT_EXPECT_EQ(xml_off, xml_default);
+  OVT_EXPECT_TRUE(xml_off.find("<harmony>") == std::string::npos);
+
+  overtone::notation::MusicXmlOptions opts_on;
+  opts_on.include_chords = true;
+  opts_on.chords = {c_over_e, g7, am};
+  const std::string xml_on = overtone::notation::RenderMusicXml(score, {}, opts_on);
+  OVT_EXPECT_TRUE(IsWellFormedXml(xml_on));
+  OVT_EXPECT_TRUE(xml_on.find("<harmony>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml_on.find("<root-step>C</root-step>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml_on.find("<kind>major</kind>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml_on.find("<bass>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml_on.find("<bass-step>E</bass-step>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml_on.find("<root-step>G</root-step>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml_on.find("<kind>dominant</kind>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml_on.find("<root-step>A</root-step>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml_on.find("<kind>minor</kind>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml_on.find("<backup>") != std::string::npos);
+  OVT_EXPECT_TRUE(xml_on.find("<forward>") != std::string::npos);
+}
+
+OVT_TEST(ScrollingAsciiTabWindowPlayheadAndCollisions) {
+  const std::vector<overtone::core::TabNote> notes = {
+      {1, 12, 76, 4, 1, 0.8f},
+      {1, 14, 78, 5, 1, 0.8f},
+      {2, 10, 69, 20, 2, 0.8f},
+      {6, 3, 43, 40, 4, 0.8f},  // Outside [0, 32) window.
+  };
+
+  overtone::notation::ScrollingTabOptions opts;
+  opts.start_tick = 0;
+  opts.window_ticks = 32;
+  opts.playhead_tick = 5;
+  opts.max_width_chars = 60;
+  opts.use_ansi = false;
+  opts.show_beat_ruler = true;
+
+  const std::string plain = overtone::notation::RenderScrollingAsciiTab(
+      notes, overtone::notation::GuitarStandardTuning(), 4, 4, opts);
+  OVT_EXPECT_TRUE(plain.find("\x1b[") == std::string::npos);
+  const auto plain_lines = SplitLines(plain);
+  // Ruler + 6 strings + playhead marker line.
+  OVT_EXPECT_EQ(plain_lines.size(), std::size_t{8});
+  for (const auto& line : plain_lines) {
+    OVT_EXPECT_TRUE(static_cast<int>(line.size()) <= opts.max_width_chars);
+  }
+  OVT_EXPECT_TRUE(plain_lines[1].find("12-14") != std::string::npos);
+  OVT_EXPECT_TRUE(plain_lines[2].find("10") != std::string::npos);
+  OVT_EXPECT_TRUE(plain_lines[6].find('3') == std::string::npos);
+  const auto caret_pos = plain_lines[7].find('^');
+  OVT_EXPECT_TRUE(caret_pos != std::string::npos);
+  OVT_EXPECT_EQ(plain_lines[1][caret_pos], '1');
+
+  // ANSI highlight enabled preserves visible line width.
+  opts.use_ansi = true;
+  const std::string ansi = overtone::notation::RenderScrollingAsciiTab(
+      notes, overtone::notation::GuitarStandardTuning(), 4, 4, opts);
+  OVT_EXPECT_TRUE(ansi.find("\x1b[") != std::string::npos);
+  OVT_EXPECT_TRUE(ansi.find("\x1b[0m") != std::string::npos);
+  const auto ansi_lines = SplitLines(ansi);
+  OVT_EXPECT_EQ(ansi_lines.size(), std::size_t{8});
+  for (const auto& line : ansi_lines) {
+    OVT_EXPECT_TRUE(static_cast<int>(StripAnsi(line).size()) <= opts.max_width_chars);
+  }
+
+  // Scrolled window exposes tick 40 and hides ticks 4..5 and playhead.
+  opts.start_tick = 24;
+  opts.window_ticks = 20;
+  opts.playhead_tick = -1;
+  opts.use_ansi = false;
+  opts.show_beat_ruler = false;
+  const std::string scrolled = overtone::notation::RenderScrollingAsciiTab(
+      notes, overtone::notation::GuitarStandardTuning(), 4, 4, opts);
+  const auto scrolled_lines = SplitLines(scrolled);
+  OVT_EXPECT_EQ(scrolled_lines.size(), std::size_t{6});
+  OVT_EXPECT_TRUE(scrolled_lines[0].find("12") == std::string::npos);
+  OVT_EXPECT_TRUE(scrolled_lines[5].find('3') != std::string::npos);
+
+  // Compressed window clamps width and preserves adjacent two-digit frets.
+  overtone::notation::ScrollingTabOptions tight_opts;
+  tight_opts.start_tick = 0;
+  tight_opts.window_ticks = 64;
+  tight_opts.playhead_tick = 8;
+  tight_opts.max_width_chars = 36;
+  tight_opts.use_ansi = false;
+  tight_opts.show_beat_ruler = true;
+  const std::vector<overtone::core::TabNote> tight_notes = {
+      {1, 12, 76, 8, 1, 0.8f},
+      {1, 14, 78, 9, 1, 0.8f},
+  };
+  const std::string tight = overtone::notation::RenderScrollingAsciiTab(
+      tight_notes, overtone::notation::GuitarStandardTuning(), 4, 4, tight_opts);
+  const auto tight_lines = SplitLines(tight);
+  OVT_EXPECT_EQ(tight_lines.size(), std::size_t{8});
+  for (const auto& line : tight_lines) {
+    OVT_EXPECT_TRUE(static_cast<int>(line.size()) <= tight_opts.max_width_chars);
+  }
+  OVT_EXPECT_TRUE(tight_lines[1].find("12") != std::string::npos);
+  OVT_EXPECT_TRUE(tight_lines[1].find("14") != std::string::npos);
 }
 
 OVT_MAIN()

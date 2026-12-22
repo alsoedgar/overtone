@@ -2,6 +2,7 @@
 #define OVT_NOTATION_MUSICXML_WRITER_H_
 
 #include "overtone/core/types.h"
+#include "overtone/notation/chord_estimator.h"
 #include "overtone/notation/quantizer.h"
 #include "overtone/notation/tab_solver.h"
 
@@ -15,6 +16,8 @@ struct MusicXmlOptions {
   std::string part_name = "Guitar";
   bool include_tab = true;
   Tuning tuning = GuitarStandardTuning();
+  bool include_chords = false;
+  std::vector<ChordEvent> chords;
 };
 
 // Renders a quantized score and optional tablature positions as MusicXML 4.0.

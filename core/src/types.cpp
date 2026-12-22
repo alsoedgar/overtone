@@ -1,11 +1,11 @@
-#include "mna/core/types.h"
+#include "overtone/core/types.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <stdexcept>
 
-namespace mna::core {
+namespace overtone::core {
 
 AudioBuffer AudioBuffer::ToMono() const {
   AudioBuffer out;
@@ -135,4 +135,4 @@ std::string MidiToNoteName(int midi, bool use_flats) {
   return PitchClassName(midi, use_flats) + std::to_string(MidiToOctave(midi));
 }
 
-}  // namespace mna::core
+}  // namespace overtone::core

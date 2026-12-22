@@ -1,4 +1,4 @@
-#include "mna/ml/layers.h"
+#include "overtone/ml/layers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -6,7 +6,7 @@
 #include <random>
 #include <stdexcept>
 
-namespace mna::ml {
+namespace overtone::ml {
 namespace {
 
 void ValidateTensorStorage(const Tensor& t, const char* ctx) {
@@ -717,4 +717,4 @@ Tensor Tanh::Backward(const Tensor& d_out) {
   return d_input;
 }
 
-}  // namespace mna::ml
+}  // namespace overtone::ml

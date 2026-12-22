@@ -1,10 +1,10 @@
-#include "mna/ml/optimizer.h"
+#include "overtone/ml/optimizer.h"
 
 #include <cmath>
 #include <stdexcept>
 #include <utility>
 
-namespace mna::ml {
+namespace overtone::ml {
 
 AdamOptimizer::AdamOptimizer(std::vector<Parameter*> params, AdamConfig config)
     : params_(std::move(params)), config_(config) {
@@ -109,4 +109,4 @@ void AdamOptimizer::Step() {
   }
 }
 
-}  // namespace mna::ml
+}  // namespace overtone::ml

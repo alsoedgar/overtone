@@ -1,6 +1,6 @@
 #include "dataset.h"
 
-#include "mna/core/synth.h"
+#include "overtone/core/synth.h"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +8,7 @@
 #include <numbers>
 #include <random>
 
-namespace mna::cnn_transcriber {
+namespace overtone::cnn_transcriber {
 namespace {
 
 constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
@@ -31,13 +31,13 @@ struct RichNoteSpec {
   bool random_phase = false;
 };
 
-mna::core::AudioBuffer RenderClipAudio(const std::vector<RichNoteSpec>& notes,
+overtone::core::AudioBuffer RenderClipAudio(const std::vector<RichNoteSpec>& notes,
                                        int sample_rate,
                                        double duration_sec,
                                        std::mt19937& rng) {
   const std::size_t total_frames = static_cast<std::size_t>(
       std::ceil(std::max(0.0, duration_sec) * static_cast<double>(sample_rate)));
-  mna::core::AudioBuffer out;
+  overtone::core::AudioBuffer out;
   out.sample_rate = sample_rate;
   out.channels = 1;
   out.samples.assign(total_frames, 0.0f);
@@ -59,7 +59,7 @@ mna::core::AudioBuffer RenderClipAudio(const std::vector<RichNoteSpec>& notes,
     }
 
     const double f_hz =
-        mna::core::MidiToHz(static_cast<double>(n.midi_pitch) + n.detune_cents / 100.0);
+        overtone::core::MidiToHz(static_cast<double>(n.midi_pitch) + n.detune_cents / 100.0);
     const int max_h = std::max(1, n.num_harmonics);
 
     std::vector<double> weights;
@@ -210,7 +210,7 @@ double BceScalar(double z, double y) {
 }  // namespace
 
 std::vector<DatasetClip> GenerateSyntheticDataset(
-    const CqtCnnConfig& config, const mna::spectral::CqtKernelBank& bank,
+    const CqtCnnConfig& config, const overtone::spectral::CqtKernelBank& bank,
     const DatasetSpec& spec) {
   std::vector<DatasetClip> clips;
   clips.reserve(static_cast<std::size_t>(spec.num_clips));
@@ -327,10 +327,10 @@ std::vector<DatasetClip> GenerateSyntheticDataset(
       }
     }
 
-    mna::core::AudioBuffer audio =
+    overtone::core::AudioBuffer audio =
         RenderClipAudio(specs, config.sample_rate, spec.clip_duration_sec, rng);
     if (!synth_like && unit(rng) < 0.8) {
-      audio = mna::core::AddWhiteNoiseSnr(audio, snr_dist(rng),
+      audio = overtone::core::AddWhiteNoiseSnr(audio, snr_dist(rng),
                                           spec.seed + static_cast<std::uint32_t>(ci * 97 + 13));
     }
 
@@ -407,7 +407,7 @@ EvalMetrics EvaluateDataset(CqtPitchOnsetCnn& model,
       for (int t = start; t < end; ++t) {
         indices.push_back(t);
       }
-      const mna::ml::Tensor x =
+      const overtone::ml::Tensor x =
           BuildContextBatch(clip.features, indices, config.context_frames);
       const CnnLogits logits = model.Forward(x);
 
@@ -456,7 +456,7 @@ EvalMetrics EvaluateDataset(CqtPitchOnsetCnn& model,
     }
 
     // One-to-one note onset matching with +/-50 ms tolerance on exact MIDI pitch.
-    const std::vector<mna::core::NoteEvent> decoded =
+    const std::vector<overtone::core::NoteEvent> decoded =
         DecodeNotes(pred, clip.features, config, "other");
     std::vector<bool> ref_matched(clip.notes.size(), false);
     for (const auto& ev : decoded) {
@@ -505,4 +505,4 @@ EvalMetrics EvaluateDataset(CqtPitchOnsetCnn& model,
   return m;
 }
 
-}  // namespace mna::cnn_transcriber
+}  // namespace overtone::cnn_transcriber

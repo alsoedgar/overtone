@@ -1,6 +1,6 @@
-# `mna_unet_separator` — Pure C++20 Spectral U-Net 4-Stem Separator
+# `ovt_unet_separator` — Pure C++20 Spectral U-Net 4-Stem Separator
 
-A compact, self-contained 4-stem audio source separator (`vocals`, `bass`, `drums`, `other`) trained from scratch in pure C++20 on top of `mna_core` and `mna_ml`, with zero Python, PyTorch, or ONNX dependencies.
+A compact, self-contained 4-stem audio source separator (`vocals`, `bass`, `drums`, `other`) trained from scratch in pure C++20 on top of `ovt_core` and `ovt_ml`, with zero Python, PyTorch, or ONNX dependencies.
 
 ## Architecture
 
@@ -38,19 +38,19 @@ Input [N, 1, 64, 16]
 Output masks [N, 4, 64, 16]  (vocals, bass, drums, other)
 ```
 
-Total trainable parameters: **7,220** (`models/unet_synth.mnamlw`: **29,328 bytes** in `MNAMLW01` little-endian binary format).
+Total trainable parameters: **7,220** (`models/unet_synth.ovtmlw`: **29,328 bytes** in `OVTMLW01` little-endian binary format).
 
-During inference (`UNetSeparator::Separate`), sliding-window patches (50% overlap, floored Hann patch window) predict 64-band soft masks that are piecewise-linearly interpolated between band centers back to 257 STFT bins, renormalized to sum to 1.0 at every time-frequency bin (exact partition-of-unity), applied to the complex STFT (shared across channels for stereo mixes), and inverted via `mna::core::Istft`. Inputs whose sample rate differs from `config.sample_rate` are resampled for analysis/synthesis and returned at the original rate and frame count.
+During inference (`UNetSeparator::Separate`), sliding-window patches (50% overlap, floored Hann patch window) predict 64-band soft masks that are piecewise-linearly interpolated between band centers back to 257 STFT bins, renormalized to sum to 1.0 at every time-frequency bin (exact partition-of-unity), applied to the complex STFT (shared across channels for stereo mixes), and inverted via `overtone::core::Istft`. Inputs whose sample rate differs from `config.sample_rate` are resampled for analysis/synthesis and returned at the original rate and frame count.
 
 ## Training Benchmark (Synthetic Multitrack Stems)
 
-Training uses `train_unet` with AdamW (`mna::ml::AdamOptimizer`, `grad_clip_norm = 5.0`) minimizing MSE against power-domain ideal ratio masks (`M_s = |S_s|^2 / (sum_k |S_k|^2 + eps)`).
+Training uses `train_unet` with AdamW (`overtone::ml::AdamOptimizer`, `grad_clip_norm = 5.0`) minimizing MSE against power-domain ideal ratio masks (`M_s = |S_s|^2 / (sum_k |S_k|^2 + eps)`).
 
-Command used to produce `models/unet_synth.mnamlw` (Release build, GCC 14.2.0, `-O3`, single-threaded CPU):
+Command used to produce `models/unet_synth.ovtmlw` (Release build, GCC 14.2.0, `-O3`, single-threaded CPU):
 
 ```text
 train_unet --epochs 20 --train-clips 20 --val-clips 6 --lr 0.004 --mag-weight 0.0 --seed 42 \
-  --output modules/unet_separator/models/unet_synth.mnamlw
+  --output modules/unet_separator/models/unet_synth.ovtmlw
 ```
 
 - Train patches: `260` (20 clips × 1.6 s, non-overlapping 16-frame patches, seeds `1042..1061`)
@@ -69,13 +69,13 @@ train_unet --epochs 20 --train-clips 20 --val-clips 6 --lr 0.004 --mag-weight 0.
 | Model | vocals | bass | drums | other | mean |
 |---|---:|---:|---:|---:|---:|
 | Untrained (`seed=42`) | 1.06 | 1.63 | 0.11 | -0.97 | 0.46 |
-| Trained (`unet_synth.mnamlw`) | **7.80** | **11.22** | **6.52** | **4.83** | **7.59** |
+| Trained (`unet_synth.ovtmlw`) | **7.80** | **11.22** | **6.52** | **4.83** | **7.59** |
 | Gain vs. untrained | +6.74 | +9.59 | +6.41 | +5.80 | **+7.13** |
 | 64-band Oracle IRM upper bound | 10.62 | 14.81 | 8.96 | 8.29 | 10.67 |
 
 Per-stem validation mask MSE (`target_mean -> pred_mean`): `vocals=0.0504 (0.24->0.24)`, `bass=0.0203 (0.15->0.15)`, `drums=0.0344 (0.28->0.30)`, `other=0.0577 (0.33->0.29)`.
 
-> **Scope & Limitations:** The committed `models/unet_synth.mnamlw` checkpoint is trained solely on the deterministic synthetic 4-stem generator (vibrato mid-band harmonic melody, low-register harmonic bassline, kick/snare/hi-hat hits, and upper-mid polyphonic chord pads). It serves as a reproducible, ground-up C++20 training and inference benchmark; separating real-world commercial recordings requires training on real multitrack datasets such as MUSDB18 (with substantially larger capacity and GPU/SIMD acceleration).
+> **Scope & Limitations:** The committed `models/unet_synth.ovtmlw` checkpoint is trained solely on the deterministic synthetic 4-stem generator (vibrato mid-band harmonic melody, low-register harmonic bassline, kick/snare/hi-hat hits, and upper-mid polyphonic chord pads). It serves as a reproducible, ground-up C++20 training and inference benchmark; separating real-world commercial recordings requires training on real multitrack datasets such as MUSDB18 (with substantially larger capacity and GPU/SIMD acceleration).
 
 ## CLI Usage
 
@@ -91,4 +91,4 @@ Registered in CTest as `unet_separator_unit_tests` (`test_unet_separator`):
 - Forward output shapes, bounds, nonzero finite gradients, and central finite-difference gradient verification across encoder, bottleneck, decoder, skip path, and output head.
 - `SaveWeights` / `LoadWeights` round-trip exact mask identity.
 - Short end-to-end training loop reducing train/validation MSE and lifting validation mask argmax accuracy.
-- `UNetSeparator::Separate` shape/sample-rate preservation, partition-of-unity reconstruction (`> 40 dB`), and held-out SDR improvement over untrained weights using `models/unet_synth.mnamlw`.
+- `UNetSeparator::Separate` shape/sample-rate preservation, partition-of-unity reconstruction (`> 40 dB`), and held-out SDR improvement over untrained weights using `models/unet_synth.ovtmlw`.

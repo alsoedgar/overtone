@@ -1,4 +1,4 @@
-#include "mna/notation/musicxml_writer.h"
+#include "overtone/notation/musicxml_writer.h"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace mna::notation {
+namespace overtone::notation {
 namespace {
 
 struct SpelledPitch {
@@ -65,13 +65,13 @@ SpelledPitch SpellMidiPitch(int midi_pitch, bool use_flats) {
   static constexpr std::array<int, 12> kFlatAlters = {
       0, -1, 0, -1, 0, 0, -1, 0, -1, 0, -1, 0};
 
-  const int pc = mna::core::MidiToPitchClass(midi_pitch);
+  const int pc = overtone::core::MidiToPitchClass(midi_pitch);
   SpelledPitch sp;
   sp.step = use_flats ? kFlatSteps[static_cast<std::size_t>(pc)]
                       : kSharpSteps[static_cast<std::size_t>(pc)];
   sp.alter = use_flats ? kFlatAlters[static_cast<std::size_t>(pc)]
                        : kSharpAlters[static_cast<std::size_t>(pc)];
-  sp.octave = mna::core::MidiToOctave(midi_pitch);
+  sp.octave = overtone::core::MidiToOctave(midi_pitch);
   return sp;
 }
 
@@ -177,7 +177,7 @@ using TabLookupKey = std::pair<int, int>;  // (tick, midi_pitch)
 
 void EmitNoteSegments(std::ostringstream& out, const QuantizedNote& qn,
                       int voice, bool is_chord, bool use_flats,
-                      bool include_tab, const mna::core::TabNote* tab_match,
+                      bool include_tab, const overtone::core::TabNote* tab_match,
                       const std::vector<DurationSpec>& dur_table) {
   const auto parts = DecomposeDuration(qn.duration_ticks, dur_table);
   const SpelledPitch sp = SpellMidiPitch(qn.midi_pitch, use_flats);
@@ -286,7 +286,7 @@ void EmitAttributes(std::ostringstream& out, const QuantizedScore& score,
 }  // namespace
 
 std::string RenderMusicXml(const QuantizedScore& score,
-                           const std::vector<mna::core::TabNote>& tab_notes,
+                           const std::vector<overtone::core::TabNote>& tab_notes,
                            const MusicXmlOptions& options) {
   const int divisions = std::max(1, score.divisions);
   const int beats = std::max(1, score.time_signature.numerator);
@@ -299,13 +299,13 @@ std::string RenderMusicXml(const QuantizedScore& score,
   const auto dur_table = BuildDurationTable(divisions);
   const std::string tempo_str = FormatTempo(score.bpm);
 
-  std::map<TabLookupKey, std::vector<const mna::core::TabNote*>> tab_map;
+  std::map<TabLookupKey, std::vector<const overtone::core::TabNote*>> tab_map;
   for (const auto& tn : tab_notes) {
     tab_map[{tn.tick, tn.midi_pitch}].push_back(&tn);
   }
   std::map<TabLookupKey, std::size_t> tab_cursor;
 
-  auto find_tab = [&](const QuantizedNote& qn) -> const mna::core::TabNote* {
+  auto find_tab = [&](const QuantizedNote& qn) -> const overtone::core::TabNote* {
     const TabLookupKey key{qn.start_tick, qn.midi_pitch};
     const auto it = tab_map.find(key);
     if (it == tab_map.end() || it->second.empty()) return nullptr;
@@ -326,7 +326,7 @@ std::string RenderMusicXml(const QuantizedScore& score,
       << "  </work>\n"
       << "  <identification>\n"
       << "    <encoding>\n"
-      << "      <software>MusicNoteAI</software>\n"
+      << "      <software>Overtone</software>\n"
       << "    </encoding>\n"
       << "  </identification>\n"
       << "  <part-list>\n"
@@ -439,7 +439,7 @@ std::string RenderMusicXml(const QuantizedScore& score,
 }
 
 bool WriteMusicXml(const std::string& path, const QuantizedScore& score,
-                   const std::vector<mna::core::TabNote>& tab_notes,
+                   const std::vector<overtone::core::TabNote>& tab_notes,
                    const MusicXmlOptions& options) {
   std::ofstream file(path, std::ios::binary | std::ios::trunc);
   if (!file.is_open()) return false;
@@ -448,4 +448,4 @@ bool WriteMusicXml(const std::string& path, const QuantizedScore& score,
   return file.good();
 }
 
-}  // namespace mna::notation
+}  // namespace overtone::notation

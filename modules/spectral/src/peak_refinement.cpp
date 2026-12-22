@@ -1,4 +1,4 @@
-#include "mna/spectral/peak_refinement.h"
+#include "overtone/spectral/peak_refinement.h"
 
 #include <algorithm>
 #include <cmath>
@@ -6,7 +6,7 @@
 #include <numbers>
 #include <stdexcept>
 
-namespace mna::spectral {
+namespace overtone::spectral {
 namespace {
 
 constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
@@ -14,7 +14,7 @@ constexpr double kLogMagFloor = 1e-12;
 constexpr float kMinCoherentPrevRatio = 0.05f;
 constexpr float kMinBinNorm = 1e-24f;
 
-double ComputeBinInstantaneousFreq(const mna::core::Spectrogram& spec,
+double ComputeBinInstantaneousFreq(const overtone::core::Spectrogram& spec,
                                    int frame, int bin) {
   const double nominal_hz = spec.BinToHz(bin);
   if (frame <= 0 || bin <= 0 || bin >= spec.num_bins - 1 ||
@@ -63,7 +63,7 @@ double ParabolicInterpolatePeak(float left_mag, float center_mag,
 }
 
 std::vector<double> EstimateInstantaneousFrequencies(
-    const mna::core::Spectrogram& spec) {
+    const overtone::core::Spectrogram& spec) {
   if (spec.num_frames <= 0 || spec.num_bins <= 0 || spec.fft_size <= 0 ||
       spec.hop_size <= 0 || spec.sample_rate <= 0) {
     return {};
@@ -88,7 +88,7 @@ std::vector<double> EstimateInstantaneousFrequencies(
 }
 
 std::vector<RefinedPeak> ExtractRefinedPeaks(
-    const mna::core::Spectrogram& spec, int frame, float min_db_below_peak,
+    const overtone::core::Spectrogram& spec, int frame, float min_db_below_peak,
     std::size_t max_peaks) {
   if (frame < 0 || frame >= spec.num_frames || spec.num_bins < 3 ||
       max_peaks == 0 || spec.fft_size <= 0 || spec.sample_rate <= 0) {
@@ -143,7 +143,7 @@ std::vector<RefinedPeak> ExtractRefinedPeaks(
 
     peaks.push_back(RefinedPeak{
         refined_hz,
-        mna::core::HzToMidi(refined_hz),
+        overtone::core::HzToMidi(refined_hz),
         center,
         k,
     });
@@ -160,4 +160,4 @@ std::vector<RefinedPeak> ExtractRefinedPeaks(
   return peaks;
 }
 
-}  // namespace mna::spectral
+}  // namespace overtone::spectral

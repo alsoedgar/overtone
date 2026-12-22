@@ -1,7 +1,7 @@
-#include "mna/transcription/polyphonic_transcriber.h"
+#include "overtone/transcription/polyphonic_transcriber.h"
 
-#include "mna/core/dsp.h"
-#include "mna/transcription/onset_detector.h"
+#include "overtone/core/dsp.h"
+#include "overtone/transcription/onset_detector.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace mna::transcription {
+namespace overtone::transcription {
 namespace {
 
 constexpr float kMinFramePeak = 1e-3f;
@@ -47,8 +47,8 @@ PolyphonicTranscriber::PolyphonicTranscriber() = default;
 PolyphonicTranscriber::PolyphonicTranscriber(PolyphonicConfig config)
     : config_(std::move(config)) {}
 
-std::vector<mna::core::NoteEvent> PolyphonicTranscriber::Transcribe(
-    const mna::core::AudioBuffer& audio, const std::string& instrument) const {
+std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
+    const overtone::core::AudioBuffer& audio, const std::string& instrument) const {
   if (audio.empty() || audio.sample_rate <= 0 ||
       config_.target_sample_rate <= 0 || config_.fft_size <= 0 ||
       config_.hop_size <= 0 || config_.min_midi > config_.max_midi ||
@@ -56,16 +56,16 @@ std::vector<mna::core::NoteEvent> PolyphonicTranscriber::Transcribe(
     return {};
   }
 
-  const mna::core::AudioBuffer mono_src =
+  const overtone::core::AudioBuffer mono_src =
       audio.channels == 1 ? audio : audio.ToMono();
-  const mna::core::AudioBuffer mono =
+  const overtone::core::AudioBuffer mono =
       (mono_src.sample_rate == config_.target_sample_rate)
           ? mono_src
-          : mna::core::ResampleAudio(mono_src, config_.target_sample_rate);
+          : overtone::core::ResampleAudio(mono_src, config_.target_sample_rate);
   if (mono.empty()) return {};
 
-  const mna::core::Spectrogram spec =
-      mna::core::Stft(mono, config_.fft_size, config_.hop_size);
+  const overtone::core::Spectrogram spec =
+      overtone::core::Stft(mono, config_.fft_size, config_.hop_size);
   if (spec.num_frames <= 0 || spec.num_bins <= 2) return {};
 
   const int num_frames = spec.num_frames;
@@ -132,7 +132,7 @@ std::vector<mna::core::NoteEvent> PolyphonicTranscriber::Transcribe(
         if (active[row + static_cast<std::size_t>(p)] != 0) continue;
 
         const int midi = config_.min_midi + p;
-        const double k1 = mna::core::MidiToHz(midi) * fft_over_sr;
+        const double k1 = overtone::core::MidiToHz(midi) * fft_over_sr;
         if (k1 < 1.0 || k1 >= nyquist_bin) continue;
 
         const int lo1 = std::max(0, static_cast<int>(std::floor(k1)));
@@ -276,7 +276,7 @@ std::vector<mna::core::NoteEvent> PolyphonicTranscriber::Transcribe(
     }
   }
 
-  std::vector<mna::core::NoteEvent> notes;
+  std::vector<overtone::core::NoteEvent> notes;
   for (int p = 0; p < num_pitches; ++p) {
     const int midi = config_.min_midi + p;
     int seg_start = -1;
@@ -312,7 +312,7 @@ std::vector<mna::core::NoteEvent> PolyphonicTranscriber::Transcribe(
                            1.0f)
               : 0.5f;
 
-      mna::core::NoteEvent ev;
+      overtone::core::NoteEvent ev;
       ev.start_sec = start_sec;
       ev.end_sec = end_sec;
       ev.midi_pitch = midi;
@@ -347,11 +347,11 @@ std::vector<mna::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   }
 
   std::sort(notes.begin(), notes.end(),
-            [](const mna::core::NoteEvent& a, const mna::core::NoteEvent& b) {
+            [](const overtone::core::NoteEvent& a, const overtone::core::NoteEvent& b) {
               if (a.start_sec != b.start_sec) return a.start_sec < b.start_sec;
               return a.midi_pitch < b.midi_pitch;
             });
   return notes;
 }
 
-}  // namespace mna::transcription
+}  // namespace overtone::transcription

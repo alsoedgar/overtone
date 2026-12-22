@@ -1,10 +1,10 @@
-#include "mna/core/synth.h"
-#include "mna/test/check.h"
-#include "mna/transcription/basic_pitch_decoder.h"
-#include "mna/transcription/midi_writer.h"
-#include "mna/transcription/onset_detector.h"
-#include "mna/transcription/polyphonic_transcriber.h"
-#include "mna/transcription/yin_tracker.h"
+#include "overtone/core/synth.h"
+#include "overtone/test/check.h"
+#include "overtone/transcription/basic_pitch_decoder.h"
+#include "overtone/transcription/midi_writer.h"
+#include "overtone/transcription/onset_detector.h"
+#include "overtone/transcription/polyphonic_transcriber.h"
+#include "overtone/transcription/yin_tracker.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,21 +19,21 @@
 
 namespace {
 
-using mna::core::AudioBuffer;
-using mna::core::NoteEvent;
-using mna::core::PitchBendPoint;
-using mna::core::SynthNoteSpec;
-using mna::core::SynthNotes;
-using mna::transcription::BasicPitchConfig;
-using mna::transcription::BasicPitchOutputs;
-using mna::transcription::DecodeBasicPitchOutputs;
-using mna::transcription::DetectOnsets;
-using mna::transcription::EstimateYinPitch;
-using mna::transcription::MidiWriteOptions;
-using mna::transcription::OnnxBasicPitchTranscriber;
-using mna::transcription::PolyphonicTranscriber;
-using mna::transcription::WriteMidiFile;
-using mna::transcription::YinTranscriber;
+using overtone::core::AudioBuffer;
+using overtone::core::NoteEvent;
+using overtone::core::PitchBendPoint;
+using overtone::core::SynthNoteSpec;
+using overtone::core::SynthNotes;
+using overtone::transcription::BasicPitchConfig;
+using overtone::transcription::BasicPitchOutputs;
+using overtone::transcription::DecodeBasicPitchOutputs;
+using overtone::transcription::DetectOnsets;
+using overtone::transcription::EstimateYinPitch;
+using overtone::transcription::MidiWriteOptions;
+using overtone::transcription::OnnxBasicPitchTranscriber;
+using overtone::transcription::PolyphonicTranscriber;
+using overtone::transcription::WriteMidiFile;
+using overtone::transcription::YinTranscriber;
 
 AudioBuffer SynthHarmonicTone(double freq_hz, double duration_sec,
                               int sample_rate = 44100, int num_harmonics = 4,
@@ -64,7 +64,7 @@ AudioBuffer SynthHarmonicTone(double freq_hz, double duration_sec,
   return buf;
 }
 
-double MedianCentsError(const std::vector<mna::transcription::PitchFrame>& frames,
+double MedianCentsError(const std::vector<overtone::transcription::PitchFrame>& frames,
                         double target_hz) {
   std::vector<double> errors;
   for (const auto& f : frames) {
@@ -72,7 +72,7 @@ double MedianCentsError(const std::vector<mna::transcription::PitchFrame>& frame
       errors.push_back(std::abs(1200.0 * std::log2(f.freq_hz / target_hz)));
     }
   }
-  MNA_EXPECT_TRUE(!errors.empty());
+  OVT_EXPECT_TRUE(!errors.empty());
   std::sort(errors.begin(), errors.end());
   return errors[errors.size() / 2];
 }
@@ -101,7 +101,7 @@ uint32_t ReadVlq(const std::vector<uint8_t>& b, std::size_t& off) {
 
 }  // namespace
 
-MNA_TEST(OnsetDetectorRecoversFourAttacks) {
+OVT_TEST(OnsetDetectorRecoversFourAttacks) {
   const std::vector<double> expected = {0.25, 0.75, 1.25, 1.75};
   const std::vector<SynthNoteSpec> specs = {
       {0.25, 0.55, 60, 0.6f, 4},
@@ -112,30 +112,30 @@ MNA_TEST(OnsetDetectorRecoversFourAttacks) {
   const AudioBuffer audio = SynthNotes(specs, 44100, 2.3);
   const std::vector<double> onsets = DetectOnsets(audio);
 
-  MNA_EXPECT_EQ(onsets.size(), expected.size());
+  OVT_EXPECT_EQ(onsets.size(), expected.size());
   for (std::size_t i = 0; i < expected.size(); ++i) {
-    MNA_EXPECT_NEAR(onsets[i], expected[i], 0.05);
+    OVT_EXPECT_NEAR(onsets[i], expected[i], 0.05);
   }
 
   AudioBuffer silence;
   silence.sample_rate = 44100;
   silence.channels = 1;
   silence.samples.assign(44100, 0.0f);
-  MNA_EXPECT_TRUE(DetectOnsets(silence).empty());
+  OVT_EXPECT_TRUE(DetectOnsets(silence).empty());
 }
 
-MNA_TEST(YinTracksHarmonicRichTonesWithinFiveCents) {
+OVT_TEST(YinTracksHarmonicRichTonesWithinFiveCents) {
   const std::vector<double> freqs = {110.0, 220.0, 440.0, 659.25};
   for (double freq : freqs) {
     const AudioBuffer tone = SynthHarmonicTone(freq, 0.6, 44100, 4, 0.5f);
     const auto frames = EstimateYinPitch(tone);
-    MNA_EXPECT_TRUE(!frames.empty());
+    OVT_EXPECT_TRUE(!frames.empty());
     const double cents_err = MedianCentsError(frames, freq);
-    MNA_EXPECT_TRUE(cents_err < 5.0);
+    OVT_EXPECT_TRUE(cents_err < 5.0);
   }
 }
 
-MNA_TEST(YinTranscriberRecoversFourNoteMelody) {
+OVT_TEST(YinTranscriberRecoversFourNoteMelody) {
   const std::vector<SynthNoteSpec> specs = {
       {0.05, 0.45, 60, 0.5f, 4},  // C4
       {0.45, 0.85, 64, 0.5f, 4},  // E4
@@ -146,26 +146,26 @@ MNA_TEST(YinTranscriberRecoversFourNoteMelody) {
   const YinTranscriber transcriber;
   const std::vector<NoteEvent> notes = transcriber.Transcribe(melody, "vocals");
 
-  MNA_EXPECT_EQ(notes.size(), specs.size());
+  OVT_EXPECT_EQ(notes.size(), specs.size());
   for (std::size_t i = 0; i < specs.size(); ++i) {
-    MNA_EXPECT_EQ(notes[i].midi_pitch, specs[i].midi_pitch);
-    MNA_EXPECT_NEAR(notes[i].duration_sec(),
+    OVT_EXPECT_EQ(notes[i].midi_pitch, specs[i].midi_pitch);
+    OVT_EXPECT_NEAR(notes[i].duration_sec(),
                     specs[i].end_sec - specs[i].start_sec, 0.06);
-    MNA_EXPECT_EQ(notes[i].instrument, std::string("vocals"));
+    OVT_EXPECT_EQ(notes[i].instrument, std::string("vocals"));
   }
 
   // Microtonal tone (+35 cents above A4 = 440 Hz) produces pitch bends.
   const double sharp_a4 = 440.0 * std::pow(2.0, 35.0 / 1200.0);
   const AudioBuffer bent = SynthHarmonicTone(sharp_a4, 0.4, 44100, 4, 0.5f);
   const auto bent_notes = transcriber.Transcribe(bent, "vocals");
-  MNA_EXPECT_EQ(bent_notes.size(), static_cast<std::size_t>(1));
-  MNA_EXPECT_EQ(bent_notes[0].midi_pitch, 69);
-  MNA_EXPECT_TRUE(!bent_notes[0].pitch_bends.empty());
-  MNA_EXPECT_NEAR(bent_notes[0].pitch_bends[bent_notes[0].pitch_bends.size() / 2].cents,
+  OVT_EXPECT_EQ(bent_notes.size(), static_cast<std::size_t>(1));
+  OVT_EXPECT_EQ(bent_notes[0].midi_pitch, 69);
+  OVT_EXPECT_TRUE(!bent_notes[0].pitch_bends.empty());
+  OVT_EXPECT_NEAR(bent_notes[0].pitch_bends[bent_notes[0].pitch_bends.size() / 2].cents,
                   35.0, 5.0);
 }
 
-MNA_TEST(PolyphonicTranscriberDetectsTriads) {
+OVT_TEST(PolyphonicTranscriberDetectsTriads) {
   const PolyphonicTranscriber transcriber;
 
   const std::vector<SynthNoteSpec> c_major_specs = {
@@ -178,8 +178,8 @@ MNA_TEST(PolyphonicTranscriberDetectsTriads) {
   std::set<int> c_pitches;
   for (const auto& n : c_notes) c_pitches.insert(n.midi_pitch);
   const std::set<int> expected_c = {60, 64, 67};
-  MNA_EXPECT_EQ(c_pitches.size(), expected_c.size());
-  MNA_EXPECT_TRUE(c_pitches == expected_c);
+  OVT_EXPECT_EQ(c_pitches.size(), expected_c.size());
+  OVT_EXPECT_TRUE(c_pitches == expected_c);
 
   const std::vector<SynthNoteSpec> a_minor_specs = {
       {0.1, 1.1, 57, 0.3f, 4},
@@ -191,11 +191,11 @@ MNA_TEST(PolyphonicTranscriberDetectsTriads) {
   std::set<int> a_pitches;
   for (const auto& n : a_notes) a_pitches.insert(n.midi_pitch);
   const std::set<int> expected_a = {57, 60, 64};
-  MNA_EXPECT_EQ(a_pitches.size(), expected_a.size());
-  MNA_EXPECT_TRUE(a_pitches == expected_a);
+  OVT_EXPECT_EQ(a_pitches.size(), expected_a.size());
+  OVT_EXPECT_TRUE(a_pitches == expected_a);
 }
 
-MNA_TEST(BasicPitchDecoderParsesSyntheticTensors) {
+OVT_TEST(BasicPitchDecoderParsesSyntheticTensors) {
   BasicPitchConfig cfg;
   const int num_frames = 40;
   const int num_pitches = cfg.num_pitches;
@@ -224,18 +224,18 @@ MNA_TEST(BasicPitchDecoderParsesSyntheticTensors) {
   }
 
   const auto notes = DecodeBasicPitchOutputs(out, cfg, "other");
-  MNA_EXPECT_EQ(notes.size(), static_cast<std::size_t>(2));
+  OVT_EXPECT_EQ(notes.size(), static_cast<std::size_t>(2));
 
-  MNA_EXPECT_EQ(notes[0].midi_pitch, 60);
-  MNA_EXPECT_NEAR(notes[0].start_sec, 5.0 / cfg.frame_rate_hz, 1e-6);
-  MNA_EXPECT_NEAR(notes[0].end_sec, 20.0 / cfg.frame_rate_hz, 1e-6);
-  MNA_EXPECT_TRUE(!notes[0].pitch_bends.empty());
-  MNA_EXPECT_NEAR(notes[0].pitch_bends.front().cents, 100.0 / 3.0, 0.2);
+  OVT_EXPECT_EQ(notes[0].midi_pitch, 60);
+  OVT_EXPECT_NEAR(notes[0].start_sec, 5.0 / cfg.frame_rate_hz, 1e-6);
+  OVT_EXPECT_NEAR(notes[0].end_sec, 20.0 / cfg.frame_rate_hz, 1e-6);
+  OVT_EXPECT_TRUE(!notes[0].pitch_bends.empty());
+  OVT_EXPECT_NEAR(notes[0].pitch_bends.front().cents, 100.0 / 3.0, 0.2);
 
-  MNA_EXPECT_EQ(notes[1].midi_pitch, 64);
-  MNA_EXPECT_NEAR(notes[1].start_sec, 15.0 / cfg.frame_rate_hz, 1e-6);
-  MNA_EXPECT_NEAR(notes[1].end_sec, 30.0 / cfg.frame_rate_hz, 1e-6);
-  MNA_EXPECT_TRUE(notes[1].pitch_bends.empty());
+  OVT_EXPECT_EQ(notes[1].midi_pitch, 64);
+  OVT_EXPECT_NEAR(notes[1].start_sec, 15.0 / cfg.frame_rate_hz, 1e-6);
+  OVT_EXPECT_NEAR(notes[1].end_sec, 30.0 / cfg.frame_rate_hz, 1e-6);
+  OVT_EXPECT_TRUE(notes[1].pitch_bends.empty());
 
   if (!OnnxBasicPitchTranscriber::IsAvailable()) {
     bool threw = false;
@@ -248,11 +248,11 @@ MNA_TEST(BasicPitchDecoderParsesSyntheticTensors) {
     } catch (const std::runtime_error&) {
       threw = true;
     }
-    MNA_EXPECT_TRUE(threw);
+    OVT_EXPECT_TRUE(threw);
   }
 }
 
-MNA_TEST(MidiWriterProducesValidSmfFormat0) {
+OVT_TEST(MidiWriterProducesValidSmfFormat0) {
   const std::string path = "test_stage3_output.mid";
   std::vector<NoteEvent> notes;
   NoteEvent n1{0.0, 0.5, 60, 0.8f, 1.0f, "other", {PitchBendPoint{0.25, 50.0}}};
@@ -268,29 +268,29 @@ MNA_TEST(MidiWriterProducesValidSmfFormat0) {
   WriteMidiFile(path, notes, opts);
 
   std::ifstream in(path, std::ios::binary);
-  MNA_EXPECT_TRUE(in.is_open());
+  OVT_EXPECT_TRUE(in.is_open());
   const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
                                    std::istreambuf_iterator<char>());
   in.close();
   std::remove(path.c_str());
 
-  MNA_EXPECT_TRUE(bytes.size() > 22);
-  MNA_EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4),
+  OVT_EXPECT_TRUE(bytes.size() > 22);
+  OVT_EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4),
                 std::string("MThd"));
-  MNA_EXPECT_EQ(ReadUint32Be(bytes, 4), static_cast<uint32_t>(6));
-  MNA_EXPECT_EQ(ReadUint16Be(bytes, 8), static_cast<uint16_t>(0));
-  MNA_EXPECT_EQ(ReadUint16Be(bytes, 10), static_cast<uint16_t>(1));
-  MNA_EXPECT_EQ(ReadUint16Be(bytes, 12), static_cast<uint16_t>(480));
+  OVT_EXPECT_EQ(ReadUint32Be(bytes, 4), static_cast<uint32_t>(6));
+  OVT_EXPECT_EQ(ReadUint16Be(bytes, 8), static_cast<uint16_t>(0));
+  OVT_EXPECT_EQ(ReadUint16Be(bytes, 10), static_cast<uint16_t>(1));
+  OVT_EXPECT_EQ(ReadUint16Be(bytes, 12), static_cast<uint16_t>(480));
 
-  MNA_EXPECT_EQ(std::string(bytes.begin() + 14, bytes.begin() + 18),
+  OVT_EXPECT_EQ(std::string(bytes.begin() + 14, bytes.begin() + 18),
                 std::string("MTrk"));
   const uint32_t track_len = ReadUint32Be(bytes, 18);
-  MNA_EXPECT_EQ(static_cast<std::size_t>(track_len), bytes.size() - 22);
+  OVT_EXPECT_EQ(static_cast<std::size_t>(track_len), bytes.size() - 22);
 
   // Verify end-of-track meta-event FF 2F 00.
-  MNA_EXPECT_EQ(bytes[bytes.size() - 3], static_cast<uint8_t>(0xFF));
-  MNA_EXPECT_EQ(bytes[bytes.size() - 2], static_cast<uint8_t>(0x2F));
-  MNA_EXPECT_EQ(bytes[bytes.size() - 1], static_cast<uint8_t>(0x00));
+  OVT_EXPECT_EQ(bytes[bytes.size() - 3], static_cast<uint8_t>(0xFF));
+  OVT_EXPECT_EQ(bytes[bytes.size() - 2], static_cast<uint8_t>(0x2F));
+  OVT_EXPECT_EQ(bytes[bytes.size() - 1], static_cast<uint8_t>(0x00));
 
   std::size_t pos = 22;
   bool found_tempo = false;
@@ -309,7 +309,7 @@ MNA_TEST(MidiWriterProducesValidSmfFormat0) {
         const uint32_t us_per_q = (static_cast<uint32_t>(bytes[pos]) << 16) |
                                   (static_cast<uint32_t>(bytes[pos + 1]) << 8) |
                                   static_cast<uint32_t>(bytes[pos + 2]);
-        MNA_EXPECT_EQ(us_per_q, static_cast<uint32_t>(500000));
+        OVT_EXPECT_EQ(us_per_q, static_cast<uint32_t>(500000));
         found_tempo = true;
       } else if (meta_type == 0x2F && len == 0) {
         found_eot = true;
@@ -325,11 +325,11 @@ MNA_TEST(MidiWriterProducesValidSmfFormat0) {
     }
   }
 
-  MNA_EXPECT_TRUE(found_tempo);
-  MNA_EXPECT_TRUE(found_eot);
-  MNA_EXPECT_EQ(note_on_count, 3);
-  MNA_EXPECT_EQ(note_off_count, 3);
-  MNA_EXPECT_TRUE(pitch_bend_count >= 1);
+  OVT_EXPECT_TRUE(found_tempo);
+  OVT_EXPECT_TRUE(found_eot);
+  OVT_EXPECT_EQ(note_on_count, 3);
+  OVT_EXPECT_EQ(note_off_count, 3);
+  OVT_EXPECT_TRUE(pitch_bend_count >= 1);
 }
 
-MNA_MAIN()
+OVT_MAIN()

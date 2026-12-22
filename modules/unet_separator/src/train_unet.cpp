@@ -1,8 +1,8 @@
 #include "dataset.h"
-#include "mna/core/dsp.h"
-#include "mna/ml/losses.h"
-#include "mna/ml/optimizer.h"
-#include "mna/unet_separator/spectral_unet.h"
+#include "overtone/core/dsp.h"
+#include "overtone/ml/losses.h"
+#include "overtone/ml/optimizer.h"
+#include "overtone/unet_separator/spectral_unet.h"
 
 #include <algorithm>
 #include <array>
@@ -19,27 +19,27 @@
 
 namespace {
 
-using mna::core::StemSet;
-using mna::ml::AdamConfig;
-using mna::ml::AdamOptimizer;
-using mna::ml::MseLoss;
-using mna::ml::Tensor;
-using mna::unet_separator::BandMapping;
-using mna::unet_separator::BuildBandMapping;
-using mna::unet_separator::EvaluateSdrDb;
-using mna::unet_separator::ExtractPatchesFromClips;
-using mna::unet_separator::GenerateSyntheticClip;
-using mna::unet_separator::kNumStems;
-using mna::unet_separator::kStemBass;
-using mna::unet_separator::kStemDrums;
-using mna::unet_separator::kStemOther;
-using mna::unet_separator::kStemVocals;
-using mna::unet_separator::SpectralPatchSample;
-using mna::unet_separator::SpectralUNet;
-using mna::unet_separator::StemName;
-using mna::unet_separator::SyntheticClip;
-using mna::unet_separator::UNetConfig;
-using mna::unet_separator::UNetSeparator;
+using overtone::core::StemSet;
+using overtone::ml::AdamConfig;
+using overtone::ml::AdamOptimizer;
+using overtone::ml::MseLoss;
+using overtone::ml::Tensor;
+using overtone::unet_separator::BandMapping;
+using overtone::unet_separator::BuildBandMapping;
+using overtone::unet_separator::EvaluateSdrDb;
+using overtone::unet_separator::ExtractPatchesFromClips;
+using overtone::unet_separator::GenerateSyntheticClip;
+using overtone::unet_separator::kNumStems;
+using overtone::unet_separator::kStemBass;
+using overtone::unet_separator::kStemDrums;
+using overtone::unet_separator::kStemOther;
+using overtone::unet_separator::kStemVocals;
+using overtone::unet_separator::SpectralPatchSample;
+using overtone::unet_separator::SpectralUNet;
+using overtone::unet_separator::StemName;
+using overtone::unet_separator::SyntheticClip;
+using overtone::unet_separator::UNetConfig;
+using overtone::unet_separator::UNetSeparator;
 
 struct TrainArgs {
   int epochs = 24;
@@ -50,7 +50,7 @@ struct TrainArgs {
   double clip_duration_sec = 1.6;
   float mag_weight = 0.0f;
   int stride_frames = 0;  // 0 uses config.patch_frames.
-  std::string output = "modules/unet_separator/models/unet_synth.mnamlw";
+  std::string output = "modules/unet_separator/models/unet_synth.ovtmlw";
 };
 
 bool ParseArgs(int argc, char** argv, TrainArgs& args) {
@@ -205,8 +205,8 @@ std::array<double, kNumStems> EvaluateOracleIrmSdr(
   std::array<double, kNumStems> sums = {0.0, 0.0, 0.0, 0.0};
   if (clips.empty()) return sums;
   const std::size_t pad = static_cast<std::size_t>(config.fft_size);
-  auto pad_audio = [pad](const mna::core::AudioBuffer& src) {
-    mna::core::AudioBuffer out;
+  auto pad_audio = [pad](const overtone::core::AudioBuffer& src) {
+    overtone::core::AudioBuffer out;
     out.sample_rate = src.sample_rate;
     out.channels = 1;
     out.samples.assign(src.num_frames() + 2 * pad, 0.0f);
@@ -216,28 +216,28 @@ std::array<double, kNumStems> EvaluateOracleIrmSdr(
   };
   for (const SyntheticClip& clip : clips) {
     const std::size_t orig_frames = clip.mix.num_frames();
-    const mna::core::AudioBuffer mix_pad = pad_audio(clip.mix);
-    const mna::core::Spectrogram mix_spec = mna::core::Stft(
-        mix_pad, config.fft_size, config.hop_size, mna::core::WindowType::kHann);
+    const overtone::core::AudioBuffer mix_pad = pad_audio(clip.mix);
+    const overtone::core::Spectrogram mix_spec = overtone::core::Stft(
+        mix_pad, config.fft_size, config.hop_size, overtone::core::WindowType::kHann);
     const int nf = mix_spec.num_frames;
     const int nb = mix_spec.num_bins;
     const int fb = config.freq_bins;
     const std::vector<float> sp[kNumStems] = {
-        mna::unet_separator::ComputeBandPower(
-            mna::core::Stft(pad_audio(clip.stems.vocals), config.fft_size,
-                            config.hop_size, mna::core::WindowType::kHann),
+        overtone::unet_separator::ComputeBandPower(
+            overtone::core::Stft(pad_audio(clip.stems.vocals), config.fft_size,
+                            config.hop_size, overtone::core::WindowType::kHann),
             mapping),
-        mna::unet_separator::ComputeBandPower(
-            mna::core::Stft(pad_audio(clip.stems.bass), config.fft_size,
-                            config.hop_size, mna::core::WindowType::kHann),
+        overtone::unet_separator::ComputeBandPower(
+            overtone::core::Stft(pad_audio(clip.stems.bass), config.fft_size,
+                            config.hop_size, overtone::core::WindowType::kHann),
             mapping),
-        mna::unet_separator::ComputeBandPower(
-            mna::core::Stft(pad_audio(clip.stems.drums), config.fft_size,
-                            config.hop_size, mna::core::WindowType::kHann),
+        overtone::unet_separator::ComputeBandPower(
+            overtone::core::Stft(pad_audio(clip.stems.drums), config.fft_size,
+                            config.hop_size, overtone::core::WindowType::kHann),
             mapping),
-        mna::unet_separator::ComputeBandPower(
-            mna::core::Stft(pad_audio(clip.stems.other), config.fft_size,
-                            config.hop_size, mna::core::WindowType::kHann),
+        overtone::unet_separator::ComputeBandPower(
+            overtone::core::Stft(pad_audio(clip.stems.other), config.fft_size,
+                            config.hop_size, overtone::core::WindowType::kHann),
             mapping),
     };
     const std::size_t band_plane =
@@ -254,22 +254,22 @@ std::array<double, kNumStems> EvaluateOracleIrmSdr(
       }
     }
     const std::vector<float> full_masks =
-        mna::unet_separator::ExpandAndNormalizeBandMasks(band_masks, nf, mapping,
+        overtone::unet_separator::ExpandAndNormalizeBandMasks(band_masks, nf, mapping,
                                                          config.eps);
     const std::size_t stft_plane =
         static_cast<std::size_t>(nf) * static_cast<std::size_t>(nb);
-    const mna::core::AudioBuffer* refs[kNumStems] = {
+    const overtone::core::AudioBuffer* refs[kNumStems] = {
         &clip.stems.vocals, &clip.stems.bass, &clip.stems.drums, &clip.stems.other};
     for (int s = 0; s < kNumStems; ++s) {
-      mna::core::Spectrogram mspec = mix_spec;
+      overtone::core::Spectrogram mspec = mix_spec;
       const std::size_t off = static_cast<std::size_t>(s) * stft_plane;
       for (std::size_t i = 0; i < stft_plane; ++i) {
         mspec.data[i] *= full_masks[off + i];
       }
-      const mna::core::AudioBuffer full_est = mna::core::Istft(
+      const overtone::core::AudioBuffer full_est = overtone::core::Istft(
           mspec, static_cast<int>(mix_pad.num_frames()),
-          mna::core::WindowType::kHann);
-      mna::core::AudioBuffer est;
+          overtone::core::WindowType::kHann);
+      overtone::core::AudioBuffer est;
       est.sample_rate = clip.mix.sample_rate;
       est.channels = 1;
       est.samples.assign(

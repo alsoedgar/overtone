@@ -1,7 +1,7 @@
 #include "dataset.h"
 
-#include "mna/core/dsp.h"
-#include "mna/core/synth.h"
+#include "overtone/core/dsp.h"
+#include "overtone/core/synth.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,18 +10,18 @@
 #include <random>
 #include <vector>
 
-namespace mna::unet_separator {
+namespace overtone::unet_separator {
 namespace {
 
-using mna::core::AddDrumHit;
-using mna::core::AudioBuffer;
-using mna::core::MidiToHz;
-using mna::core::Spectrogram;
-using mna::core::Stft;
-using mna::core::SynthNotes;
-using mna::core::SynthNoteSpec;
-using mna::core::WindowType;
-using mna::ml::Tensor;
+using overtone::core::AddDrumHit;
+using overtone::core::AudioBuffer;
+using overtone::core::MidiToHz;
+using overtone::core::Spectrogram;
+using overtone::core::Stft;
+using overtone::core::SynthNotes;
+using overtone::core::SynthNoteSpec;
+using overtone::core::WindowType;
+using overtone::ml::Tensor;
 
 constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
 constexpr int kMajorScale[7] = {0, 2, 4, 5, 7, 9, 11};
@@ -362,4 +362,4 @@ std::vector<SpectralPatchSample> ExtractPatchesFromClips(
   return samples;
 }
 
-}  // namespace mna::unet_separator
+}  // namespace overtone::unet_separator

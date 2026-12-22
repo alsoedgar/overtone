@@ -1,4 +1,4 @@
-#include "mna/notation/tab_solver.h"
+#include "overtone/notation/tab_solver.h"
 
 #include <algorithm>
 #include <cmath>
@@ -7,7 +7,7 @@
 #include <numeric>
 #include <vector>
 
-namespace mna::notation {
+namespace overtone::notation {
 namespace {
 
 constexpr double kTieBreakPenalty = 1000.0;
@@ -274,7 +274,7 @@ Tuning UkuleleStandardTuning() {
   return {"Ukulele Standard", {69, 64, 60, 67}, 24};
 }
 
-std::vector<mna::core::TabNote> SolveTablature(const QuantizedScore& score,
+std::vector<overtone::core::TabNote> SolveTablature(const QuantizedScore& score,
                                                const Tuning& tuning,
                                                const TabSolverConfig& config) {
   if (tuning.open_midi.empty() || tuning.max_fret < 0) return {};
@@ -391,7 +391,7 @@ std::vector<mna::core::TabNote> SolveTablature(const QuantizedScore& score,
     }
   }
 
-  std::vector<mna::core::TabNote> result;
+  std::vector<overtone::core::TabNote> result;
   for (std::size_t t = 0; t < num_steps; ++t) {
     const int state_idx = chosen[t];
     if (state_idx < 0 || static_cast<std::size_t>(state_idx) >= states[t].size()) {
@@ -401,7 +401,7 @@ std::vector<mna::core::TabNote> SolveTablature(const QuantizedScore& score,
     for (std::size_t k = 0; k < state.pos.size() && k < groups[t].size(); ++k) {
       const auto& sf = state.pos[k];
       const auto& sn = groups[t][k];
-      mna::core::TabNote tn;
+      overtone::core::TabNote tn;
       tn.string_number = sf.string_idx + 1;
       tn.fret = sf.fret;
       tn.midi_pitch = sf.midi_pitch;
@@ -415,4 +415,4 @@ std::vector<mna::core::TabNote> SolveTablature(const QuantizedScore& score,
   return result;
 }
 
-}  // namespace mna::notation
+}  // namespace overtone::notation

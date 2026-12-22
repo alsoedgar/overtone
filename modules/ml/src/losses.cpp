@@ -1,11 +1,11 @@
-#include "mna/ml/losses.h"
+#include "overtone/ml/losses.h"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
 
-namespace mna::ml {
+namespace overtone::ml {
 namespace {
 
 void ValidateLossInputs(const Tensor& pred, const Tensor& target,
@@ -123,4 +123,4 @@ float BinaryCrossEntropyWithLogitsLoss(const Tensor& logits,
   return static_cast<float>(sum * inv_count);
 }
 
-}  // namespace mna::ml
+}  // namespace overtone::ml

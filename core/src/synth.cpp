@@ -1,11 +1,11 @@
-#include "mna/core/synth.h"
+#include "overtone/core/synth.h"
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 #include <random>
 
-namespace mna::core {
+namespace overtone::core {
 namespace {
 
 constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
@@ -136,4 +136,4 @@ AudioBuffer AddWhiteNoiseSnr(const AudioBuffer& clean, double snr_db,
   return out;
 }
 
-}  // namespace mna::core
+}  // namespace overtone::core

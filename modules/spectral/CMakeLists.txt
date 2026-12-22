@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
-if(NOT TARGET mna_core)
-    project(mna_spectral LANGUAGES CXX)
+if(NOT TARGET ovt_core)
+    project(ovt_spectral LANGUAGES CXX)
     set(CMAKE_CXX_STANDARD 20)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
     set(CMAKE_CXX_EXTENSIONS OFF)
@@ -12,8 +12,8 @@ if(NOT TARGET mna_core)
         add_compile_options(/W4 /permissive-)
     endif()
 
-    option(MUSICNOTEAI_BUILD_TESTS "Build unit tests" ON)
-    if(MUSICNOTEAI_BUILD_TESTS)
+    option(OVERTONE_BUILD_TESTS "Build unit tests" ON)
+    if(OVERTONE_BUILD_TESTS)
         enable_testing()
     endif()
 
@@ -21,23 +21,23 @@ if(NOT TARGET mna_core)
                      "${CMAKE_CURRENT_BINARY_DIR}/core_build")
 endif()
 
-add_library(mna_spectral STATIC
+add_library(ovt_spectral STATIC
     src/cqt.cpp
     src/peak_refinement.cpp
 )
 
-target_include_directories(mna_spectral
+target_include_directories(ovt_spectral
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-target_link_libraries(mna_spectral
+target_link_libraries(ovt_spectral
     PUBLIC
-        mna_core
+        ovt_core
 )
 
-if(NOT DEFINED MUSICNOTEAI_BUILD_TESTS OR MUSICNOTEAI_BUILD_TESTS)
+if(NOT DEFINED OVERTONE_BUILD_TESTS OR OVERTONE_BUILD_TESTS)
     add_executable(test_spectral tests/test_spectral.cpp)
-    target_link_libraries(test_spectral PRIVATE mna_spectral)
+    target_link_libraries(test_spectral PRIVATE ovt_spectral)
     add_test(NAME spectral_unit_tests COMMAND test_spectral)
 endif()

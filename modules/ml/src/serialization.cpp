@@ -1,4 +1,4 @@
-#include "mna/ml/serialization.h"
+#include "overtone/ml/serialization.h"
 
 #include <bit>
 #include <cstdint>
@@ -7,10 +7,10 @@
 #include <limits>
 #include <stdexcept>
 
-namespace mna::ml {
+namespace overtone::ml {
 namespace {
 
-constexpr char kMagic[8] = {'M', 'N', 'A', 'M', 'L', 'W', '0', '1'};
+constexpr char kMagic[8] = {'O', 'V', 'T', 'M', 'L', 'W', '0', '1'};
 constexpr std::uint32_t kFormatVersion = 1;
 
 void WriteU32Le(std::ostream& out, std::uint32_t value) {
@@ -200,4 +200,4 @@ void LoadWeights(const std::string& path, std::vector<Parameter*>& params) {
   }
 }
 
-}  // namespace mna::ml
+}  // namespace overtone::ml

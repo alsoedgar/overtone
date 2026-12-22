@@ -1,21 +1,21 @@
-#include "mna/cnn_transcriber/cqt_cnn.h"
-#include "mna/core/dsp.h"
-#include "mna/core/synth.h"
-#include "mna/core/types.h"
-#include "mna/core/wav.h"
-#include "mna/notation/ascii_tab.h"
-#include "mna/notation/beat_tracker.h"
-#include "mna/notation/key_estimator.h"
-#include "mna/notation/musicxml_writer.h"
-#include "mna/notation/quantizer.h"
-#include "mna/notation/tab_solver.h"
-#include "mna/recognition/database.h"
-#include "mna/separation/hpss_separator.h"
-#include "mna/spectral/cqt.h"
-#include "mna/transcription/midi_writer.h"
-#include "mna/transcription/polyphonic_transcriber.h"
-#include "mna/transcription/yin_tracker.h"
-#include "mna/unet_separator/spectral_unet.h"
+#include "overtone/cnn_transcriber/cqt_cnn.h"
+#include "overtone/core/dsp.h"
+#include "overtone/core/synth.h"
+#include "overtone/core/types.h"
+#include "overtone/core/wav.h"
+#include "overtone/notation/ascii_tab.h"
+#include "overtone/notation/beat_tracker.h"
+#include "overtone/notation/key_estimator.h"
+#include "overtone/notation/musicxml_writer.h"
+#include "overtone/notation/quantizer.h"
+#include "overtone/notation/tab_solver.h"
+#include "overtone/recognition/database.h"
+#include "overtone/separation/hpss_separator.h"
+#include "overtone/spectral/cqt.h"
+#include "overtone/transcription/midi_writer.h"
+#include "overtone/transcription/polyphonic_transcriber.h"
+#include "overtone/transcription/yin_tracker.h"
+#include "overtone/unet_separator/spectral_unet.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -29,38 +29,38 @@
 
 namespace {
 
-using mna::cnn_transcriber::CqtCnnTranscriber;
-using mna::core::AddDrumHit;
-using mna::core::AddWhiteNoiseSnr;
-using mna::core::AudioBuffer;
-using mna::core::MidiToNoteName;
-using mna::core::NoteEvent;
-using mna::core::ReadWav;
-using mna::core::Separator;
-using mna::core::StemSet;
-using mna::core::SynthNotes;
-using mna::core::Transcriber;
-using mna::core::WriteWavPcm16;
-using mna::notation::BassStandardTuning;
-using mna::notation::EstimateKey;
-using mna::notation::GuitarDropDTuning;
-using mna::notation::GuitarStandardTuning;
-using mna::notation::MusicXmlOptions;
-using mna::notation::QuantizeNotes;
-using mna::notation::RenderAsciiTab;
-using mna::notation::SolveTablature;
-using mna::notation::TrackBeats;
-using mna::notation::Tuning;
-using mna::notation::UkuleleStandardTuning;
-using mna::notation::WriteMusicXml;
-using mna::recognition::FingerprintDatabase;
-using mna::separation::HpssSeparator;
-using mna::transcription::MidiWriteOptions;
-using mna::transcription::PolyphonicTranscriber;
-using mna::transcription::WriteMidiFile;
-using mna::transcription::YinTranscriber;
-using mna::unet_separator::EvaluateSdrDb;
-using mna::unet_separator::UNetSeparator;
+using overtone::cnn_transcriber::CqtCnnTranscriber;
+using overtone::core::AddDrumHit;
+using overtone::core::AddWhiteNoiseSnr;
+using overtone::core::AudioBuffer;
+using overtone::core::MidiToNoteName;
+using overtone::core::NoteEvent;
+using overtone::core::ReadWav;
+using overtone::core::Separator;
+using overtone::core::StemSet;
+using overtone::core::SynthNotes;
+using overtone::core::Transcriber;
+using overtone::core::WriteWavPcm16;
+using overtone::notation::BassStandardTuning;
+using overtone::notation::EstimateKey;
+using overtone::notation::GuitarDropDTuning;
+using overtone::notation::GuitarStandardTuning;
+using overtone::notation::MusicXmlOptions;
+using overtone::notation::QuantizeNotes;
+using overtone::notation::RenderAsciiTab;
+using overtone::notation::SolveTablature;
+using overtone::notation::TrackBeats;
+using overtone::notation::Tuning;
+using overtone::notation::UkuleleStandardTuning;
+using overtone::notation::WriteMusicXml;
+using overtone::recognition::FingerprintDatabase;
+using overtone::separation::HpssSeparator;
+using overtone::transcription::MidiWriteOptions;
+using overtone::transcription::PolyphonicTranscriber;
+using overtone::transcription::WriteMidiFile;
+using overtone::transcription::YinTranscriber;
+using overtone::unet_separator::EvaluateSdrDb;
+using overtone::unet_separator::UNetSeparator;
 
 namespace fs = std::filesystem;
 
@@ -85,7 +85,7 @@ std::unique_ptr<Separator> MakeSeparator(const std::string& backend,
                                          const std::string& model_path) {
   if (backend == "unet") {
     const std::string path =
-        model_path.empty() ? std::string(MNA_DEFAULT_UNET_MODEL) : model_path;
+        model_path.empty() ? std::string(OVT_DEFAULT_UNET_MODEL) : model_path;
     return std::make_unique<UNetSeparator>(path);
   }
   if (backend == "hpss") {
@@ -101,7 +101,7 @@ std::unique_ptr<Transcriber> MakeTranscriber(const std::string& backend,
   if (backend == "poly") return std::make_unique<PolyphonicTranscriber>();
   if (backend == "cnn") {
     const std::string path =
-        model_path.empty() ? std::string(MNA_DEFAULT_CNN_MODEL) : model_path;
+        model_path.empty() ? std::string(OVT_DEFAULT_CNN_MODEL) : model_path;
     return std::make_unique<CqtCnnTranscriber>(path);
   }
   throw std::invalid_argument("Unknown transcriber backend: " + backend +
@@ -119,19 +119,19 @@ void SaveStems(const StemSet& stems, const fs::path& out_dir) {
 void PrintUsage() {
   std::cout
       << "Usage:\n"
-      << "  musicnoteai index <db_path> <wav_path> <title>\n"
-      << "  musicnoteai recognize <db_path> <query_wav>\n"
-      << "  musicnoteai separate <input_wav> <out_dir> [--backend hpss|unet] "
+      << "  overtone index <db_path> <wav_path> <title>\n"
+      << "  overtone recognize <db_path> <query_wav>\n"
+      << "  overtone separate <input_wav> <out_dir> [--backend hpss|unet] "
          "[--model path]\n"
-      << "  musicnoteai transcribe <input_wav> <out_midi> "
+      << "  overtone transcribe <input_wav> <out_midi> "
          "[--backend yin|poly|cnn] [--model path]\n"
-      << "  musicnoteai score <input_wav> <out_musicxml> "
+      << "  overtone score <input_wav> <out_musicxml> "
          "[--instrument guitar|dropd|bass|ukulele] [--backend yin|poly|cnn] "
          "[--model path]\n"
-      << "  musicnoteai pipeline <input_wav> <out_dir> "
+      << "  overtone pipeline <input_wav> <out_dir> "
          "[--instrument guitar|dropd|bass|ukulele] [--sep hpss|unet] "
          "[--transcribe yin|poly|cnn]\n"
-      << "  musicnoteai demo <out_dir>\n";
+      << "  overtone demo <out_dir>\n";
 }
 
 int CmdIndex(int argc, char** argv) {
@@ -392,7 +392,7 @@ int CmdDemo(int argc, char** argv) {
   // Stage 2: HPSS baseline and trained pure-C++20 U-Net separator.
   const StemSet hpss_stems = HpssSeparator().Separate(mix);
   SaveStems(hpss_stems, out_dir / "stems_hpss");
-  UNetSeparator unet(MNA_DEFAULT_UNET_MODEL);
+  UNetSeparator unet(OVT_DEFAULT_UNET_MODEL);
   const StemSet unet_stems = unet.Separate(mix);
   SaveStems(unet_stems, out_dir / "stems_unet");
   std::cout << "\n=== Stage 2: Stem Separation (SDR vs. clean vocals) ===\n";
@@ -403,7 +403,7 @@ int CmdDemo(int argc, char** argv) {
 
   // Stage 3: Polyphonic salience and trained CQT CNN transcription.
   const auto poly_notes = PolyphonicTranscriber().Transcribe(other, "guitar");
-  CqtCnnTranscriber cnn(MNA_DEFAULT_CNN_MODEL);
+  CqtCnnTranscriber cnn(OVT_DEFAULT_CNN_MODEL);
   const auto cnn_notes = cnn.Transcribe(vocals, "vocals");
   const auto grid = TrackBeats(mix);
   MidiWriteOptions midi_opts;

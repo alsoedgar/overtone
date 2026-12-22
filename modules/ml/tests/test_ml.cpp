@@ -1,9 +1,9 @@
-#include "mna/ml/layers.h"
-#include "mna/ml/losses.h"
-#include "mna/ml/optimizer.h"
-#include "mna/ml/serialization.h"
-#include "mna/ml/tensor.h"
-#include "mna/test/check.h"
+#include "overtone/ml/layers.h"
+#include "overtone/ml/losses.h"
+#include "overtone/ml/optimizer.h"
+#include "overtone/ml/serialization.h"
+#include "overtone/ml/tensor.h"
+#include "overtone/test/check.h"
 
 #include <algorithm>
 #include <cmath>
@@ -17,27 +17,27 @@
 #include <utility>
 #include <vector>
 
-using mna::ml::AdamConfig;
-using mna::ml::AdamOptimizer;
-using mna::ml::BinaryCrossEntropyLoss;
-using mna::ml::BinaryCrossEntropyWithLogitsLoss;
-using mna::ml::ConcatChannels;
-using mna::ml::Conv2d;
-using mna::ml::InitMode;
-using mna::ml::L1Loss;
-using mna::ml::LeakyReLu;
-using mna::ml::Linear;
-using mna::ml::LoadWeights;
-using mna::ml::MaxPool2d2x2;
-using mna::ml::MseLoss;
-using mna::ml::Parameter;
-using mna::ml::ReLu;
-using mna::ml::SaveWeights;
-using mna::ml::Sigmoid;
-using mna::ml::SplitChannelsGrad;
-using mna::ml::Tanh;
-using mna::ml::Tensor;
-using mna::ml::Upsample2dNearest;
+using overtone::ml::AdamConfig;
+using overtone::ml::AdamOptimizer;
+using overtone::ml::BinaryCrossEntropyLoss;
+using overtone::ml::BinaryCrossEntropyWithLogitsLoss;
+using overtone::ml::ConcatChannels;
+using overtone::ml::Conv2d;
+using overtone::ml::InitMode;
+using overtone::ml::L1Loss;
+using overtone::ml::LeakyReLu;
+using overtone::ml::Linear;
+using overtone::ml::LoadWeights;
+using overtone::ml::MaxPool2d2x2;
+using overtone::ml::MseLoss;
+using overtone::ml::Parameter;
+using overtone::ml::ReLu;
+using overtone::ml::SaveWeights;
+using overtone::ml::Sigmoid;
+using overtone::ml::SplitChannelsGrad;
+using overtone::ml::Tanh;
+using overtone::ml::Tensor;
+using overtone::ml::Upsample2dNearest;
 
 namespace {
 
@@ -64,7 +64,7 @@ void ExpectGradMatch(const std::vector<float>& analytical,
                      std::vector<float>& target_buf,
                      const std::function<double()>& eval_fn, float eps,
                      double atol, double rtol) {
-  MNA_EXPECT_EQ(analytical.size(), target_buf.size());
+  OVT_EXPECT_EQ(analytical.size(), target_buf.size());
   for (std::size_t i = 0; i < target_buf.size(); ++i) {
     const float orig = target_buf[i];
     target_buf[i] = orig + eps;
@@ -77,7 +77,7 @@ void ExpectGradMatch(const std::vector<float>& analytical,
     const double a = static_cast<double>(analytical[i]);
     const double tol =
         std::max(atol, rtol * std::max(std::abs(a), std::abs(numerical)));
-    MNA_EXPECT_NEAR(a, numerical, tol);
+    OVT_EXPECT_NEAR(a, numerical, tol);
   }
 }
 
@@ -101,46 +101,46 @@ struct TempFileGuard {
 
 }  // namespace
 
-MNA_TEST(tensor_basics_and_validation) {
+OVT_TEST(tensor_basics_and_validation) {
   Tensor z = Tensor::Zeros(2, 3, 4, 5);
-  MNA_EXPECT_EQ(z.size(), static_cast<std::size_t>(120));
-  MNA_EXPECT_EQ(z.grad.size(), static_cast<std::size_t>(120));
+  OVT_EXPECT_EQ(z.size(), static_cast<std::size_t>(120));
+  OVT_EXPECT_EQ(z.grad.size(), static_cast<std::size_t>(120));
 
   z.at(1, 2, 3, 4) = 7.5f;
   z.grad_at(1, 2, 3, 4) = -2.25f;
-  MNA_EXPECT_EQ(z.data.back(), 7.5f);
-  MNA_EXPECT_EQ(z.grad.back(), -2.25f);
+  OVT_EXPECT_EQ(z.data.back(), 7.5f);
+  OVT_EXPECT_EQ(z.grad.back(), -2.25f);
 
   z.ZeroGrad();
-  MNA_EXPECT_EQ(z.grad.back(), 0.0f);
+  OVT_EXPECT_EQ(z.grad.back(), 0.0f);
   z.Fill(3.0f);
-  MNA_EXPECT_EQ(z.at(0, 0, 0, 0), 3.0f);
+  OVT_EXPECT_EQ(z.at(0, 0, 0, 0), 3.0f);
 
   Tensor from_vec = Tensor::FromVector(1, 2, 1, 2, {1.0f, 2.0f, 3.0f, 4.0f});
-  MNA_EXPECT_EQ(from_vec.at(0, 1, 0, 1), 4.0f);
-  MNA_EXPECT_TRUE(from_vec.HasSameShape(Tensor::Zeros(1, 2, 1, 2)));
-  MNA_EXPECT_TRUE(!from_vec.HasSameShape(z));
+  OVT_EXPECT_EQ(from_vec.at(0, 1, 0, 1), 4.0f);
+  OVT_EXPECT_TRUE(from_vec.HasSameShape(Tensor::Zeros(1, 2, 1, 2)));
+  OVT_EXPECT_TRUE(!from_vec.HasSameShape(z));
 
-  MNA_EXPECT_TRUE(ThrowsInvalidOrRuntime([] { (void)Tensor(-1, 1, 1, 1); }));
-  MNA_EXPECT_TRUE(ThrowsInvalidOrRuntime(
+  OVT_EXPECT_TRUE(ThrowsInvalidOrRuntime([] { (void)Tensor(-1, 1, 1, 1); }));
+  OVT_EXPECT_TRUE(ThrowsInvalidOrRuntime(
       [] { (void)Tensor::FromVector(1, 1, 1, 3, {1.0f, 2.0f}); }));
 }
 
-MNA_TEST(linear_finite_difference_grad_check) {
+OVT_TEST(linear_finite_difference_grad_check) {
   Linear layer(12, 5, 101, InitMode::kXavier, "fc");
   Tensor x = MakeRandomTensor(2, 2, 2, 3, 202);
   Tensor d_out = MakeRandomTensor(2, 5, 1, 1, 303);
 
   const Tensor y = layer.Forward(x);
-  MNA_EXPECT_EQ(y.n, 2);
-  MNA_EXPECT_EQ(y.c, 5);
-  MNA_EXPECT_EQ(y.h, 1);
-  MNA_EXPECT_EQ(y.w, 1);
+  OVT_EXPECT_EQ(y.n, 2);
+  OVT_EXPECT_EQ(y.c, 5);
+  OVT_EXPECT_EQ(y.h, 1);
+  OVT_EXPECT_EQ(y.w, 1);
 
   layer.weight().value.ZeroGrad();
   layer.bias().value.ZeroGrad();
   const Tensor d_x = layer.Backward(d_out);
-  MNA_EXPECT_TRUE(d_x.HasSameShape(x));
+  OVT_EXPECT_TRUE(d_x.HasSameShape(x));
 
   const auto eval = [&]() { return DotDouble(layer.Forward(x), d_out); };
   ExpectGradMatch(d_x.data, x.data, eval, 5e-3f, 2e-3, 1e-2);
@@ -150,21 +150,21 @@ MNA_TEST(linear_finite_difference_grad_check) {
                   2e-3, 1e-2);
 }
 
-MNA_TEST(conv2d_finite_difference_grad_check) {
+OVT_TEST(conv2d_finite_difference_grad_check) {
   Conv2d conv(2, 3, 3, 1, 1, 404, "c1");
   Tensor x = MakeRandomTensor(2, 2, 4, 5, 505);
   Tensor d_out = MakeRandomTensor(2, 3, 4, 5, 606);
 
   const Tensor y = conv.Forward(x);
-  MNA_EXPECT_EQ(y.n, 2);
-  MNA_EXPECT_EQ(y.c, 3);
-  MNA_EXPECT_EQ(y.h, 4);
-  MNA_EXPECT_EQ(y.w, 5);
+  OVT_EXPECT_EQ(y.n, 2);
+  OVT_EXPECT_EQ(y.c, 3);
+  OVT_EXPECT_EQ(y.h, 4);
+  OVT_EXPECT_EQ(y.w, 5);
 
   conv.weight().value.ZeroGrad();
   conv.bias().value.ZeroGrad();
   const Tensor d_x = conv.Backward(d_out);
-  MNA_EXPECT_TRUE(d_x.HasSameShape(x));
+  OVT_EXPECT_TRUE(d_x.HasSameShape(x));
 
   const auto eval = [&]() { return DotDouble(conv.Forward(x), d_out); };
   ExpectGradMatch(d_x.data, x.data, eval, 5e-3f, 3e-3, 1.5e-2);
@@ -177,8 +177,8 @@ MNA_TEST(conv2d_finite_difference_grad_check) {
   Conv2d conv_s2(2, 2, 3, 2, 1, 707, "c2");
   Tensor x2 = MakeRandomTensor(1, 2, 5, 6, 808);
   Tensor y2 = conv_s2.Forward(x2);
-  MNA_EXPECT_EQ(y2.h, 3);
-  MNA_EXPECT_EQ(y2.w, 3);
+  OVT_EXPECT_EQ(y2.h, 3);
+  OVT_EXPECT_EQ(y2.w, 3);
   Tensor d_out2 = MakeRandomTensor(1, 2, 3, 3, 909);
   const Tensor d_x2 = conv_s2.Backward(d_out2);
   ExpectGradMatch(
@@ -187,7 +187,7 @@ MNA_TEST(conv2d_finite_difference_grad_check) {
       1.5e-2);
 }
 
-MNA_TEST(maxpool2d_odd_spatial_grad_check) {
+OVT_TEST(maxpool2d_odd_spatial_grad_check) {
   MaxPool2d2x2 pool;
   Tensor x(2, 2, 5, 7);
   // Distinct spacing avoids tie flips under finite-difference perturbation.
@@ -195,22 +195,22 @@ MNA_TEST(maxpool2d_odd_spatial_grad_check) {
     x.data[i] = static_cast<float>((i * 37u) % x.size()) * 0.1f;
   }
   const Tensor y = pool.Forward(x);
-  MNA_EXPECT_EQ(y.n, 2);
-  MNA_EXPECT_EQ(y.c, 2);
-  MNA_EXPECT_EQ(y.h, 2);
-  MNA_EXPECT_EQ(y.w, 3);
+  OVT_EXPECT_EQ(y.n, 2);
+  OVT_EXPECT_EQ(y.c, 2);
+  OVT_EXPECT_EQ(y.h, 2);
+  OVT_EXPECT_EQ(y.w, 3);
 
   Tensor d_out = MakeRandomTensor(2, 2, 2, 3, 111);
   const Tensor d_x = pool.Backward(d_out);
-  MNA_EXPECT_TRUE(d_x.HasSameShape(x));
+  OVT_EXPECT_TRUE(d_x.HasSameShape(x));
   // Trailing odd row/column must receive zero gradient.
   for (int ni = 0; ni < 2; ++ni) {
     for (int ci = 0; ci < 2; ++ci) {
       for (int wi = 0; wi < 7; ++wi) {
-        MNA_EXPECT_EQ(d_x.at(ni, ci, 4, wi), 0.0f);
+        OVT_EXPECT_EQ(d_x.at(ni, ci, 4, wi), 0.0f);
       }
       for (int hi = 0; hi < 5; ++hi) {
-        MNA_EXPECT_EQ(d_x.at(ni, ci, hi, 6), 0.0f);
+        OVT_EXPECT_EQ(d_x.at(ni, ci, hi, 6), 0.0f);
       }
     }
   }
@@ -219,12 +219,12 @@ MNA_TEST(maxpool2d_odd_spatial_grad_check) {
       5e-3f, 2e-3, 1e-2);
 }
 
-MNA_TEST(upsample_and_concat_grad_check) {
+OVT_TEST(upsample_and_concat_grad_check) {
   Upsample2dNearest up2;
   Tensor x = MakeRandomTensor(2, 2, 2, 3, 222);
   const Tensor y2 = up2.Forward(x);
-  MNA_EXPECT_EQ(y2.h, 4);
-  MNA_EXPECT_EQ(y2.w, 6);
+  OVT_EXPECT_EQ(y2.h, 4);
+  OVT_EXPECT_EQ(y2.w, 6);
   Tensor d_out2 = MakeRandomTensor(2, 2, 4, 6, 333);
   const Tensor d_x2 = up2.Backward(d_out2);
   ExpectGradMatch(
@@ -234,8 +234,8 @@ MNA_TEST(upsample_and_concat_grad_check) {
   // Explicit odd target size for U-Net skip connection alignment.
   Upsample2dNearest up_odd;
   const Tensor y_odd = up_odd.Forward(x, 5, 7);
-  MNA_EXPECT_EQ(y_odd.h, 5);
-  MNA_EXPECT_EQ(y_odd.w, 7);
+  OVT_EXPECT_EQ(y_odd.h, 5);
+  OVT_EXPECT_EQ(y_odd.w, 7);
   Tensor d_out_odd = MakeRandomTensor(2, 2, 5, 7, 444);
   const Tensor d_x_odd = up_odd.Backward(d_out_odd);
   ExpectGradMatch(
@@ -246,13 +246,13 @@ MNA_TEST(upsample_and_concat_grad_check) {
   Tensor a = MakeRandomTensor(2, 2, 3, 4, 555);
   Tensor b = MakeRandomTensor(2, 3, 3, 4, 666);
   const Tensor cat = ConcatChannels(a, b);
-  MNA_EXPECT_EQ(cat.c, 5);
+  OVT_EXPECT_EQ(cat.c, 5);
   Tensor d_cat = MakeRandomTensor(2, 5, 3, 4, 777);
   Tensor d_a;
   Tensor d_b;
   SplitChannelsGrad(d_cat, a.c, d_a, d_b);
-  MNA_EXPECT_TRUE(d_a.HasSameShape(a));
-  MNA_EXPECT_TRUE(d_b.HasSameShape(b));
+  OVT_EXPECT_TRUE(d_a.HasSameShape(a));
+  OVT_EXPECT_TRUE(d_b.HasSameShape(b));
   ExpectGradMatch(
       d_a.data, a.data,
       [&]() { return DotDouble(ConcatChannels(a, b), d_cat); }, 5e-3f, 2e-3,
@@ -263,7 +263,7 @@ MNA_TEST(upsample_and_concat_grad_check) {
       1e-2);
 }
 
-MNA_TEST(activations_grad_check) {
+OVT_TEST(activations_grad_check) {
   Tensor x = MakeRandomTensor(2, 2, 3, 3, 888, -2.0f, 2.0f);
   // Keep values away from kink at 0 for ReLu / LeakyReLu finite differences.
   for (float& v : x.data) {
@@ -290,7 +290,7 @@ MNA_TEST(activations_grad_check) {
   Sigmoid sig;
   const Tensor s_out = sig.Forward(x);
   const Tensor d_sig = sig.Backward(d_out);
-  MNA_EXPECT_TRUE(s_out.size() == x.size());
+  OVT_EXPECT_TRUE(s_out.size() == x.size());
   ExpectGradMatch(
       d_sig.data, x.data, [&]() { return DotDouble(sig.Forward(x), d_out); },
       2e-3f, 2e-3, 1e-2);
@@ -298,9 +298,9 @@ MNA_TEST(activations_grad_check) {
   // Verify Sigmoid numerical stability on extreme magnitudes.
   Tensor extreme = Tensor::FromVector(1, 1, 1, 2, {-80.0f, 80.0f});
   const Tensor s_ext = sig.Forward(extreme);
-  MNA_EXPECT_TRUE(std::isfinite(s_ext.data[0]) && std::isfinite(s_ext.data[1]));
-  MNA_EXPECT_NEAR(s_ext.data[0], 0.0, 1e-6);
-  MNA_EXPECT_NEAR(s_ext.data[1], 1.0, 1e-6);
+  OVT_EXPECT_TRUE(std::isfinite(s_ext.data[0]) && std::isfinite(s_ext.data[1]));
+  OVT_EXPECT_NEAR(s_ext.data[0], 0.0, 1e-6);
+  OVT_EXPECT_NEAR(s_ext.data[1], 1.0, 1e-6);
 
   Tanh th;
   (void)th.Forward(x);
@@ -310,7 +310,7 @@ MNA_TEST(activations_grad_check) {
       2e-3f, 2e-3, 1e-2);
 }
 
-MNA_TEST(losses_grad_check) {
+OVT_TEST(losses_grad_check) {
   Tensor pred = MakeRandomTensor(2, 2, 2, 3, 123, -1.5f, 1.5f);
   Tensor target = MakeRandomTensor(2, 2, 2, 3, 456, 0.0f, 1.0f);
   Tensor d_pred;
@@ -353,8 +353,8 @@ MNA_TEST(losses_grad_check) {
   Tensor sat_probs = Tensor::FromVector(1, 1, 1, 2, {0.0f, 1.0f});
   Tensor sat_tgt = Tensor::FromVector(1, 1, 1, 2, {1.0f, 0.0f});
   const float sat_loss = BinaryCrossEntropyLoss(sat_probs, sat_tgt, d_pred);
-  MNA_EXPECT_TRUE(std::isfinite(sat_loss));
-  MNA_EXPECT_TRUE(std::isfinite(d_pred.data[0]) && std::isfinite(d_pred.data[1]));
+  OVT_EXPECT_TRUE(std::isfinite(sat_loss));
+  OVT_EXPECT_TRUE(std::isfinite(d_pred.data[0]) && std::isfinite(d_pred.data[1]));
 
   (void)BinaryCrossEntropyWithLogitsLoss(pred, target, d_pred);
   ExpectGradMatch(
@@ -371,12 +371,12 @@ MNA_TEST(losses_grad_check) {
   Tensor ext_tgt = Tensor::FromVector(1, 1, 1, 2, {0.0f, 1.0f});
   const float ext_loss =
       BinaryCrossEntropyWithLogitsLoss(ext_logits, ext_tgt, d_pred);
-  MNA_EXPECT_NEAR(ext_loss, 50.0, 1e-3);
-  MNA_EXPECT_NEAR(d_pred.data[0], 0.5, 1e-5);
-  MNA_EXPECT_NEAR(d_pred.data[1], -0.5, 1e-5);
+  OVT_EXPECT_NEAR(ext_loss, 50.0, 1e-3);
+  OVT_EXPECT_NEAR(d_pred.data[0], 0.5, 1e-5);
+  OVT_EXPECT_NEAR(d_pred.data[1], -0.5, 1e-5);
 }
 
-MNA_TEST(adam_optimizer_clip_and_decay) {
+OVT_TEST(adam_optimizer_clip_and_decay) {
   Parameter p{"p", Tensor::FromVector(1, 1, 1, 2, {10.0f, -10.0f})};
   AdamConfig cfg;
   cfg.learning_rate = 0.1f;
@@ -386,9 +386,9 @@ MNA_TEST(adam_optimizer_clip_and_decay) {
   AdamOptimizer opt({&p}, cfg);
   p.value.grad = {0.0f, 0.0f};
   opt.Step();
-  MNA_EXPECT_EQ(opt.step_count(), static_cast<std::uint64_t>(1));
-  MNA_EXPECT_NEAR(p.value.data[0], 9.5, 1e-5);
-  MNA_EXPECT_NEAR(p.value.data[1], -9.5, 1e-5);
+  OVT_EXPECT_EQ(opt.step_count(), static_cast<std::uint64_t>(1));
+  OVT_EXPECT_NEAR(p.value.data[0], 9.5, 1e-5);
+  OVT_EXPECT_NEAR(p.value.data[1], -9.5, 1e-5);
 
   // Very large gradients get globally clipped so step magnitude stays bounded.
   p.value.data = {0.0f, 0.0f};
@@ -398,14 +398,14 @@ MNA_TEST(adam_optimizer_clip_and_decay) {
   clip_cfg.grad_clip_norm = 1.0f;
   AdamOptimizer clip_opt({&p}, clip_cfg);
   clip_opt.Step();
-  MNA_EXPECT_NEAR(p.value.data[0], -0.1, 1e-4);
-  MNA_EXPECT_NEAR(p.value.data[1], -0.1, 1e-4);
+  OVT_EXPECT_NEAR(p.value.data[0], -0.1, 1e-4);
+  OVT_EXPECT_NEAR(p.value.data[1], -0.1, 1e-4);
   clip_opt.ZeroGrad();
-  MNA_EXPECT_EQ(p.value.grad[0], 0.0f);
-  MNA_EXPECT_EQ(p.value.grad[1], 0.0f);
+  OVT_EXPECT_EQ(p.value.grad[0], 0.0f);
+  OVT_EXPECT_EQ(p.value.grad[1], 0.0f);
 }
 
-MNA_TEST(xor_mlp_convergence) {
+OVT_TEST(xor_mlp_convergence) {
   Linear fc1(2, 8, 17, InitMode::kXavier, "fc1");
   Tanh act1;
   Linear fc2(8, 1, 29, InitMode::kXavier, "fc2");
@@ -437,7 +437,7 @@ MNA_TEST(xor_mlp_convergence) {
     opt.Step();
   }
 
-  MNA_EXPECT_TRUE(loss < 0.05f);
+  OVT_EXPECT_TRUE(loss < 0.05f);
   int correct = 0;
   for (int i = 0; i < 4; ++i) {
     const float pred_label = probs.data[static_cast<std::size_t>(i)] >= 0.5f ? 1.0f : 0.0f;
@@ -445,10 +445,10 @@ MNA_TEST(xor_mlp_convergence) {
       ++correct;
     }
   }
-  MNA_EXPECT_EQ(correct, 4);
+  OVT_EXPECT_EQ(correct, 4);
 }
 
-MNA_TEST(tiny_unet_reconstructs_bar_masks) {
+OVT_TEST(tiny_unet_reconstructs_bar_masks) {
   // Odd spatial size 7x7 exercises MaxPool flooring and explicit skip alignment.
   constexpr int kH = 7;
   constexpr int kW = 7;
@@ -534,17 +534,17 @@ MNA_TEST(tiny_unet_reconstructs_bar_masks) {
   const Tensor test_logits = forward(test_x);
   const float test_loss =
       BinaryCrossEntropyWithLogitsLoss(test_logits, test_y, d_logits);
-  MNA_EXPECT_TRUE(test_loss < 0.02f);
+  OVT_EXPECT_TRUE(test_loss < 0.02f);
 
   for (std::size_t i = 0; i < test_logits.size(); ++i) {
     const float pred = test_logits.data[i] >= 0.0f ? 1.0f : 0.0f;
-    MNA_EXPECT_EQ(pred, test_y.data[i]);
+    OVT_EXPECT_EQ(pred, test_y.data[i]);
   }
 }
 
-MNA_TEST(serialization_roundtrip_and_validation) {
+OVT_TEST(serialization_roundtrip_and_validation) {
   TempFileGuard guard{std::filesystem::temp_directory_path() /
-                      "mna_ml_weights_test.bin"};
+                      "ovt_ml_weights_test.bin"};
   const std::string path = guard.path.string();
 
   Linear l1(4, 3, 55, InitMode::kHe, "layer1");
@@ -561,12 +561,12 @@ MNA_TEST(serialization_roundtrip_and_validation) {
   for (Parameter* p : c1_dst.Parameters()) {
     dst.push_back(p);
   }
-  MNA_EXPECT_TRUE(dst[0]->value.data != src[0]->value.data);
+  OVT_EXPECT_TRUE(dst[0]->value.data != src[0]->value.data);
   LoadWeights(path, dst);
   for (std::size_t i = 0; i < src.size(); ++i) {
-    MNA_EXPECT_EQ(dst[i]->value.data.size(), src[i]->value.data.size());
+    OVT_EXPECT_EQ(dst[i]->value.data.size(), src[i]->value.data.size());
     for (std::size_t j = 0; j < src[i]->value.data.size(); ++j) {
-      MNA_EXPECT_EQ(dst[i]->value.data[j], src[i]->value.data[j]);
+      OVT_EXPECT_EQ(dst[i]->value.data[j], src[i]->value.data[j]);
     }
   }
 
@@ -577,10 +577,10 @@ MNA_TEST(serialization_roundtrip_and_validation) {
     bad_params.push_back(p);
   }
   const auto saved_copy = bad_params[0]->value.data;
-  MNA_EXPECT_TRUE(
+  OVT_EXPECT_TRUE(
       ThrowsInvalidOrRuntime([&] { LoadWeights(path, bad_params); }));
   // Verify strong exception safety (weights unchanged on failed load).
-  MNA_EXPECT_TRUE(bad_params[0]->value.data == saved_copy);
+  OVT_EXPECT_TRUE(bad_params[0]->value.data == saved_copy);
 
   // Reject mismatched parameter name.
   Linear bad_name(4, 3, 1, InitMode::kHe, "wrong_name");
@@ -588,12 +588,12 @@ MNA_TEST(serialization_roundtrip_and_validation) {
   for (Parameter* p : c1_dst.Parameters()) {
     bad_name_params.push_back(p);
   }
-  MNA_EXPECT_TRUE(
+  OVT_EXPECT_TRUE(
       ThrowsInvalidOrRuntime([&] { LoadWeights(path, bad_name_params); }));
 
   // Reject mismatched parameter count.
   std::vector<Parameter*> short_params = l1_dst.Parameters();
-  MNA_EXPECT_TRUE(
+  OVT_EXPECT_TRUE(
       ThrowsInvalidOrRuntime([&] { LoadWeights(path, short_params); }));
 
   // Reject corrupted magic header.
@@ -602,7 +602,7 @@ MNA_TEST(serialization_roundtrip_and_validation) {
     f.seekp(0);
     f.put('X');
   }
-  MNA_EXPECT_TRUE(ThrowsInvalidOrRuntime([&] { LoadWeights(path, dst); }));
+  OVT_EXPECT_TRUE(ThrowsInvalidOrRuntime([&] { LoadWeights(path, dst); }));
 }
 
-MNA_MAIN()
+OVT_MAIN()

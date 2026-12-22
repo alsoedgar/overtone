@@ -1,10 +1,10 @@
 # `cnn_transcriber` — Pure C++20 CQT Pitch & Onset CNN
 
-A compact, self-contained C++20 polyphonic pitch and onset transcriber built directly on `mna_core`, `mna_spectral`, and `mna_ml` (zero Python, PyTorch, or ONNX dependencies).
+A compact, self-contained C++20 polyphonic pitch and onset transcriber built directly on `ovt_core`, `ovt_spectral`, and `ovt_ml` (zero Python, PyTorch, or ONNX dependencies).
 
 ## Input Representation
 
-Audio is analyzed with `mna::spectral::CqtKernelBank` at `16000 Hz`, `hop_size = 256` (`16 ms`/frame), `bins_per_semitone = 1`, spanning MIDI `48..95` (C3–B6) so every target pitch in MIDI `48..83` (C3–B5, 36 semitones) has an exact 2nd-harmonic bin (`+12` semitones).
+Audio is analyzed with `overtone::spectral::CqtKernelBank` at `16000 Hz`, `hop_size = 256` (`16 ms`/frame), `bins_per_semitone = 1`, spanning MIDI `48..95` (C3–B6) so every target pitch in MIDI `48..83` (C3–B5, 36 semitones) has an exact 2nd-harmonic bin (`+12` semitones).
 
 For each clip, magnitudes are peak-normalized before log compression (`log1p(10 * mag / peak) / log1p(10)`) to preserve relative harmonic ratios across volume levels. Each centered sliding window `[t-2..t+2]` forms an input tensor of shape `[N, 3, 36, 5]`:
 
@@ -14,14 +14,14 @@ For each clip, magnitudes are peak-normalized before log compression (`log1p(10 
 
 ## Model Architecture (`CqtPitchOnsetCnn`)
 
-Total parameters: **13,390** (`models/cqt_cnn_synth.mnamlw`: **53,978 bytes** / 52.7 KB).
+Total parameters: **13,390** (`models/cqt_cnn_synth.ovtmlw`: **53,978 bytes** / 52.7 KB).
 
 - `Conv2d(3 -> 12, k=3, s=1, p=1)` + `LeakyReLu(0.1)` -> `[N, 12, 36, 5]`
 - `Conv2d(12 -> 16, k=3, s=1, p=1)` + `LeakyReLu(0.1)` -> `[N, 16, 36, 5]`
 - Main path: `Conv2d(16 -> 4, k=3, s=1, p=1)` + `LeakyReLu(0.1)` -> center column `[N, 4, 36, 1]` -> dual `Linear(144 -> 36)` heads for `frame_logits` and `onset_logits` (with prior biases `-2.0` and `-3.5`).
 - Pitch-local residual path: `Conv2d(16 -> 2, k=3, s=1, p=1)` center column added directly to `[frame_logits, onset_logits]`.
 
-Both heads are trained with positive-weighted binary cross-entropy built on `mna::ml::BinaryCrossEntropyWithLogitsLoss` (`frame_pos_weight = 3.0`, `onset_pos_weight = 12.0`, `onset_loss_weight = 1.5`) and `mna::ml::AdamOptimizer`.
+Both heads are trained with positive-weighted binary cross-entropy built on `overtone::ml::BinaryCrossEntropyWithLogitsLoss` (`frame_pos_weight = 3.0`, `onset_pos_weight = 12.0`, `onset_loss_weight = 1.5`) and `overtone::ml::AdamOptimizer`.
 
 ### Decoding (`CqtCnnTranscriber`)
 
@@ -34,7 +34,7 @@ Both heads are trained with positive-weighted binary cross-entropy built on `mna
 
 Synthetic dataset: deterministic mix of monophonic melodies, random polyphonic notes (1–3 concurrent voices), and harmonic intervals/triads across MIDI `48..83`, with varied harmonic counts (`1..6`), power-law and exponential harmonic decay, ADSR envelopes, `±10` cents detuning, random/zero phases, and additive white noise (`20–42 dB` SNR).
 
-Training run: `train_cqt_cnn --epochs 12 --train-clips 64 --val-clips 24 --lr 0.003 --seed 42 --output modules/cnn_transcriber/models/cqt_cnn_synth.mnamlw` (`6,016` training frames, `88.82s` single-threaded CPU).
+Training run: `train_cqt_cnn --epochs 12 --train-clips 64 --val-clips 24 --lr 0.003 --seed 42 --output modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw` (`6,016` training frames, `88.82s` single-threaded CPU).
 
 | Stage | Train Loss (f / o) | Val Loss (f / o) | Frame P / R / F1 | Onset Frame P / R / F1 | Note Onset (±50 ms) P / R / F1 |
 | --- | --- | --- | --- | --- | --- |
@@ -57,7 +57,7 @@ On an identical 10-epoch split (`train=64`, `val=24`, `duration=1.5s`, `seed=42`
   --val-clips 24 \
   --lr 0.003 \
   --seed 42 \
-  --output modules/cnn_transcriber/models/cqt_cnn_synth.mnamlw
+  --output modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw
 ```
 
 Supported flags: `--epochs`, `--train-clips`, `--val-clips`, `--batch-size`, `--lr`, `--seed`, `--frame-pos-weight`, `--onset-pos-weight`, `--output`.

@@ -1,4 +1,4 @@
-# MusicNoteAI Engineering Plan
+# Overtone Engineering Plan
 
 ## Goal
 Build a technically rigorous, accurate, ground-up **C++20** system that turns raw audio into:
@@ -19,12 +19,12 @@ Build a technically rigorous, accurate, ground-up **C++20** system that turns ra
 
 ## Milestones
 
-1. **M0 — Repo & Architecture (`main` -> `dev/musicnoteai`)**: Branch topology, research notes, shared contract.
-2. **M1 — Core DSP Foundation (`feat/core-dsp` -> `dev/musicnoteai`)**: `mna_core` static library + unit tests (FFT impulse/Parseval/roundtrip, STFT/ISTFT COLA error `< 1e-4`, WAV read/write bit-exactness, resampling, pitch math).
+1. **M0 — Repo & Architecture (`main` -> `dev/overtone`)**: Branch topology, research notes, shared contract.
+2. **M1 — Core DSP Foundation (`feat/core-dsp` -> `dev/overtone`)**: `ovt_core` static library + unit tests (FFT impulse/Parseval/roundtrip, STFT/ISTFT COLA error `< 1e-4`, WAV read/write bit-exactness, resampling, pitch math).
 3. **M2 — Parallel Stage Development** (four isolated feature branches):
    - `feat/stage1-recognition`: Recognition index, noise/offset-invariance tests.
    - `feat/stage2-separation`: HPSS/Wiener separation, energy conservation & transient/tonal isolation tests, ONNX scaffold.
    - `feat/stage3-transcription`: Monophonic YIN accuracy (`< 5 cents`), polyphonic chord detection, MIDI binary writer validation, Basic Pitch post-processor unit tests.
    - `feat/stage4-sheet-tabs`: Beat tracking BPM accuracy (`±1.5 BPM`), K-S key estimation, Viterbi fretboard playability constraints, MusicXML 4.0 structural validity, ASCII tab output.
-4. **M3 — Integration (`feat/cli-integration` -> `dev/musicnoteai`)**: Unified `musicnoteai` CLI + synthetic multi-instrument end-to-end pipeline test.
-5. **M4 — GitHub Sync & Next Steps**: Push `main`, `dev/musicnoteai`, and all `feat/*` branches to `alsoedgar/musicnoteai` once authenticated via `gh auth login`. Optional future milestones: benchmark on MUSDB18 / MAESTRO / GuitarSet, wire pre-exported HTDemucs & Basic Pitch ONNX weights, add real-time microphone capture (miniaudio/PortAudio).
+4. **M3 — Integration (`feat/cli-integration` -> `dev/overtone`)**: Unified `overtone` CLI + synthetic multi-instrument end-to-end pipeline test.
+5. **M4 — GitHub Sync & Next Steps**: Push `main`, `dev/overtone`, and all `feat/*` branches to `alsoedgar/overtone` once authenticated via `gh auth login`. Optional future milestones: benchmark on MUSDB18 / MAESTRO / GuitarSet, wire pre-exported HTDemucs & Basic Pitch ONNX weights, add real-time microphone capture (miniaudio/PortAudio).

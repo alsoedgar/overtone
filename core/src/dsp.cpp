@@ -1,11 +1,11 @@
-#include "mna/core/dsp.h"
+#include "overtone/core/dsp.h"
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
 
-namespace mna::core {
+namespace overtone::core {
 namespace {
 
 constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
@@ -337,4 +337,4 @@ float ComputeMedian(std::vector<float>& scratch) {
   return 0.5f * (low + high);
 }
 
-}  // namespace mna::core
+}  // namespace overtone::core

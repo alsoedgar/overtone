@@ -1,6 +1,6 @@
-# `mna_notation` — Beat Tracking, Key Estimation, Quantization, Tablature & MusicXML 4.0
+# `ovt_notation` — Beat Tracking, Key Estimation, Quantization, Tablature & MusicXML 4.0
 
-Pure C++20 notation pipeline converting transcribed `mna::core::NoteEvent` lists and audio buffers into beat grids, musical keys, quantized measures, playable string/fret tablature, MusicXML 4.0 scores, and ASCII tablature. Depends only on `mna_core`.
+Pure C++20 notation pipeline converting transcribed `overtone::core::NoteEvent` lists and audio buffers into beat grids, musical keys, quantized measures, playable string/fret tablature, MusicXML 4.0 scores, and ASCII tablature. Depends only on `ovt_core`.
 
 ## Components
 
@@ -34,19 +34,19 @@ Pure C++20 notation pipeline converting transcribed `mna::core::NoteEvent` lists
 ## Usage
 
 ```cpp
-#include "mna/notation/ascii_tab.h"
-#include "mna/notation/beat_tracker.h"
-#include "mna/notation/key_estimator.h"
-#include "mna/notation/musicxml_writer.h"
-#include "mna/notation/quantizer.h"
-#include "mna/notation/tab_solver.h"
+#include "overtone/notation/ascii_tab.h"
+#include "overtone/notation/beat_tracker.h"
+#include "overtone/notation/key_estimator.h"
+#include "overtone/notation/musicxml_writer.h"
+#include "overtone/notation/quantizer.h"
+#include "overtone/notation/tab_solver.h"
 
-auto beats = mna::notation::TrackBeats(audio);
-auto key = mna::notation::EstimateKey(notes);
-auto score = mna::notation::QuantizeNotes(notes, beats, key, {.divisions = 4});
-auto tabs = mna::notation::SolveTablature(score, mna::notation::GuitarStandardTuning());
-std::string xml = mna::notation::RenderMusicXml(score, tabs);
-std::string ascii = mna::notation::RenderAsciiTab(tabs);
+auto beats = overtone::notation::TrackBeats(audio);
+auto key = overtone::notation::EstimateKey(notes);
+auto score = overtone::notation::QuantizeNotes(notes, beats, key, {.divisions = 4});
+auto tabs = overtone::notation::SolveTablature(score, overtone::notation::GuitarStandardTuning());
+std::string xml = overtone::notation::RenderMusicXml(score, tabs);
+std::string ascii = overtone::notation::RenderAsciiTab(tabs);
 ```
 
 ## Build & Tests

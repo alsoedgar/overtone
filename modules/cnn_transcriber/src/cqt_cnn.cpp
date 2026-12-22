@@ -1,14 +1,14 @@
-#include "mna/cnn_transcriber/cqt_cnn.h"
+#include "overtone/cnn_transcriber/cqt_cnn.h"
 
-#include "mna/ml/losses.h"
-#include "mna/ml/serialization.h"
+#include "overtone/ml/losses.h"
+#include "overtone/ml/serialization.h"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
 
-namespace mna::cnn_transcriber {
+namespace overtone::cnn_transcriber {
 namespace {
 
 constexpr int kInputChannels = 3;
@@ -39,8 +39,8 @@ void ValidateConfig(const CqtCnnConfig& config) {
   }
 }
 
-mna::ml::Tensor SliceCenterColumn(const mna::ml::Tensor& input, int center_w) {
-  mna::ml::Tensor out(input.n, input.c, input.h, 1);
+overtone::ml::Tensor SliceCenterColumn(const overtone::ml::Tensor& input, int center_w) {
+  overtone::ml::Tensor out(input.n, input.c, input.h, 1);
   for (int ni = 0; ni < input.n; ++ni) {
     for (int ci = 0; ci < input.c; ++ci) {
       for (int hi = 0; hi < input.h; ++hi) {
@@ -51,8 +51,8 @@ mna::ml::Tensor SliceCenterColumn(const mna::ml::Tensor& input, int center_w) {
   return out;
 }
 
-void AccumulateCenterColumnGrad(const mna::ml::Tensor& d_center, int center_w,
-                                mna::ml::Tensor& d_full) {
+void AccumulateCenterColumnGrad(const overtone::ml::Tensor& d_center, int center_w,
+                                overtone::ml::Tensor& d_full) {
   for (int ni = 0; ni < d_center.n; ++ni) {
     for (int ci = 0; ci < d_center.c; ++ci) {
       for (int hi = 0; hi < d_center.h; ++hi) {
@@ -62,7 +62,7 @@ void AccumulateCenterColumnGrad(const mna::ml::Tensor& d_center, int center_w,
   }
 }
 
-void FillHeadBias(mna::ml::Parameter& bias, float value) {
+void FillHeadBias(overtone::ml::Parameter& bias, float value) {
   std::fill(bias.value.data.begin(), bias.value.data.end(), value);
 }
 
@@ -77,9 +77,9 @@ float Sigmoid(float x) {
   return e / (1.0f + e);
 }
 
-mna::spectral::CqtConfig MakeCqtConfig(const CqtCnnConfig& config) {
+overtone::spectral::CqtConfig MakeCqtConfig(const CqtCnnConfig& config) {
   ValidateConfig(config);
-  mna::spectral::CqtConfig cqt_cfg;
+  overtone::spectral::CqtConfig cqt_cfg;
   cqt_cfg.sample_rate = config.sample_rate;
   cqt_cfg.hop_size = config.hop_size;
   cqt_cfg.min_midi = config.min_midi;
@@ -87,18 +87,18 @@ mna::spectral::CqtConfig MakeCqtConfig(const CqtCnnConfig& config) {
   cqt_cfg.num_semitones = config.num_pitches + 12;
   cqt_cfg.bins_per_semitone = config.bins_per_semitone;
   cqt_cfg.sparsity_threshold = 0.005f;
-  cqt_cfg.window_type = mna::core::WindowType::kHann;
+  cqt_cfg.window_type = overtone::core::WindowType::kHann;
   return cqt_cfg;
 }
 
-CqtFeatureSet ExtractCqtFeatures(const mna::core::AudioBuffer& audio,
+CqtFeatureSet ExtractCqtFeatures(const overtone::core::AudioBuffer& audio,
                                  const CqtCnnConfig& config) {
-  mna::spectral::CqtKernelBank bank(MakeCqtConfig(config), 1.0);
+  overtone::spectral::CqtKernelBank bank(MakeCqtConfig(config), 1.0);
   return ExtractCqtFeatures(audio, bank, config);
 }
 
-CqtFeatureSet ExtractCqtFeatures(const mna::core::AudioBuffer& audio,
-                                 const mna::spectral::CqtKernelBank& bank,
+CqtFeatureSet ExtractCqtFeatures(const overtone::core::AudioBuffer& audio,
+                                 const overtone::spectral::CqtKernelBank& bank,
                                  const CqtCnnConfig& config) {
   ValidateConfig(config);
   CqtFeatureSet feat;
@@ -107,7 +107,7 @@ CqtFeatureSet ExtractCqtFeatures(const mna::core::AudioBuffer& audio,
     return feat;
   }
 
-  const mna::spectral::CqtSpectrogram spec = bank.Compute(audio);
+  const overtone::spectral::CqtSpectrogram spec = bank.Compute(audio);
   if (spec.num_frames <= 0 || spec.num_bins <= 0) {
     return feat;
   }
@@ -187,7 +187,7 @@ CqtFeatureSet ExtractCqtFeatures(const mna::core::AudioBuffer& audio,
   return feat;
 }
 
-mna::ml::Tensor BuildContextBatch(const CqtFeatureSet& features,
+overtone::ml::Tensor BuildContextBatch(const CqtFeatureSet& features,
                                   const std::vector<int>& center_frames,
                                   int context_frames) {
   if (features.empty() || center_frames.empty()) {
@@ -203,7 +203,7 @@ mna::ml::Tensor BuildContextBatch(const CqtFeatureSet& features,
   const int p_count = features.num_pitches;
   const int half = context_frames / 2;
 
-  mna::ml::Tensor batch(n, kInputChannels, p_count, context_frames);
+  overtone::ml::Tensor batch(n, kInputChannels, p_count, context_frames);
   for (int ni = 0; ni < n; ++ni) {
     const int center = center_frames[static_cast<std::size_t>(ni)];
     for (int wi = 0; wi < context_frames; ++wi) {
@@ -223,15 +223,15 @@ mna::ml::Tensor BuildContextBatch(const CqtFeatureSet& features,
   return batch;
 }
 
-float WeightedBceWithLogitsLoss(const mna::ml::Tensor& logits,
-                                const mna::ml::Tensor& target,
-                                mna::ml::Tensor& d_logits, float pos_weight) {
+float WeightedBceWithLogitsLoss(const overtone::ml::Tensor& logits,
+                                const overtone::ml::Tensor& target,
+                                overtone::ml::Tensor& d_logits, float pos_weight) {
   if (!std::isfinite(pos_weight) || pos_weight <= 0.0f) {
     throw std::invalid_argument(
         "WeightedBceWithLogitsLoss: pos_weight must be finite and positive.");
   }
-  // Obtain exact unweighted gradients from mna::ml before scaling positives.
-  (void)mna::ml::BinaryCrossEntropyWithLogitsLoss(logits, target, d_logits);
+  // Obtain exact unweighted gradients from overtone::ml before scaling positives.
+  (void)overtone::ml::BinaryCrossEntropyWithLogitsLoss(logits, target, d_logits);
 
   const std::size_t count = logits.size();
   const double inv_count = 1.0 / static_cast<double>(count);
@@ -259,16 +259,16 @@ CqtPitchOnsetCnn::CqtPitchOnsetCnn(const CqtCnnConfig& config,
       act3_(kLeakyAlpha),
       local_head_(kConv2Channels, 2, 3, 1, 1, seed + 4u, "local_head"),
       frame_head_(kConv3Channels * config.num_pitches, config.num_pitches,
-                  seed + 5u, mna::ml::InitMode::kXavier, "frame_head"),
+                  seed + 5u, overtone::ml::InitMode::kXavier, "frame_head"),
       onset_head_(kConv3Channels * config.num_pitches, config.num_pitches,
-                  seed + 6u, mna::ml::InitMode::kXavier, "onset_head") {
+                  seed + 6u, overtone::ml::InitMode::kXavier, "onset_head") {
   ValidateConfig(config_);
   // Negative prior biases match sparse frame/onset targets for stable start.
   FillHeadBias(frame_head_.bias(), -2.0f);
   FillHeadBias(onset_head_.bias(), -3.5f);
 }
 
-CnnLogits CqtPitchOnsetCnn::Forward(const mna::ml::Tensor& input) {
+CnnLogits CqtPitchOnsetCnn::Forward(const overtone::ml::Tensor& input) {
   if (input.c != kInputChannels || input.h != config_.num_pitches ||
       input.w != config_.context_frames) {
     throw std::invalid_argument(
@@ -281,14 +281,14 @@ CnnLogits CqtPitchOnsetCnn::Forward(const mna::ml::Tensor& input) {
   cached_w_ = input.w;
   cached_center_w_ = input.w / 2;
 
-  const mna::ml::Tensor h1 = act1_.Forward(conv1_.Forward(input));
-  const mna::ml::Tensor h2 = act2_.Forward(conv2_.Forward(h1));
-  const mna::ml::Tensor h3 = act3_.Forward(conv3_.Forward(h2));
-  const mna::ml::Tensor h3_center = SliceCenterColumn(h3, cached_center_w_);
+  const overtone::ml::Tensor h1 = act1_.Forward(conv1_.Forward(input));
+  const overtone::ml::Tensor h2 = act2_.Forward(conv2_.Forward(h1));
+  const overtone::ml::Tensor h3 = act3_.Forward(conv3_.Forward(h2));
+  const overtone::ml::Tensor h3_center = SliceCenterColumn(h3, cached_center_w_);
 
-  const mna::ml::Tensor local_all = local_head_.Forward(h2);
-  mna::ml::Tensor frame_logits = frame_head_.Forward(h3_center);
-  mna::ml::Tensor onset_logits = onset_head_.Forward(h3_center);
+  const overtone::ml::Tensor local_all = local_head_.Forward(h2);
+  overtone::ml::Tensor frame_logits = frame_head_.Forward(h3_center);
+  overtone::ml::Tensor onset_logits = onset_head_.Forward(h3_center);
 
   for (int ni = 0; ni < cached_n_; ++ni) {
     for (int p = 0; p < cached_h_; ++p) {
@@ -300,26 +300,26 @@ CnnLogits CqtPitchOnsetCnn::Forward(const mna::ml::Tensor& input) {
   return CnnLogits{std::move(frame_logits), std::move(onset_logits)};
 }
 
-mna::ml::Tensor CqtPitchOnsetCnn::Backward(
-    const mna::ml::Tensor& d_frame_logits,
-    const mna::ml::Tensor& d_onset_logits) {
+overtone::ml::Tensor CqtPitchOnsetCnn::Backward(
+    const overtone::ml::Tensor& d_frame_logits,
+    const overtone::ml::Tensor& d_onset_logits) {
   if (cached_n_ <= 0) {
     throw std::invalid_argument(
         "CqtPitchOnsetCnn::Backward called before Forward.");
   }
 
-  const mna::ml::Tensor d_h3_from_frame = frame_head_.Backward(d_frame_logits);
-  const mna::ml::Tensor d_h3_from_onset = onset_head_.Backward(d_onset_logits);
+  const overtone::ml::Tensor d_h3_from_frame = frame_head_.Backward(d_frame_logits);
+  const overtone::ml::Tensor d_h3_from_onset = onset_head_.Backward(d_onset_logits);
 
-  mna::ml::Tensor d_h3_center(cached_n_, kConv3Channels, cached_h_, 1);
+  overtone::ml::Tensor d_h3_center(cached_n_, kConv3Channels, cached_h_, 1);
   for (std::size_t i = 0; i < d_h3_center.data.size(); ++i) {
     d_h3_center.data[i] = d_h3_from_frame.data[i] + d_h3_from_onset.data[i];
   }
 
-  mna::ml::Tensor d_h3_full(cached_n_, kConv3Channels, cached_h_, cached_w_);
+  overtone::ml::Tensor d_h3_full(cached_n_, kConv3Channels, cached_h_, cached_w_);
   AccumulateCenterColumnGrad(d_h3_center, cached_center_w_, d_h3_full);
 
-  mna::ml::Tensor d_local(cached_n_, 2, cached_h_, cached_w_);
+  overtone::ml::Tensor d_local(cached_n_, 2, cached_h_, cached_w_);
   for (int ni = 0; ni < cached_n_; ++ni) {
     for (int p = 0; p < cached_h_; ++p) {
       d_local.at(ni, 0, p, cached_center_w_) = d_frame_logits.at(ni, p, 0, 0);
@@ -327,15 +327,15 @@ mna::ml::Tensor CqtPitchOnsetCnn::Backward(
     }
   }
 
-  const mna::ml::Tensor d_h2_main = conv3_.Backward(act3_.Backward(d_h3_full));
-  const mna::ml::Tensor d_h2_local = local_head_.Backward(d_local);
+  const overtone::ml::Tensor d_h2_main = conv3_.Backward(act3_.Backward(d_h3_full));
+  const overtone::ml::Tensor d_h2_local = local_head_.Backward(d_local);
 
-  mna::ml::Tensor d_h2(cached_n_, kConv2Channels, cached_h_, cached_w_);
+  overtone::ml::Tensor d_h2(cached_n_, kConv2Channels, cached_h_, cached_w_);
   for (std::size_t i = 0; i < d_h2.data.size(); ++i) {
     d_h2.data[i] = d_h2_main.data[i] + d_h2_local.data[i];
   }
 
-  const mna::ml::Tensor d_h1 = conv2_.Backward(act2_.Backward(d_h2));
+  const overtone::ml::Tensor d_h1 = conv2_.Backward(act2_.Backward(d_h2));
   return conv1_.Backward(act1_.Backward(d_h1));
 }
 
@@ -367,7 +367,7 @@ CnnPrediction CqtPitchOnsetCnn::PredictClip(const CqtFeatureSet& features,
       frame_indices.push_back(t);
     }
 
-    const mna::ml::Tensor batch =
+    const overtone::ml::Tensor batch =
         BuildContextBatch(features, frame_indices, config_.context_frames);
     const CnnLogits logits = Forward(batch);
     for (int bi = 0; bi < end - start; ++bi) {
@@ -386,9 +386,9 @@ CnnPrediction CqtPitchOnsetCnn::PredictClip(const CqtFeatureSet& features,
   return pred;
 }
 
-std::vector<mna::ml::Parameter*> CqtPitchOnsetCnn::Parameters() {
-  std::vector<mna::ml::Parameter*> params;
-  auto append = [&params](std::vector<mna::ml::Parameter*> layer_params) {
+std::vector<overtone::ml::Parameter*> CqtPitchOnsetCnn::Parameters() {
+  std::vector<overtone::ml::Parameter*> params;
+  auto append = [&params](std::vector<overtone::ml::Parameter*> layer_params) {
     params.insert(params.end(), layer_params.begin(), layer_params.end());
   };
   append(conv1_.Parameters());
@@ -401,10 +401,10 @@ std::vector<mna::ml::Parameter*> CqtPitchOnsetCnn::Parameters() {
 }
 
 std::size_t CqtPitchOnsetCnn::NumParameters() const {
-  auto count_conv = [](const mna::ml::Conv2d& layer) -> std::size_t {
+  auto count_conv = [](const overtone::ml::Conv2d& layer) -> std::size_t {
     return layer.weight().value.size() + layer.bias().value.size();
   };
-  auto count_lin = [](const mna::ml::Linear& layer) -> std::size_t {
+  auto count_lin = [](const overtone::ml::Linear& layer) -> std::size_t {
     return layer.weight().value.size() + layer.bias().value.size();
   };
   return count_conv(conv1_) + count_conv(conv2_) + count_conv(conv3_) +
@@ -413,19 +413,19 @@ std::size_t CqtPitchOnsetCnn::NumParameters() const {
 }
 
 void CqtPitchOnsetCnn::SaveWeights(const std::string& path) {
-  mna::ml::SaveWeights(path, Parameters());
+  overtone::ml::SaveWeights(path, Parameters());
 }
 
 void CqtPitchOnsetCnn::LoadWeights(const std::string& path) {
-  std::vector<mna::ml::Parameter*> params = Parameters();
-  mna::ml::LoadWeights(path, params);
+  std::vector<overtone::ml::Parameter*> params = Parameters();
+  overtone::ml::LoadWeights(path, params);
 }
 
-std::vector<mna::core::NoteEvent> DecodeNotes(const CnnPrediction& prediction,
+std::vector<overtone::core::NoteEvent> DecodeNotes(const CnnPrediction& prediction,
                                               const CqtFeatureSet& features,
                                               const CqtCnnConfig& config,
                                               const std::string& instrument) {
-  std::vector<mna::core::NoteEvent> notes;
+  std::vector<overtone::core::NoteEvent> notes;
   const int num_frames = prediction.num_frames;
   const int num_pitches = prediction.num_pitches;
   if (num_frames <= 0 || num_pitches <= 0 ||
@@ -522,7 +522,7 @@ std::vector<mna::core::NoteEvent> DecodeNotes(const CnnPrediction& prediction,
       const float onset_conf = prediction.onset_prob(onset_t, p);
       const float vel = std::clamp(note_peak_mag * inv_peak, kMinVelocity, 1.0f);
 
-      mna::core::NoteEvent ev;
+      overtone::core::NoteEvent ev;
       ev.start_sec = start_sec;
       ev.end_sec = end_sec;
       ev.midi_pitch = config.min_midi + p;
@@ -535,7 +535,7 @@ std::vector<mna::core::NoteEvent> DecodeNotes(const CnnPrediction& prediction,
   }
 
   std::sort(notes.begin(), notes.end(),
-            [](const mna::core::NoteEvent& a, const mna::core::NoteEvent& b) {
+            [](const overtone::core::NoteEvent& a, const overtone::core::NoteEvent& b) {
               if (a.start_sec != b.start_sec) {
                 return a.start_sec < b.start_sec;
               }
@@ -559,8 +559,8 @@ void CqtCnnTranscriber::LoadWeights(const std::string& weights_path) {
   model_.LoadWeights(weights_path);
 }
 
-std::vector<mna::core::NoteEvent> CqtCnnTranscriber::Transcribe(
-    const mna::core::AudioBuffer& audio, const std::string& instrument) const {
+std::vector<overtone::core::NoteEvent> CqtCnnTranscriber::Transcribe(
+    const overtone::core::AudioBuffer& audio, const std::string& instrument) const {
   if (audio.empty()) {
     return {};
   }
@@ -573,4 +573,4 @@ std::vector<mna::core::NoteEvent> CqtCnnTranscriber::Transcribe(
   return DecodeNotes(prediction, features, config_, instrument);
 }
 
-}  // namespace mna::cnn_transcriber
+}  // namespace overtone::cnn_transcriber

@@ -1,6 +1,6 @@
-#include "mna/notation/beat_tracker.h"
+#include "overtone/notation/beat_tracker.h"
 
-#include "mna/core/dsp.h"
+#include "overtone/core/dsp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +8,7 @@
 #include <numeric>
 #include <vector>
 
-namespace mna::notation {
+namespace overtone::notation {
 namespace {
 
 std::vector<double> SmoothGaussian(const std::vector<float>& src,
@@ -46,7 +46,7 @@ std::vector<double> SmoothGaussian(const std::vector<float>& src,
   return out;
 }
 
-std::vector<float> ComputeLowBandFlux(const mna::core::Spectrogram& spec,
+std::vector<float> ComputeLowBandFlux(const overtone::core::Spectrogram& spec,
                                       double max_hz) {
   if (spec.num_frames <= 0 || spec.num_bins <= 0) return {};
   int max_bin = 0;
@@ -194,9 +194,9 @@ double ComputeStableBpm(const std::vector<double>& beats_sec,
 
 }  // namespace
 
-mna::core::BeatGrid TrackBeats(const mna::core::AudioBuffer& audio,
+overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
                                const BeatTrackerConfig& config) {
-  mna::core::BeatGrid grid;
+  overtone::core::BeatGrid grid;
   grid.bpm = config.prior_bpm > 0.0 ? config.prior_bpm : 120.0;
   grid.time_signature = {std::max(1, config.beats_per_measure), 4};
 
@@ -205,15 +205,15 @@ mna::core::BeatGrid TrackBeats(const mna::core::AudioBuffer& audio,
     return grid;
   }
 
-  const mna::core::Spectrogram spec =
-      mna::core::Stft(audio, config.fft_size, config.hop_size,
-                      mna::core::WindowType::kHann);
+  const overtone::core::Spectrogram spec =
+      overtone::core::Stft(audio, config.fft_size, config.hop_size,
+                      overtone::core::WindowType::kHann);
   if (spec.num_frames < 4) return grid;
 
   const double frame_rate =
       static_cast<double>(audio.sample_rate) / static_cast<double>(config.hop_size);
   const std::vector<float> raw_flux =
-      mna::core::ComputeSpectralFlux(spec, true, 10.0f);
+      overtone::core::ComputeSpectralFlux(spec, true, 10.0f);
   const std::vector<double> smoothed =
       SmoothGaussian(raw_flux, std::max(0.5, 0.012 * frame_rate));
 
@@ -331,4 +331,4 @@ mna::core::BeatGrid TrackBeats(const mna::core::AudioBuffer& audio,
   return grid;
 }
 
-}  // namespace mna::notation
+}  // namespace overtone::notation

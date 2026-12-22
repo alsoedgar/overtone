@@ -31,7 +31,7 @@ Algorithmic specifications and parameters from primary MIR literature used acros
     - `vocals`: harmonic masked STFT mid-band (`250 Hz – 4000 Hz`) weighted by spectral-prominence / center-channel preference (for stereo mixes, mid/side center boost `(L+R)/2` vs `(L-R)/2`!).
     - `other`: residual harmonic STFT (`1 - bass_w - vocal_w`, ensuring exact linear sum `bass + vocals + other + drums ≈ mix`!).
 - Pretrained ML path (documented & scaffolded via `Separator`):
-  - **HTDemucs (Demucs v4)** exported to ONNX via `demucs-onnx` runs cleanly in C++ via ONNX Runtime (`Ort::Session`) with STFT/ISTFT kept outside the ONNX graph (reusing `mna::core::stft`/`istft`!).
+  - **HTDemucs (Demucs v4)** exported to ONNX via `demucs-onnx` runs cleanly in C++ via ONNX Runtime (`Ort::Session`) with STFT/ISTFT kept outside the ONNX graph (reusing `overtone::core::stft`/`istft`!).
   - Export pitfalls solved by `demucs-onnx`: externalize complex STFT/iSTFT, replace fused `nn.MultiheadAttention` with explicit `Linear`/`bmm`/`softmax`, remove dynamic `Fraction`/`randrange` ops.
 
 ## Stage 3 — Audio-to-MIDI Transcription

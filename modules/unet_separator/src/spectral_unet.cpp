@@ -1,7 +1,7 @@
-#include "mna/unet_separator/spectral_unet.h"
+#include "overtone/unet_separator/spectral_unet.h"
 
-#include "mna/core/dsp.h"
-#include "mna/ml/serialization.h"
+#include "overtone/core/dsp.h"
+#include "overtone/ml/serialization.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,21 +11,21 @@
 #include <stdexcept>
 #include <vector>
 
-namespace mna::unet_separator {
+namespace overtone::unet_separator {
 namespace {
 
-using mna::core::AudioBuffer;
-using mna::core::IsPowerOfTwo;
-using mna::core::Istft;
-using mna::core::ResampleAudio;
-using mna::core::Spectrogram;
-using mna::core::StemSet;
-using mna::core::Stft;
-using mna::core::WindowType;
-using mna::ml::ConcatChannels;
-using mna::ml::Parameter;
-using mna::ml::SplitChannelsGrad;
-using mna::ml::Tensor;
+using overtone::core::AudioBuffer;
+using overtone::core::IsPowerOfTwo;
+using overtone::core::Istft;
+using overtone::core::ResampleAudio;
+using overtone::core::Spectrogram;
+using overtone::core::StemSet;
+using overtone::core::Stft;
+using overtone::core::WindowType;
+using overtone::ml::ConcatChannels;
+using overtone::ml::Parameter;
+using overtone::ml::SplitChannelsGrad;
+using overtone::ml::Tensor;
 
 constexpr float kSilencePeakThreshold = 1e-12f;
 constexpr double kSdrEpsilon = 1e-12;
@@ -491,12 +491,12 @@ void SpectralUNet::SaveWeights(const std::string& path) const {
   for (const Parameter* p : const_params) {
     mutable_ptrs.push_back(const_cast<Parameter*>(p));
   }
-  mna::ml::SaveWeights(path, mutable_ptrs);
+  overtone::ml::SaveWeights(path, mutable_ptrs);
 }
 
 void SpectralUNet::LoadWeights(const std::string& path) {
   auto params = Parameters();
-  mna::ml::LoadWeights(path, params);
+  overtone::ml::LoadWeights(path, params);
 }
 
 UNetSeparator::UNetSeparator(UNetConfig config)
@@ -688,4 +688,4 @@ double EvaluateSdrDb(const AudioBuffer& ref, const AudioBuffer& est) {
   return 10.0 * std::log10((sig_energy + kSdrEpsilon) / (err_energy + kSdrEpsilon));
 }
 
-}  // namespace mna::unet_separator
+}  // namespace overtone::unet_separator

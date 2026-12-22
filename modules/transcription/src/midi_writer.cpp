@@ -1,4 +1,4 @@
-#include "mna/transcription/midi_writer.h"
+#include "overtone/transcription/midi_writer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace mna::transcription {
+namespace overtone::transcription {
 namespace {
 
 void AppendUint16Be(std::vector<uint8_t>& out, uint16_t value) {
@@ -56,7 +56,7 @@ void AppendPitchBend(std::vector<MidiEvent>& events, uint32_t tick,
 }  // namespace
 
 void WriteMidiFile(const std::string& path,
-                   const std::vector<mna::core::NoteEvent>& notes,
+                   const std::vector<overtone::core::NoteEvent>& notes,
                    const MidiWriteOptions& options) {
   if (options.bpm <= 0.0) {
     throw std::invalid_argument("WriteMidiFile: bpm must be positive");
@@ -196,4 +196,4 @@ void WriteMidiFile(const std::string& path,
   }
 }
 
-}  // namespace mna::transcription
+}  // namespace overtone::transcription

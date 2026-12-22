@@ -1,4 +1,4 @@
-#include "mna/spectral/cqt.h"
+#include "overtone/spectral/cqt.h"
 
 #include <algorithm>
 #include <cmath>
@@ -6,7 +6,7 @@
 #include <numbers>
 #include <stdexcept>
 
-namespace mna::spectral {
+namespace overtone::spectral {
 namespace {
 
 constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
@@ -27,8 +27,8 @@ double Sinc(double x) {
 // (half_taps + 1 coefficients from lag 0..kDecimHalfTaps) with unit DC gain.
 std::vector<float> MakeDecimatorHalfKernel() {
   constexpr int kFullLen = 2 * kDecimHalfTaps + 1;
-  const std::vector<float> win = mna::core::MakeWindow(
-      kFullLen, mna::core::WindowType::kBlackmanHarris, false);
+  const std::vector<float> win = overtone::core::MakeWindow(
+      kFullLen, overtone::core::WindowType::kBlackmanHarris, false);
   std::vector<double> half(static_cast<std::size_t>(kDecimHalfTaps + 1), 0.0);
 
   double sum = 0.0;
@@ -132,7 +132,7 @@ double CqtKernelBank::BinToMidi(int bin) const {
 }
 
 double CqtKernelBank::BinToHz(int bin) const {
-  return mna::core::MidiToHz(BinToMidi(bin));
+  return overtone::core::MidiToHz(BinToMidi(bin));
 }
 
 const std::vector<SparseKernelEntry>& CqtKernelBank::OctaveKernel(
@@ -163,7 +163,7 @@ std::vector<SparseKernelEntry> CqtKernelBank::BuildSingleKernel(
       std::max(1, static_cast<int>(std::ceil(q_factor_ * sr / freq_hz)));
   const int offset = (fft_size_ - win_len) / 2;
   const std::vector<float> win =
-      mna::core::MakeWindow(win_len, config_.window_type, true);
+      overtone::core::MakeWindow(win_len, config_.window_type, true);
 
   double win_sum = 0.0;
   for (float w : win) {
@@ -185,7 +185,7 @@ std::vector<SparseKernelEntry> CqtKernelBank::BuildSingleKernel(
         static_cast<float>(mag * std::sin(phase))};
   }
 
-  mna::core::FftInPlace(buf, false);
+  overtone::core::FftInPlace(buf, false);
 
   const float inv_n = 1.0f / static_cast<float>(fft_size_);
   float max_mag = 0.0f;
@@ -241,7 +241,7 @@ void CqtKernelBank::BuildKernels() {
   }
 
   fft_size_ =
-      static_cast<int>(mna::core::NextPowerOfTwo(static_cast<std::size_t>(max_win_len)));
+      static_cast<int>(overtone::core::NextPowerOfTwo(static_cast<std::size_t>(max_win_len)));
 
   octave_kernels_.assign(static_cast<std::size_t>(bins_per_octave_), {});
   if (anchor_bin_ >= 0) {
@@ -261,7 +261,7 @@ void CqtKernelBank::BuildKernels() {
 }
 
 CqtSpectrogram CqtKernelBank::Compute(
-    const mna::core::AudioBuffer& audio) const {
+    const overtone::core::AudioBuffer& audio) const {
   CqtSpectrogram out;
   out.sample_rate = config_.sample_rate;
   out.hop_size = config_.hop_size;
@@ -276,10 +276,10 @@ CqtSpectrogram CqtKernelBank::Compute(
 
   if (audio.empty()) return out;
 
-  mna::core::AudioBuffer mono =
+  overtone::core::AudioBuffer mono =
       (audio.channels == 1) ? audio : audio.ToMono();
   if (mono.sample_rate > 0 && mono.sample_rate != config_.sample_rate) {
-    mono = mna::core::ResampleAudio(mono, config_.sample_rate);
+    mono = overtone::core::ResampleAudio(mono, config_.sample_rate);
   }
   if (mono.empty()) return out;
 
@@ -325,7 +325,7 @@ CqtSpectrogram CqtKernelBank::Compute(
                 : 0.0f;
         fft_buf[static_cast<std::size_t>(i)] = {sample, 0.0f};
       }
-      mna::core::FftInPlace(fft_buf, false);
+      overtone::core::FftInPlace(fft_buf, false);
 
       const std::size_t row =
           static_cast<std::size_t>(f) * static_cast<std::size_t>(num_bins_);
@@ -353,14 +353,14 @@ CqtSpectrogram CqtKernelBank::Compute(
   return out;
 }
 
-CqtSpectrogram ComputeCqt(const mna::core::AudioBuffer& audio,
+CqtSpectrogram ComputeCqt(const overtone::core::AudioBuffer& audio,
                           const CqtConfig& config) {
   CqtKernelBank bank(config, 1.0);
   return bank.Compute(audio);
 }
 
 std::vector<CqtSpectrogram> ComputeHarmonicCqt(
-    const mna::core::AudioBuffer& audio, const std::vector<float>& harmonics,
+    const overtone::core::AudioBuffer& audio, const std::vector<float>& harmonics,
     const CqtConfig& config) {
   std::vector<CqtSpectrogram> results;
   results.reserve(harmonics.size());
@@ -371,4 +371,4 @@ std::vector<CqtSpectrogram> ComputeHarmonicCqt(
   return results;
 }
 
-}  // namespace mna::spectral
+}  // namespace overtone::spectral

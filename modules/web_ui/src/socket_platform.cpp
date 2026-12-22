@@ -5,6 +5,8 @@
 
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <cerrno>
+#include <chrono>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -13,6 +15,78 @@
 #endif
 
 namespace overtone::web_ui {
+namespace {
+
+int ClampTimeoutMs(int timeout_ms) { return timeout_ms < 0 ? 0 : timeout_ms; }
+
+void FillTimeval(int timeout_ms, timeval* tv) {
+  const int clamped = ClampTimeoutMs(timeout_ms);
+  tv->tv_sec = clamped / 1000;
+  tv->tv_usec = (clamped % 1000) * 1000;
+}
+
+int WaitReadable(SocketHandle sock, int timeout_ms, bool* out_timed_out) {
+  if (out_timed_out) *out_timed_out = false;
+  if (sock == kInvalidSocket) return -1;
+#ifndef _WIN32
+  // Guard FD_SET against out-of-bounds descriptor values on POSIX.
+  if (sock < 0 || sock >= FD_SETSIZE) return -1;
+  const int clamped = ClampTimeoutMs(timeout_ms);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(clamped);
+  while (true) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count();
+    if (remaining_ms <= 0 && clamped > 0) {
+      if (out_timed_out) *out_timed_out = true;
+      return 0;
+    }
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    FD_SET(sock, &readfds);
+    timeval tv{};
+    FillTimeval(remaining_ms > 0 ? static_cast<int>(remaining_ms) : 0, &tv);
+    const int ready =
+        select(static_cast<int>(sock + 1), &readfds, nullptr, nullptr, &tv);
+    if (ready < 0 && errno == EINTR) {
+      if (clamped == 0) {
+        if (out_timed_out) *out_timed_out = true;
+        return 0;
+      }
+      continue;
+    }
+    if (ready == 0 && out_timed_out) *out_timed_out = true;
+    return ready;
+  }
+#else
+  fd_set readfds;
+  FD_ZERO(&readfds);
+  FD_SET(sock, &readfds);
+  timeval tv{};
+  FillTimeval(timeout_ms, &tv);
+  const int ready = select(0, &readfds, nullptr, nullptr, &tv);
+  if (ready == 0 && out_timed_out) *out_timed_out = true;
+  return ready;
+#endif
+}
+
+void SetSocketTimeoutOpt(SocketHandle sock, int optname, int timeout_ms) {
+  if (sock == kInvalidSocket) return;
+  const int clamped = ClampTimeoutMs(timeout_ms);
+#ifdef _WIN32
+  DWORD ms = static_cast<DWORD>(clamped);
+  setsockopt(sock, SOL_SOCKET, optname, reinterpret_cast<const char*>(&ms),
+             sizeof(ms));
+#else
+  timeval tv{};
+  FillTimeval(clamped, &tv);
+  setsockopt(sock, SOL_SOCKET, optname, &tv, sizeof(tv));
+#endif
+}
+
+}  // namespace
 
 SocketRuntime::SocketRuntime() {
 #ifdef _WIN32
@@ -82,18 +156,18 @@ SocketHandle ListenLoopbackTcp(const std::string& host, std::uint16_t port,
 }
 
 SocketHandle AcceptClient(SocketHandle listen_sock, int timeout_ms) {
-  fd_set readfds;
-  FD_ZERO(&readfds);
-  FD_SET(listen_sock, &readfds);
-  timeval tv{};
-  tv.tv_sec = timeout_ms / 1000;
-  tv.tv_usec = (timeout_ms % 1000) * 1000;
-  const int ready =
-      select(static_cast<int>(listen_sock + 1), &readfds, nullptr, nullptr, &tv);
+  const int ready = WaitReadable(listen_sock, timeout_ms, nullptr);
   if (ready <= 0) return kInvalidSocket;
 
-  SocketHandle client = accept(listen_sock, nullptr, nullptr);
-  return client;
+#ifdef _WIN32
+  return accept(listen_sock, nullptr, nullptr);
+#else
+  while (true) {
+    const SocketHandle client = accept(listen_sock, nullptr, nullptr);
+    if (client < 0 && errno == EINTR) continue;
+    return client;
+  }
+#endif
 }
 
 void CloseSocket(SocketHandle sock) {
@@ -106,6 +180,8 @@ void CloseSocket(SocketHandle sock) {
 }
 
 bool SendAll(SocketHandle sock, const char* data, std::size_t len) {
+  if (len == 0) return true;
+  if (sock == kInvalidSocket || !data) return false;
   std::size_t sent_total = 0;
   while (sent_total < len) {
     const std::size_t remaining = len - sent_total;
@@ -115,43 +191,56 @@ bool SendAll(SocketHandle sock, const char* data, std::size_t len) {
             : remaining);
 #ifdef _WIN32
     const int n = send(sock, data + sent_total, chunk, 0);
-#else
-    const int n = static_cast<int>(send(sock, data + sent_total, chunk, MSG_NOSIGNAL));
-#endif
     if (n <= 0) return false;
+#else
+    const ssize_t n = send(sock, data + sent_total,
+                           static_cast<std::size_t>(chunk), MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+#endif
     sent_total += static_cast<std::size_t>(n);
   }
   return true;
 }
 
-int RecvSome(SocketHandle sock, char* buf, std::size_t cap, int timeout_ms) {
-  fd_set readfds;
-  FD_ZERO(&readfds);
-  FD_SET(sock, &readfds);
-  timeval tv{};
-  tv.tv_sec = timeout_ms / 1000;
-  tv.tv_usec = (timeout_ms % 1000) * 1000;
-  const int ready =
-      select(static_cast<int>(sock + 1), &readfds, nullptr, nullptr, &tv);
+int RecvSomeEx(SocketHandle sock, char* buf, std::size_t cap, int timeout_ms,
+               bool* out_timed_out) {
+  if (out_timed_out) *out_timed_out = false;
+  if (sock == kInvalidSocket || !buf || cap == 0) return -1;
+  const int ready = WaitReadable(sock, timeout_ms, out_timed_out);
   if (ready <= 0) return -1;
   const int chunk = static_cast<int>(
       cap > static_cast<std::size_t>(std::numeric_limits<int>::max())
           ? static_cast<std::size_t>(std::numeric_limits<int>::max())
           : cap);
-  return recv(sock, buf, chunk, 0);
+#ifdef _WIN32
+  const int n = recv(sock, buf, chunk, 0);
+  if (n < 0 && WSAGetLastError() == WSAETIMEDOUT && out_timed_out) {
+    *out_timed_out = true;
+  }
+  return n;
+#else
+  while (true) {
+    const ssize_t n = recv(sock, buf, static_cast<std::size_t>(chunk), 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && out_timed_out) {
+      *out_timed_out = true;
+    }
+    return static_cast<int>(n);
+  }
+#endif
+}
+
+int RecvSome(SocketHandle sock, char* buf, std::size_t cap, int timeout_ms) {
+  return RecvSomeEx(sock, buf, cap, timeout_ms, nullptr);
 }
 
 void SetSocketSendTimeout(SocketHandle sock, int timeout_ms) {
-#ifdef _WIN32
-  DWORD ms = static_cast<DWORD>(timeout_ms);
-  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
-             reinterpret_cast<const char*>(&ms), sizeof(ms));
-#else
-  timeval tv{};
-  tv.tv_sec = timeout_ms / 1000;
-  tv.tv_usec = (timeout_ms % 1000) * 1000;
-  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#endif
+  SetSocketTimeoutOpt(sock, SO_SNDTIMEO, timeout_ms);
+}
+
+void SetSocketRecvTimeout(SocketHandle sock, int timeout_ms) {
+  SetSocketTimeoutOpt(sock, SO_RCVTIMEO, timeout_ms);
 }
 
 }  // namespace overtone::web_ui

@@ -40,6 +40,23 @@ std::uint32_t ReadU32Le(const std::uint8_t* p) {
          (static_cast<std::uint32_t>(p[3]) << 24);
 }
 
+void AppendU16Le(std::vector<std::uint8_t>& out, std::uint16_t v) {
+  out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+}
+
+void AppendU32Le(std::vector<std::uint8_t>& out, std::uint32_t v) {
+  out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+}
+
+void AppendFourCc(std::vector<std::uint8_t>& out, const char tag[4]) {
+  out.insert(out.end(), reinterpret_cast<const std::uint8_t*>(tag),
+             reinterpret_cast<const std::uint8_t*>(tag) + 4);
+}
+
 void WriteU16Le(std::ostream& out, std::uint16_t v) {
   const std::uint8_t b[2] = {static_cast<std::uint8_t>(v & 0xFFu),
                              static_cast<std::uint8_t>((v >> 8) & 0xFFu)};
@@ -169,6 +186,50 @@ void ValidateWriteParams(const AudioBuffer& audio, std::uint16_t bytes_per_sampl
     throw std::overflow_error(std::string("WAV data size exceeds uint32 in ") +
                               func_name);
   }
+}
+
+std::vector<std::uint8_t> EncodeWavPcm16Impl(const AudioBuffer& audio,
+                                             const char* func_name) {
+  ValidateWriteParams(audio, 2, func_name);
+
+  const std::uint16_t channels = static_cast<std::uint16_t>(audio.channels);
+  const std::uint32_t sample_rate =
+      static_cast<std::uint32_t>(audio.sample_rate);
+  const std::uint16_t bits_per_sample = 16;
+  const std::uint16_t block_align = static_cast<std::uint16_t>(channels * 2u);
+  const std::uint32_t byte_rate = sample_rate * block_align;
+  const std::size_t aligned_samples =
+      (audio.samples.size() / channels) * channels;
+  const std::uint32_t data_size =
+      static_cast<std::uint32_t>(aligned_samples * 2u);
+
+  std::vector<std::uint8_t> out;
+  out.reserve(44u + static_cast<std::size_t>(data_size));
+
+  AppendFourCc(out, "RIFF");
+  AppendU32Le(out, 36u + data_size);
+  AppendFourCc(out, "WAVE");
+  AppendFourCc(out, "fmt ");
+  AppendU32Le(out, 16u);
+  AppendU16Le(out, kFormatPcm);
+  AppendU16Le(out, channels);
+  AppendU32Le(out, sample_rate);
+  AppendU32Le(out, byte_rate);
+  AppendU16Le(out, block_align);
+  AppendU16Le(out, bits_per_sample);
+  AppendFourCc(out, "data");
+  AppendU32Le(out, data_size);
+
+  for (std::size_t i = 0; i < aligned_samples; ++i) {
+    const float s = audio.samples[i];
+    const float clean = std::isfinite(s) ? s : 0.0f;
+    const float clamped = std::clamp(clean, -1.0f, 1.0f);
+    const long scaled = std::lrintf(clamped * 32767.0f);
+    const std::int16_t pcm =
+        static_cast<std::int16_t>(std::clamp(scaled, -32768L, 32767L));
+    AppendU16Le(out, static_cast<std::uint16_t>(pcm));
+  }
+  return out;
 }
 
 }  // namespace
@@ -406,44 +467,19 @@ AudioBuffer ReadWav(const std::string& path) {
   return out;
 }
 
+std::vector<std::uint8_t> EncodeWavPcm16(const AudioBuffer& audio) {
+  return EncodeWavPcm16Impl(audio, "EncodeWavPcm16");
+}
+
 void WriteWavPcm16(const std::string& path, const AudioBuffer& audio) {
-  ValidateWriteParams(audio, 2, "WriteWavPcm16");
+  const std::vector<std::uint8_t> bytes =
+      EncodeWavPcm16Impl(audio, "WriteWavPcm16");
   std::ofstream out(path, std::ios::binary);
   if (!out) {
     throw std::runtime_error("Failed to open WAV file for writing: " + path);
   }
-
-  const std::uint16_t channels = static_cast<std::uint16_t>(audio.channels);
-  const std::uint32_t sample_rate =
-      static_cast<std::uint32_t>(audio.sample_rate);
-  const std::uint16_t bits_per_sample = 16;
-  const std::uint16_t block_align = static_cast<std::uint16_t>(channels * 2u);
-  const std::uint32_t byte_rate = sample_rate * block_align;
-  const std::uint32_t data_size =
-      static_cast<std::uint32_t>(audio.samples.size() * 2u);
-
-  out.write("RIFF", 4);
-  WriteU32Le(out, 36u + data_size);
-  out.write("WAVE", 4);
-  out.write("fmt ", 4);
-  WriteU32Le(out, 16u);
-  WriteU16Le(out, kFormatPcm);
-  WriteU16Le(out, channels);
-  WriteU32Le(out, sample_rate);
-  WriteU32Le(out, byte_rate);
-  WriteU16Le(out, block_align);
-  WriteU16Le(out, bits_per_sample);
-  out.write("data", 4);
-  WriteU32Le(out, data_size);
-
-  for (float s : audio.samples) {
-    const float clean = std::isfinite(s) ? s : 0.0f;
-    const float clamped = std::clamp(clean, -1.0f, 1.0f);
-    const long scaled = std::lrintf(clamped * 32767.0f);
-    const std::int16_t pcm =
-        static_cast<std::int16_t>(std::clamp(scaled, -32768L, 32767L));
-    WriteU16Le(out, static_cast<std::uint16_t>(pcm));
-  }
+  out.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
   if (!out) {
     throw std::runtime_error("Error writing WAV PCM16 file: " + path);
   }

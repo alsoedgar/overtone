@@ -195,8 +195,9 @@ void PrintUsage() {
          "[--instrument guitar|dropd|bass|ukulele] [--fps N] "
          "[--window-sec F] [--speed F] [--loop] [--json-out path|-] "
          "[--max-frames N]\n"
-      << "  overtone serve <input_audio> [--host 127.0.0.1] [--port 8765] "
-         "[--no-open] [--sep hpss|unet] [--sep-model path] "
+      << "  overtone serve [input_audio] [--host 127.0.0.1] [--port 8765] "
+         "[--no-open] [--allow-ytdlp] [--ytdlp-path path] [--ffmpeg-path path] "
+         "[--sep hpss|unet] [--sep-model path] "
          "[--transcribe yin|poly|cnn] [--transcribe-model path] "
          "[--instrument guitar|dropd|bass|ukulele] [--fps N] "
          "[--window-sec F]\n"
@@ -527,88 +528,10 @@ int CmdLive(int argc, char** argv) {
   return 0;
 }
 
-int CmdServe(int argc, char** argv) {
-#ifndef OVT_BUILD_WEB
-  (void)argc;
-  (void)argv;
-  throw std::runtime_error(
-      "Web UI is disabled in this build. Reconfigure with "
-      "-DOVERTONE_BUILD_WEB=ON.");
-#else
-  if (argc < 3) {
-    PrintUsage();
-    return 1;
-  }
-  const std::string audio_path = argv[2];
-  const std::string host = GetFlagValue(argc, argv, "--host", "127.0.0.1");
-  const std::uint16_t port = static_cast<std::uint16_t>(
-      std::clamp(std::atoi(GetFlagValue(argc, argv, "--port", "8765").c_str()),
-                 0, 65535));
-  const bool no_open = HasFlag(argc, argv, "--no-open");
-  const int fps = std::clamp(
-      std::atoi(GetFlagValue(argc, argv, "--fps", "15").c_str()), 2, 30);
-  const double window_sec = std::max(
-      0.05, std::atof(GetFlagValue(argc, argv, "--window-sec", "0.25").c_str()));
-
-  LiveAnalyzerConfig cfg;
-  cfg.track_title = fs::path(audio_path).stem().string();
-  cfg.separator_backend = GetFlagValue(argc, argv, "--sep", "hpss");
-  cfg.separator_model_path = ResolveModelPath(
-      cfg.separator_backend, GetFlagValue(argc, argv, "--sep-model"),
-      OVT_DEFAULT_UNET_MODEL);
-  cfg.transcriber_backend = GetFlagValue(argc, argv, "--transcribe", "poly");
-  cfg.transcriber_model_path = ResolveModelPath(
-      cfg.transcriber_backend, GetFlagValue(argc, argv, "--transcribe-model"),
-      OVT_DEFAULT_CNN_MODEL);
-  cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
-  cfg.window_sec = window_sec;
-
-  const AudioBuffer mix = ReadAudio(audio_path);
-  std::cout << "Analyzing \"" << cfg.track_title << "\" via "
-            << cfg.separator_backend << " + " << cfg.transcriber_backend
-            << "...\n";
-  LiveAnalyzer analyzer(mix, cfg);
-
-  overtone::web_ui::WebServerConfig wcfg;
-  wcfg.host = host;
-  wcfg.port = port;
-  wcfg.stream_fps = fps;
-  overtone::web_ui::WebServer server(analyzer, wcfg);
-  std::string err;
-  if (!server.Start(&err)) {
-    throw std::runtime_error("Failed to start web UI server: " + err);
-  }
-
-  std::cout << "Overtone Studio UI running at " << server.url()
-            << " (press Enter to stop)\n";
-  if (!analyzer.fallback_note().empty()) {
-    std::cout << "Note: melody/chord source fell back to "
-              << analyzer.fallback_note() << ".\n";
-  }
-#ifdef _WIN32
-  if (!no_open) TryOpenBrowser(server.url());
-#else
-  (void)no_open;
-#endif
-  std::string line;
-  std::getline(std::cin, line);
-  server.Stop();
-  return 0;
-#endif
-}
-
-int CmdDemo(int argc, char** argv) {
-  if (argc < 3) {
-    PrintUsage();
-    return 1;
-  }
-  const fs::path out_dir = argv[2];
-  fs::create_directories(out_dir);
-
+AudioBuffer BuildDemoMix(AudioBuffer* out_vocals = nullptr,
+                          AudioBuffer* out_other = nullptr) {
   constexpr int kSampleRate = 16000;
   constexpr double kDurationSec = 4.0;
-
-  // Deterministic 120 BPM C-major progression with separable stems.
   const AudioBuffer vocals = SynthNotes(
       {{0.0, 0.45, 64, 0.35f, 4},
        {0.5, 0.95, 67, 0.35f, 4},
@@ -640,7 +563,6 @@ int CmdDemo(int argc, char** argv) {
     }
     AddDrumHit(drums, 0.5 * static_cast<double>(b) + 0.25, "hihat", 0.14f);
   }
-
   AudioBuffer mix;
   mix.sample_rate = kSampleRate;
   mix.channels = 1;
@@ -650,6 +572,105 @@ int CmdDemo(int argc, char** argv) {
                      drums.samples[i];
   }
   mix.Normalize(0.9f);
+  if (out_vocals) *out_vocals = vocals;
+  if (out_other) *out_other = other;
+  return mix;
+}
+
+int CmdServe(int argc, char** argv) {
+#ifndef OVT_BUILD_WEB
+  (void)argc;
+  (void)argv;
+  throw std::runtime_error(
+      "Web UI is disabled in this build. Reconfigure with "
+      "-DOVERTONE_BUILD_WEB=ON.");
+#else
+  const bool has_audio_arg = (argc >= 3 && argv[2][0] != '-');
+  const std::string audio_path = has_audio_arg ? argv[2] : "";
+  const std::string host = GetFlagValue(argc, argv, "--host", "127.0.0.1");
+  const std::uint16_t port = static_cast<std::uint16_t>(
+      std::clamp(std::atoi(GetFlagValue(argc, argv, "--port", "8765").c_str()),
+                 0, 65535));
+  const bool no_open = HasFlag(argc, argv, "--no-open");
+  const bool allow_ytdlp = HasFlag(argc, argv, "--allow-ytdlp");
+  const std::string ytdlp_path =
+      GetFlagValue(argc, argv, "--ytdlp-path", "yt-dlp");
+  const std::string ffmpeg_path =
+      GetFlagValue(argc, argv, "--ffmpeg-path", "ffmpeg");
+  const int fps = std::clamp(
+      std::atoi(GetFlagValue(argc, argv, "--fps", "15").c_str()), 2, 30);
+  const double window_sec = std::max(
+      0.05, std::atof(GetFlagValue(argc, argv, "--window-sec", "0.25").c_str()));
+
+  LiveAnalyzerConfig cfg;
+  cfg.track_title = has_audio_arg ? fs::path(audio_path).stem().string()
+                                  : "Demo C Major";
+  cfg.separator_backend = GetFlagValue(argc, argv, "--sep", "hpss");
+  cfg.separator_model_path = ResolveModelPath(
+      cfg.separator_backend, GetFlagValue(argc, argv, "--sep-model"),
+      OVT_DEFAULT_UNET_MODEL);
+  cfg.transcriber_backend = GetFlagValue(argc, argv, "--transcribe", "poly");
+  cfg.transcriber_model_path = ResolveModelPath(
+      cfg.transcriber_backend, GetFlagValue(argc, argv, "--transcribe-model"),
+      OVT_DEFAULT_CNN_MODEL);
+  cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
+  cfg.window_sec = window_sec;
+
+  const AudioBuffer mix = has_audio_arg ? ReadAudio(audio_path) : BuildDemoMix();
+  std::cout << "Analyzing \"" << cfg.track_title << "\" via "
+            << cfg.separator_backend << " + " << cfg.transcriber_backend
+            << "...\n";
+  auto analyzer = std::make_shared<LiveAnalyzer>(mix, cfg);
+
+  overtone::web_ui::WebServerConfig wcfg;
+  wcfg.host = host;
+  wcfg.port = port;
+  wcfg.stream_fps = fps;
+  wcfg.allow_ytdlp = allow_ytdlp;
+  wcfg.ytdlp_path = ytdlp_path;
+  wcfg.ffmpeg_path = ffmpeg_path;
+  wcfg.default_unet_model = OVT_DEFAULT_UNET_MODEL;
+  wcfg.default_cnn_model = OVT_DEFAULT_CNN_MODEL;
+  overtone::web_ui::WebServer server(analyzer, wcfg);
+  std::string err;
+  if (!server.Start(&err)) {
+    throw std::runtime_error("Failed to start web UI server: " + err);
+  }
+
+  std::cout << "Overtone Studio UI running at " << server.url()
+            << " (press Enter to stop)\n";
+  if (allow_ytdlp) {
+    std::cout << "Note: --allow-ytdlp enabled (use only with audio you own or "
+                 "have permission to analyze).\n";
+  }
+  if (!analyzer->fallback_note().empty()) {
+    std::cout << "Note: melody/chord source fell back to "
+              << analyzer->fallback_note() << ".\n";
+  }
+#ifdef _WIN32
+  if (!no_open) TryOpenBrowser(server.url());
+#else
+  (void)no_open;
+#endif
+  std::string line;
+  std::getline(std::cin, line);
+  server.Stop();
+  return 0;
+#endif
+}
+
+int CmdDemo(int argc, char** argv) {
+  if (argc < 3) {
+    PrintUsage();
+    return 1;
+  }
+  const fs::path out_dir = argv[2];
+  fs::create_directories(out_dir);
+
+  constexpr int kSampleRate = 16000;
+  AudioBuffer vocals;
+  AudioBuffer other;
+  const AudioBuffer mix = BuildDemoMix(&vocals, &other);
   WriteWavPcm16((out_dir / "demo_mix.wav").string(), mix);
 
   FingerprintDatabase db;

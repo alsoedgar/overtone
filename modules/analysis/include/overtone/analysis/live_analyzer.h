@@ -8,8 +8,13 @@
 #include "overtone/notation/tab_solver.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace overtone::core {
+class FftPlan;
+}  // namespace overtone::core
 
 namespace overtone::analysis {
 
@@ -38,8 +43,8 @@ int ComputeMeasureTicks(int divisions,
 
 class LiveAnalyzer {
  public:
-  LiveAnalyzer(overtone::core::AudioBuffer mix,
-               LiveAnalyzerConfig config = {});
+  explicit LiveAnalyzer(overtone::core::AudioBuffer mix,
+                        LiveAnalyzerConfig config = {});
 
   AnalysisSnapshot AnalyzeFrame(double cursor_sec,
                                 std::uint64_t frame_index = 0) const;
@@ -115,6 +120,7 @@ class LiveAnalyzer {
   int total_ticks_ = 0;
   std::string musicxml_;
   std::vector<float> window_hann_;
+  std::shared_ptr<const overtone::core::FftPlan> fft_plan_;
 };
 
 }  // namespace overtone::analysis

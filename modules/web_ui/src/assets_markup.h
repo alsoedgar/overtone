@@ -9,7 +9,7 @@ inline void AppendAssetsMarkup(std::string& h) {
   h += R"HTML(<header>
   <div class="brand">
     <h1>OVERTONE</h1>
-    <span id="trackTitle" class="mono">Loading...</span>
+    <span id="trackTitle" class="mono">Loading&hellip;</span>
   </div>
   <div class="readouts mono">
     <span>BPM <b id="bpm">--</b></span>
@@ -39,7 +39,7 @@ inline void AppendAssetsMarkup(std::string& h) {
 </header>
 <section class="input-deck" id="inputDeck">
   <div class="deck-row">
-    <input id="fileInput" type="file" class="hidden" accept=".wav,.mp3,.flac,.ogg,.m4a,.opus">
+    <input id="fileInput" type="file" class="hidden" accept=".wav,.mp3,.flac,.ogg,.m4a,.opus,.webm">
     <button id="btnUpload">Load Audio</button>
     <button id="btnRecord">Record Clip</button>
     <span id="recTimer" class="rec-timer mono hidden">REC 00:00.0</span>
@@ -214,7 +214,7 @@ inline void AppendAssetsMarkup(std::string& h) {
   </section>
 </main>
 <footer>
-  <span>Local loopback studio analyzer. Drop WAV/MP3/FLAC/OGG/M4A/OPUS (max 64 MB), record clips, or monitor live mic/tab audio.</span>
+  <span>Local loopback studio analyzer. Drop WAV/MP3/FLAC/OGG/M4A/OPUS/WEBM (max 64 MB), record clips, or monitor live mic/tab audio.</span>
   <span id="statusFoot" class="mono"></span>
 </footer>
 )HTML";

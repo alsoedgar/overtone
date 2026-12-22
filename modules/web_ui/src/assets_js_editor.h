@@ -18,31 +18,63 @@ inline void AppendAssetsJsEditor(std::string& h) {
 }
 
 function tickToSec(tick){
-  const bpm=(S.score&&S.score.bpm>0)?S.score.bpm:(S.bpm||120);
-  const div=(S.score&&S.score.divisions>0)?S.score.divisions:4;
-  return (Number(tick)||0)*(60/(bpm*div));
+  const t=Math.max(0,Number(tick)||0);
+  const sc=S.score;
+  const div=(sc&&sc.divisions>0)?sc.divisions:4;
+  const bpm=(sc&&sc.bpm>0)?sc.bpm:(S.bpm||120);
+  const beatDur=60/bpm;
+  const beats=(sc&&Array.isArray(sc.beats_sec)&&sc.beats_sec.length>=2)?sc.beats_sec:null;
+  const beat=t/div;
+  if(!beats) return beat*beatDur;
+  if(beat<=0) return Math.max(0,beats[0]+beat*beatDur);
+  const lastIdx=beats.length-1;
+  if(beat>=lastIdx) return Math.max(0,beats[lastIdx]+(beat-lastIdx)*beatDur);
+  const idx=Math.floor(beat);
+  const frac=beat-idx;
+  return Math.max(0,beats[idx]+frac*(beats[idx+1]-beats[idx]));
 }
 
 function secToTick(sec){
-  const bpm=(S.score&&S.score.bpm>0)?S.score.bpm:(S.bpm||120);
-  const div=(S.score&&S.score.divisions>0)?S.score.divisions:4;
-  return Math.max(0,Math.round((Number(sec)||0)*(bpm*div/60)));
+  const s=Math.max(0,Number(sec)||0);
+  const sc=S.score;
+  const div=(sc&&sc.divisions>0)?sc.divisions:4;
+  const bpm=(sc&&sc.bpm>0)?sc.bpm:(S.bpm||120);
+  const beatDur=60/bpm;
+  const beats=(sc&&Array.isArray(sc.beats_sec)&&sc.beats_sec.length>=2)?sc.beats_sec:null;
+  if(!beats) return Math.max(0,Math.round(s*(div/beatDur)));
+  let beat=0;
+  if(s<=beats[0]) beat=(s-beats[0])/beatDur;
+  else if(s>=beats[beats.length-1]) beat=(beats.length-1)+(s-beats[beats.length-1])/beatDur;
+  else{
+    let lo=0, hi=beats.length-1;
+    while(lo+1<hi){
+      const mid=(lo+hi)>>1;
+      if(beats[mid]<=s) lo=mid; else hi=mid;
+    }
+    const seg=beats[lo+1]-beats[lo];
+    beat=seg>1e-9?(lo+(s-beats[lo])/seg):lo;
+  }
+  return Math.max(0,Math.round(beat*div));
 }
 
 function normalizeScore(raw){
   const opens=(Array.isArray(raw.open_midi)&&raw.open_midi.length)?raw.open_midi.slice():[64,59,55,50,45,40];
   const div=Math.max(1,Number(raw.divisions)||4);
-  const bpm=raw.bpm>0?Number(raw.bpm):(S.bpm||120);
+  const rawBpm=raw.tempo_bpm>0?raw.tempo_bpm:(raw.bpm>0?raw.bpm:0);
+  const bpm=rawBpm>0?Number(rawBpm):(S.bpm||120);
   const bMeas=Math.max(1,Number(raw.beats_per_measure)||4);
   const tab=cloneNotes(raw.tab_notes);
-  const notes=Array.isArray(raw.notes)&&raw.notes.length
-    ? raw.notes.map(n=>({
+  const qNotes=Array.isArray(raw.quantized_notes)&&raw.quantized_notes.length?raw.quantized_notes:null;
+  const srcNotes=qNotes||(Array.isArray(raw.notes)&&raw.notes.length?raw.notes:null);
+  const notes=srcNotes
+    ? srcNotes.map(n=>({
         midi_pitch:Number(n.midi_pitch)||60,
         start_tick:Math.max(0,Math.round(Number(n.start_tick!=null?n.start_tick:n.tick)||0)),
         duration_ticks:Math.max(1,Math.round(Number(n.duration_ticks)||1)),
-        velocity:n.velocity!=null?Number(n.velocity):0.8
+        velocity:n.velocity!=null?Number(n.velocity):0.8,
+        confidence:n.confidence!=null?Number(n.confidence):1.0
       }))
-    : tab.map(t=>({midi_pitch:t.midi_pitch,start_tick:t.tick,duration_ticks:t.duration_ticks,velocity:t.velocity}));
+    : tab.map(t=>({midi_pitch:t.midi_pitch,start_tick:t.tick,duration_ticks:t.duration_ticks,velocity:t.velocity,confidence:1.0}));
   let maxT=Math.max(Number(raw.total_ticks)||0,div*bMeas*4);
   for(const t of tab) maxT=Math.max(maxT,t.tick+t.duration_ticks+div);
   return{
@@ -99,7 +131,8 @@ function loadScoreFromSnapshot(s){
     open_midi:n.open_midi,
     notes:n.notes,
     tab_notes:n.tab_notes,
-    key:s.key
+    key:s.key,
+    chords:(s.chord&&s.chord.symbol&&s.chord.symbol!=='N/C')?[s.chord]:[]
   },'snapshot',true);
 }
 
@@ -110,7 +143,9 @@ async function fetchScore(){
       setScoreData(res.data,'api',true);
       return true;
     }
-  }catch(_){}
+  }catch(e){
+    setNotice('Could not load score: '+e.message,'warn');
+  }
   if(S.lastSnap&&S.lastSnap.notation) loadScoreFromSnapshot(S.lastSnap);
   return false;
 }
@@ -159,6 +194,9 @@ function updateEditorSelectionUI(){
   const info=$('selInfo');
   const fretIn=$('edFret');
   const has=!!(S.score&&S.selIdx>=0&&S.selIdx<S.score.tab_notes.length);
+  ['edOctDown','edSemiDown','edSemiUp','edOctUp','edStrUp','edStrDown','edStartMinus','edStartPlus','edDurMinus','edDurPlus','edDel'].forEach(id=>{
+    const el=$(id); if(el) el.disabled=!has;
+  });
   if(!has){
     info.textContent='No note selected';
     fretIn.value='0';
@@ -292,6 +330,14 @@ function addNoteAtPlayhead(){
   const fret=ref?ref.fret:0;
   const open=S.score.open_midi[sNum-1];
   const tick=secToTick(getPlayheadSec());
+  const dupIdx=S.score.tab_notes.findIndex(n=>n.tick===tick&&n.string_number===sNum);
+  if(dupIdx>=0){
+    S.selIdx=dupIdx;
+    updateEditorSelectionUI();
+    renderScore();
+    setNotice('Note already exists on string '+sNum+' at that tick; selected existing note.','warn');
+    return;
+  }
   S.score.tab_notes.push({
     string_number:sNum,
     fret:fret,
@@ -364,8 +410,8 @@ async function saveNotes(resolveTab){
   const opens=(sc&&sc.open_midi.length)?sc.open_midi:[64,59,55,50,45,40];
   const pxPerTick=Math.max(10,Math.min(26,Math.round(92/div)));
   const totalTicks=sc?Math.max(sc.total_ticks,div*bMeas*4):div*bMeas*4;
-  const x0=68;
-  const width=Math.min(18000,Math.max(1120,x0+totalTicks*pxPerTick+48));
+  const x0=84;
+  const width=Math.max(1120,x0+totalTicks*pxPerTick+48);
   S.layout={
     x0,pxPerTick,width,totalTicks,divisions:div,bpm:sc?sc.bpm:120,
     beatsPerMeasure:bMeas,openMidi:opens,maxFret:sc?sc.max_fret:24,
@@ -476,7 +522,7 @@ function selectNote(idx){
   if(S.scoreView==='both'||S.scoreView==='sheet'){
     const svg=$('svgSheet');
     clear(svg);
-    const top=L.topSheet, step=L.stepSheet, h=156;
+    const top=L.topSheet, step=L.stepSheet, h=188;
     svg.setAttribute('width',String(L.width));
     svg.setAttribute('height',String(h));
     svg.setAttribute('viewBox','0 0 '+L.width+' '+h);
@@ -485,11 +531,24 @@ function selectNote(idx){
     svg.appendChild(loopRect);
 
     for(let i=0;i<5;i++){
-      svg.appendChild(svgEl('line',{x1:L.x0-42,x2:L.width-16,y1:top+i*step,y2:top+i*step,stroke:'#8d816a','stroke-width':1}));
+      svg.appendChild(svgEl('line',{x1:L.x0-58,x2:L.width-16,y1:top+i*step,y2:top+i*step,stroke:'#8d816a','stroke-width':1}));
     }
     const isBass=(L.openMidi[0]||64)<52;
+    const isGuitar8vb=!isBass&&(L.openMidi.length>=6||(L.openMidi[L.openMidi.length-1]||60)<50);
     const basePos=isBass?18:30;
-    svg.appendChild(svgEl('text',{x:L.x0-38,y:top+(isBass?30:33),'font-family':'Georgia,serif','font-size':isBass?32:40,fill:'#24201a'},isBass?'\u{1D122}':'\u{1D11E}'));
+    const fifths=(sc.key&&Number.isFinite(Number(sc.key.fifths)))?Number(sc.key.fifths):0;
+    const useFlats=fifths<0;
+    svg.appendChild(svgEl('text',{x:L.x0-54,y:top+(isBass?30:33),'font-family':'Georgia,serif','font-size':isBass?32:40,fill:'#24201a'},isBass?'F':'G'));
+    if(isGuitar8vb){
+      svg.appendChild(svgEl('text',{x:L.x0-47,y:top+51,'font-family':'Georgia,serif','font-size':9,fill:'#24201a'},'8'));
+    }
+    const sharpYs=[0,1.5,-0.5,1,2.5,0.5,2];
+    const flatYs=[2,0.5,2.5,1,3,1.5,3.5];
+    const sigCount=Math.min(7,Math.abs(Math.round(fifths)));
+    for(let k=0;k<sigCount;k++){
+      const sy=top+(useFlats?flatYs[k]:sharpYs[k])*step;
+      svg.appendChild(svgEl('text',{x:L.x0-36+k*6,y:sy+4,'font-family':'Georgia,serif','font-size':11,fill:'#24201a'},useFlats?'\u266D':'\u266F'));
+    }
     svg.appendChild(svgEl('text',{x:L.x0-16,y:top+19,'font-family':'Georgia,serif','font-size':13,'font-weight':'bold',fill:'#24201a'},L.beatsPerMeasure));
     svg.appendChild(svgEl('text',{x:L.x0-16,y:top+37,'font-family':'Georgia,serif','font-size':13,'font-weight':'bold',fill:'#24201a'},sc.beat_type));
 
@@ -510,9 +569,10 @@ function selectNote(idx){
     for(let i=0;i<sc.tab_notes.length;i++){
       const tn=sc.tab_notes[i];
       const nx=tickToX(tn.tick);
-      const midi=tn.midi_pitch;
-      const oct=Math.floor(midi/12)-1, pc=((midi%12)+12)%12;
-      const pos=oct*7+DIATONIC[pc];
+      const writtenMidi=isGuitar8vb?(tn.midi_pitch+12):tn.midi_pitch;
+      const oct=Math.floor(writtenMidi/12)-1, pc=((writtenMidi%12)+12)%12;
+      const diatFlat=[0,1,1,2,2,3,4,4,5,5,6,6];
+      const pos=oct*7+(useFlats?diatFlat[pc]:DIATONIC[pc]);
       const ny=top+4*step-(pos-basePos)*(step/2);
       const filled=tn.duration_ticks<L.divisions*2;
       const cls='sc-note'+(i===S.selIdx?' is-sel':'');
@@ -524,7 +584,7 @@ function selectNote(idx){
         g.appendChild(svgEl('line',{x1:nx-8,x2:nx+8,y1:ly,y2:ly,stroke:'#6f634f','stroke-width':1}));
       }
       if(IS_SHARP[pc]){
-        g.appendChild(svgEl('text',{x:nx-12,y:ny+4,'font-family':'Georgia,serif','font-size':11.5,fill:'#24201a'},'\u266F'));
+        g.appendChild(svgEl('text',{x:nx-12,y:ny+4,'font-family':'Georgia,serif','font-size':11.5,fill:'#24201a'},useFlats?'\u266D':'\u266F'));
       }
       g.appendChild(svgEl('ellipse',{cx:nx,cy:ny,rx:5.2,ry:3.8,fill:filled?'#24201a':'#f7f2e7',stroke:'#24201a','stroke-width':1.4,transform:'rotate(-18 '+nx+' '+ny+')'}));
       const stemUp=pos<basePos+4;
@@ -612,6 +672,9 @@ function bindEditorEvents(){
     $('edPreview').classList.toggle('active',S.previewTone);
   };
   $('edPlayEdited').onclick=togglePlayEdited;
+  window.addEventListener('beforeunload',ev=>{
+    if(S.dirty){ev.preventDefault();ev.returnValue='';}
+  });
 }
 )JS";
 }

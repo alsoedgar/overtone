@@ -7,7 +7,9 @@
 #include "overtone/notation/key_estimator.h"
 #include "overtone/notation/musicxml_writer.h"
 #include "overtone/separation/hpss_separator.h"
+#include "overtone/separation/onnx_demucs_separator.h"
 #include "overtone/spectral/peak_refinement.h"
+#include "overtone/transcription/basic_pitch_decoder.h"
 #include "overtone/transcription/midi_writer.h"
 #include "overtone/transcription/polyphonic_transcriber.h"
 #include "overtone/transcription/yin_tracker.h"
@@ -241,8 +243,21 @@ std::unique_ptr<overtone::core::Separator> MakeSeparator(
     }
     return std::make_unique<overtone::unet_separator::UNetSeparator>(model_path);
   }
+  if (backend == "onnx") {
+    if (!overtone::separation::OnnxDemucsSeparator::IsAvailable()) {
+      throw std::runtime_error(
+          "ONNX separator is disabled; rebuild with "
+          "-DOVERTONE_USE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=<path>");
+    }
+    if (model_path.empty()) {
+      throw std::invalid_argument(
+          "ONNX separator requires a model path (--sep-model)");
+    }
+    return std::make_unique<overtone::separation::OnnxDemucsSeparator>(
+        model_path);
+  }
   throw std::invalid_argument("Unknown separator backend: " + backend +
-                              " (expected hpss or unet)");
+                              " (expected hpss, unet, or onnx)");
 }
 
 std::unique_ptr<overtone::core::Transcriber> MakeTranscriber(
@@ -261,8 +276,21 @@ std::unique_ptr<overtone::core::Transcriber> MakeTranscriber(
     return std::make_unique<overtone::cnn_transcriber::CqtCnnTranscriber>(
         model_path);
   }
+  if (backend == "onnx") {
+    if (!overtone::transcription::OnnxBasicPitchTranscriber::IsAvailable()) {
+      throw std::runtime_error(
+          "ONNX transcriber is disabled; rebuild with "
+          "-DOVERTONE_USE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=<path>");
+    }
+    if (model_path.empty()) {
+      throw std::invalid_argument(
+          "ONNX transcriber requires a model path (--transcribe-model)");
+    }
+    return std::make_unique<overtone::transcription::OnnxBasicPitchTranscriber>(
+        model_path);
+  }
   throw std::invalid_argument("Unknown transcriber backend: " + backend +
-                              " (expected yin, poly, or cnn)");
+                              " (expected yin, poly, cnn, or onnx)");
 }
 
 overtone::core::AudioBuffer EnsureMono(const overtone::core::AudioBuffer& buf) {

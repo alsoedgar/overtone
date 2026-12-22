@@ -3,6 +3,8 @@
 
 #include "overtone/core/types.h"
 
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -38,6 +40,14 @@ class OnnxBasicPitchTranscriber : public overtone::core::Transcriber {
  public:
   explicit OnnxBasicPitchTranscriber(std::string model_path,
                                      BasicPitchConfig config = {});
+  ~OnnxBasicPitchTranscriber() override;
+
+  OnnxBasicPitchTranscriber(const OnnxBasicPitchTranscriber&) = delete;
+  OnnxBasicPitchTranscriber& operator=(const OnnxBasicPitchTranscriber&) =
+      delete;
+  OnnxBasicPitchTranscriber(OnnxBasicPitchTranscriber&& other) noexcept;
+  OnnxBasicPitchTranscriber& operator=(
+      OnnxBasicPitchTranscriber&& other) noexcept;
 
   static bool IsAvailable();
 
@@ -50,8 +60,12 @@ class OnnxBasicPitchTranscriber : public overtone::core::Transcriber {
   const BasicPitchConfig& config() const { return config_; }
 
  private:
+  struct Impl;
+
   std::string model_path_;
   BasicPitchConfig config_;
+  mutable std::unique_ptr<Impl> impl_;
+  mutable std::mutex impl_mutex_;
 };
 
 }  // namespace overtone::transcription

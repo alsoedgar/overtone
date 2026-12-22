@@ -1,3 +1,8 @@
+export interface PitchBendPoint {
+  time_sec?: number;
+  cents: number;
+}
+
 export interface TabNote {
   string_number: number;
   fret: number;
@@ -5,6 +10,18 @@ export interface TabNote {
   tick: number;
   duration_ticks: number;
   velocity: number;
+  pitch_bends?: PitchBendPoint[];
+}
+
+export interface ScoreNoteEvent {
+  midi_pitch: number;
+  note_name?: string;
+  start_sec: number;
+  end_sec: number;
+  velocity?: number;
+  confidence?: number;
+  instrument?: string;
+  pitch_bends?: PitchBendPoint[];
 }
 
 export interface KeyInfo {
@@ -19,10 +36,16 @@ export interface ChordInfo {
   start_sec?: number;
   end_sec?: number;
   tick?: number;
+  root_pitch_class?: number;
+  bass_pitch_class?: number;
+  confidence?: number;
 }
 
 export interface ScoreData {
   title: string;
+  separator_name?: string;
+  transcriber_name?: string;
+  fallback_note?: string;
   tempo_bpm: number;
   divisions: number;
   beats_per_measure: number;
@@ -35,6 +58,7 @@ export interface ScoreData {
   beats_sec: number[];
   key: KeyInfo | null;
   chords: ChordInfo[];
+  notes?: ScoreNoteEvent[];
   tab_notes: TabNote[];
 }
 
@@ -70,7 +94,11 @@ export interface AnalysisSnapshot {
   key?: KeyInfo;
   chord?: ChordInfo;
   waveform_peaks?: number[];
-  spectrum?: { fft_db: number[] };
+  spectrum?: {
+    fft_db: number[];
+    min_hz?: number;
+    max_hz?: number;
+  };
   decomposition?: {
     harmonic_ratio: number;
     percussive_ratio: number;
@@ -87,14 +115,53 @@ export interface ServerStatus {
   track_title: string;
   duration_sec: number;
   sample_rate: number;
+  channels?: number;
   bpm: number;
   instrument: string;
   separator: string;
   transcriber: string;
+  fallback_note?: string;
   stems?: string[];
   ffmpeg_available?: boolean;
   ytdlp_allowed?: boolean;
   ytdlp_available?: boolean;
+  supported_providers?: string[];
+}
+
+export interface ImportUrlLink {
+  label: string;
+  url: string;
+}
+
+export interface ImportUrlResponse {
+  ok?: boolean;
+  kind?: string;
+  code?: string;
+  provider?: string;
+  query?: string;
+  title?: string;
+  artist?: string;
+  thumbnail_url?: string;
+  official_url?: string;
+  youtube_search_url?: string;
+  supports_live_tab_capture?: boolean;
+  search_links?: ImportUrlLink[];
+  message?: string;
+  error?: string;
+  session_rev?: number;
+  track_title?: string;
+  duration_sec?: number;
+  sample_rate?: number;
+  channels?: number;
+  bpm?: number;
+  instrument?: string;
+  separator?: string;
+  transcriber?: string;
+  fallback_note?: string;
+  ffmpeg_available?: boolean;
+  ytdlp_allowed?: boolean;
+  ytdlp_available?: boolean;
+  supported_providers?: string[];
 }
 
 export type ScoreViewMode = 'both' | 'sheet' | 'tab' | 'hidden';

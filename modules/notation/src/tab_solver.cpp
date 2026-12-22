@@ -29,7 +29,8 @@ struct SolverNote {
 };
 
 struct ChordState {
-  std::vector<StringFret> pos;  // Aligned with the group's SolverNote vector.
+  std::vector<StringFret> pos;  // Aligned with orig_indices.
+  std::vector<std::size_t> orig_indices;
   double unary_cost = 0.0;
   double anchor_fret = 0.0;
   double mean_string_idx = 0.0;
@@ -154,6 +155,8 @@ std::vector<ChordState> GenerateChordStates(
     if (states.size() >= kMaxRawStates) return;
     if (depth == n) {
       ChordState s = ScoreState(current, config);
+      s.orig_indices.resize(n);
+      std::iota(s.orig_indices.begin(), s.orig_indices.end(), 0);
       if (s.has_fretted) {
         best_span = std::min(best_span, max_f - min_f);
       } else {
@@ -190,18 +193,22 @@ std::vector<ChordState> GenerateChordStates(
   // many unique-string notes as possible so the chord is not dropped.
   if (states.empty()) {
     std::vector<StringFret> fallback;
+    std::vector<std::size_t> fallback_indices;
     std::vector<bool> used(num_strings, false);
     for (std::size_t i = 0; i < n; ++i) {
       for (const auto& sf : per_note[i]) {
         if (!used[static_cast<std::size_t>(sf.string_idx)]) {
           used[static_cast<std::size_t>(sf.string_idx)] = true;
           fallback.push_back(sf);
+          fallback_indices.push_back(i);
           break;
         }
       }
     }
     if (!fallback.empty()) {
-      states.push_back(ScoreState(fallback, config));
+      ChordState s = ScoreState(fallback, config);
+      s.orig_indices = std::move(fallback_indices);
+      states.push_back(std::move(s));
     }
     return states;
   }
@@ -233,24 +240,42 @@ double TransitionCost(const std::vector<SolverNote>& prev_group,
     cost += config.string_skip_weight * (str_diff - 1.0);
   }
 
-  // Keep tied continuations across barlines on the same string and fret.
-  if (prev_state.pos.size() == prev_group.size() &&
-      curr_state.pos.size() == curr_group.size()) {
-    for (std::size_t c = 0; c < curr_group.size(); ++c) {
-      if (!curr_group[c].tie_stop) continue;
-      for (std::size_t p = 0; p < prev_group.size(); ++p) {
-        if (!prev_group[p].tie_start) continue;
-        if (prev_group[p].midi_pitch != curr_group[c].midi_pitch) continue;
-        if (prev_group[p].start_tick + prev_group[p].duration_ticks !=
-            curr_group[c].start_tick) {
-          continue;
-        }
-        if (prev_state.pos[p].string_idx != curr_state.pos[c].string_idx ||
-            prev_state.pos[p].fret != curr_state.pos[c].fret) {
-          cost += kTieBreakPenalty;
-        }
-        break;
+  // Penalize reusing a string that still rings from the previous step, unless
+  // this note is a tie continuation on the same pitch.
+  for (std::size_t c = 0; c < curr_state.pos.size(); ++c) {
+    const std::size_t c_idx = curr_state.orig_indices[c];
+    if (c_idx >= curr_group.size()) continue;
+    for (std::size_t p = 0; p < prev_state.pos.size(); ++p) {
+      const std::size_t p_idx = prev_state.orig_indices[p];
+      if (p_idx >= prev_group.size()) continue;
+      if (prev_state.pos[p].string_idx != curr_state.pos[c].string_idx) continue;
+      const int prev_end =
+          prev_group[p_idx].start_tick + prev_group[p_idx].duration_ticks;
+      if (prev_end > curr_group[c_idx].start_tick &&
+          !(prev_group[p_idx].tie_start && curr_group[c_idx].tie_stop &&
+            prev_group[p_idx].midi_pitch == curr_group[c_idx].midi_pitch)) {
+        cost += 2.5;
       }
+    }
+  }
+
+  // Keep tied continuations across barlines on the same string and fret.
+  for (std::size_t c = 0; c < curr_state.pos.size(); ++c) {
+    const std::size_t c_idx = curr_state.orig_indices[c];
+    if (c_idx >= curr_group.size() || !curr_group[c_idx].tie_stop) continue;
+    for (std::size_t p = 0; p < prev_state.pos.size(); ++p) {
+      const std::size_t p_idx = prev_state.orig_indices[p];
+      if (p_idx >= prev_group.size() || !prev_group[p_idx].tie_start) continue;
+      if (prev_group[p_idx].midi_pitch != curr_group[c_idx].midi_pitch) continue;
+      if (prev_group[p_idx].start_tick + prev_group[p_idx].duration_ticks !=
+          curr_group[c_idx].start_tick) {
+        continue;
+      }
+      if (prev_state.pos[p].string_idx != curr_state.pos[c].string_idx ||
+          prev_state.pos[p].fret != curr_state.pos[c].fret) {
+        cost += kTieBreakPenalty;
+      }
+      break;
     }
   }
   return cost;
@@ -398,9 +423,12 @@ std::vector<overtone::core::TabNote> SolveTablature(const QuantizedScore& score,
       continue;
     }
     const auto& state = states[t][static_cast<std::size_t>(state_idx)];
-    for (std::size_t k = 0; k < state.pos.size() && k < groups[t].size(); ++k) {
+    for (std::size_t k = 0; k < state.pos.size(); ++k) {
       const auto& sf = state.pos[k];
-      const auto& sn = groups[t][k];
+      const std::size_t orig_idx =
+          (k < state.orig_indices.size()) ? state.orig_indices[k] : k;
+      if (orig_idx >= groups[t].size()) continue;
+      const auto& sn = groups[t][orig_idx];
       overtone::core::TabNote tn;
       tn.string_number = sf.string_idx + 1;
       tn.fret = sf.fret;

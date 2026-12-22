@@ -77,6 +77,16 @@ OVT_TEST(AnsiModeAndForcePlainFlags) {
   const std::string frame =
       overtone::terminal_viz::RenderSnapshotFrame(MakeSampleSnapshot(), opts);
   OVT_EXPECT_TRUE(frame.find("\x1b[") != std::string::npos);
+  OVT_EXPECT_TRUE(frame.find("+1.5c") != std::string::npos);
+
+  // UTF-8 glyphs remain active even when ANSI colors are disabled.
+  opts.use_ansi = false;
+  opts.use_utf8 = true;
+  const std::string utf8_nocolor =
+      overtone::terminal_viz::RenderSnapshotFrame(MakeSampleSnapshot(), opts);
+  OVT_EXPECT_TRUE(utf8_nocolor.find("\x1b") == std::string::npos);
+  OVT_EXPECT_TRUE(utf8_nocolor.find("\xe2\x96\x88") != std::string::npos);
+  OVT_EXPECT_TRUE(utf8_nocolor.find("VOCALS") != std::string::npos);
 }
 
 OVT_MAIN()

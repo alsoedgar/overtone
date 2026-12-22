@@ -51,7 +51,11 @@ QuantizedScore QuantizeNotes(
              static_cast<double>(score.divisions) /
              static_cast<double>(score.time_signature.denominator))));
 
-  std::vector<double> sorted_beats = grid.beats_sec;
+  std::vector<double> sorted_beats;
+  sorted_beats.reserve(grid.beats_sec.size());
+  for (double t : grid.beats_sec) {
+    if (std::isfinite(t)) sorted_beats.push_back(t);
+  }
   std::sort(sorted_beats.begin(), sorted_beats.end());
 
   auto ensure_measure = [&](int measure_idx) -> QuantizedMeasure& {
@@ -64,6 +68,7 @@ QuantizedScore QuantizeNotes(
   };
 
   for (const auto& note : notes) {
+    if (!std::isfinite(note.start_sec) || !std::isfinite(note.end_sec)) continue;
     const double start_beat = SecToBeat(note.start_sec, sorted_beats, score.bpm);
     const double end_beat = SecToBeat(note.end_sec, sorted_beats, score.bpm);
 
@@ -72,7 +77,8 @@ QuantizedScore QuantizeNotes(
     const int raw_end = static_cast<int>(
         std::llround(end_beat * static_cast<double>(score.divisions)));
     const int start_tick = std::max(0, raw_start);
-    int remaining = std::max(min_dur, raw_end - start_tick);
+    const int clamped_end = std::max(start_tick, raw_end);
+    int remaining = std::max(min_dur, clamped_end - start_tick);
 
     int cur_tick = start_tick;
     while (remaining > 0) {

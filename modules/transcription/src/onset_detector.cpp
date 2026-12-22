@@ -37,8 +37,18 @@ std::vector<double> DetectOnsets(const overtone::core::AudioBuffer& audio,
   const float max_flux = *std::max_element(flux.begin(), flux.end());
   if (max_flux <= 1e-3f) return {};
 
-  const float inv_max = 1.0f / max_flux;
-  for (float& v : flux) v *= inv_max;
+  // Use a robust upper-percentile scale so a single transient pop does not
+  // crush quiet passages during normalization.
+  std::vector<float> flux_sorted = flux;
+  const std::size_t p98_idx = std::min(
+      flux_sorted.size() - 1,
+      static_cast<std::size_t>(static_cast<double>(flux_sorted.size()) * 0.98));
+  std::nth_element(flux_sorted.begin(),
+                   flux_sorted.begin() + static_cast<std::ptrdiff_t>(p98_idx),
+                   flux_sorted.end());
+  const float robust_scale = std::max(flux_sorted[p98_idx], 0.25f * max_flux);
+  const float inv_scale = 1.0f / std::max(robust_scale, 1e-3f);
+  for (float& v : flux) v = std::min(2.0f, v * inv_scale);
 
   // Per-frame spectral magnitude sum used to reject note-release corners.
   std::vector<float> frame_energy(static_cast<std::size_t>(n), 0.0f);

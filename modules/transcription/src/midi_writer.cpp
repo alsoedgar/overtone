@@ -1,8 +1,10 @@
 #include "overtone/transcription/midi_writer.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <vector>
@@ -92,6 +94,9 @@ std::vector<uint8_t> RenderMidiBytes(
   events.reserve(notes.size() * 2);
   bool any_pitch_bends = false;
 
+  // Track active pitch-bend count so releasing one note does not flatten
+  // another bent note still sounding on the same channel.
+  std::vector<std::pair<uint32_t, int>> bend_spans;
   for (const auto& note : notes) {
     if (!std::isfinite(note.start_sec) || !std::isfinite(note.end_sec) ||
         note.end_sec <= note.start_sec) {
@@ -132,8 +137,22 @@ std::vector<uint8_t> RenderMidiBytes(
       }
       if (emitted_bend) {
         any_pitch_bends = true;
-        // Reset bend to center at note end so subsequent unbent notes stay in tune.
-        AppendPitchBend(events, end_tick, 1, ch, 8192u);
+        bend_spans.emplace_back(start_tick, +1);
+        bend_spans.emplace_back(end_tick, -1);
+      }
+    }
+  }
+  if (!bend_spans.empty()) {
+    std::stable_sort(bend_spans.begin(), bend_spans.end(),
+                     [](const auto& a, const auto& b) {
+                       if (a.first != b.first) return a.first < b.first;
+                       return a.second < b.second;
+                     });
+    int active_bends = 0;
+    for (const auto& [tick, delta] : bend_spans) {
+      active_bends += delta;
+      if (delta < 0 && active_bends == 0) {
+        AppendPitchBend(events, tick, 1, ch, 8192u);
       }
     }
   }
@@ -165,7 +184,8 @@ std::vector<uint8_t> RenderMidiBytes(
     const uint8_t cc_status = static_cast<uint8_t>(0xB0u | ch);
     const uint8_t semi =
         static_cast<uint8_t>(std::clamp(options.pitch_bend_range_semitones, 1, 127));
-    const uint8_t rpn[4][2] = {{101u, 0u}, {100u, 0u}, {6u, semi}, {38u, 0u}};
+    const uint8_t rpn[6][2] = {{101u, 0u}, {100u, 0u},   {6u, semi},
+                               {38u, 0u},  {101u, 127u}, {100u, 127u}};
     for (const auto& pair : rpn) {
       AppendVlq(track, 0);
       track.push_back(cc_status);
@@ -213,17 +233,34 @@ void WriteMidiFile(const std::string& path,
                    const std::vector<overtone::core::NoteEvent>& notes,
                    const MidiWriteOptions& options) {
   const std::vector<uint8_t> file_bytes = RenderMidiBytes(notes, options);
-
-  std::ofstream out(path, std::ios::binary);
-  if (!out.is_open()) {
-    throw std::runtime_error("WriteMidiFile: failed to open output file: " +
-                             path);
+  const std::filesystem::path target_path(path);
+  const std::filesystem::path tmp_path(path + ".tmp");
+  {
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+      throw std::runtime_error("WriteMidiFile: failed to open output file: " +
+                               path);
+    }
+    out.write(reinterpret_cast<const char*>(file_bytes.data()),
+              static_cast<std::streamsize>(file_bytes.size()));
+    out.flush();
+    if (!out.good()) {
+      throw std::runtime_error("WriteMidiFile: failed while writing file: " +
+                               path);
+    }
   }
-  out.write(reinterpret_cast<const char*>(file_bytes.data()),
-            static_cast<std::streamsize>(file_bytes.size()));
-  if (!out.good()) {
-    throw std::runtime_error("WriteMidiFile: failed while writing file: " +
-                             path);
+  std::error_code ec;
+  std::filesystem::rename(tmp_path, target_path, ec);
+  if (ec) {
+    std::filesystem::remove(target_path, ec);
+    ec.clear();
+    std::filesystem::rename(tmp_path, target_path, ec);
+    if (ec) {
+      std::error_code rm_ec;
+      std::filesystem::remove(tmp_path, rm_ec);
+      throw std::runtime_error("WriteMidiFile: failed to replace file: " +
+                               path);
+    }
   }
 }
 

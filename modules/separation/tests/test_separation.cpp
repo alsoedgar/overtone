@@ -5,19 +5,24 @@
 #include "overtone/separation/onnx_demucs_separator.h"
 #include "overtone/test/check.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <numbers>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
 using overtone::core::AddDrumHit;
 using overtone::core::AudioBuffer;
+using overtone::core::ComputeMedian;
 using overtone::core::MidiToHz;
 using overtone::core::StemSet;
 using overtone::core::SynthNotes;
 using overtone::separation::DemucsConfig;
 using overtone::separation::HpssConfig;
+using overtone::separation::HpssDiagnostics;
 using overtone::separation::HpssResult;
 using overtone::separation::HpssSeparator;
 using overtone::separation::OnnxDemucsSeparator;
@@ -296,6 +301,286 @@ OVT_TEST(stereo_center_vs_side_vocal_routing) {
   OVT_EXPECT_EQ(mix_stems.vocals.channels, 2);
   OVT_EXPECT_EQ(mix_stems.other.channels, 2);
   OVT_EXPECT_TRUE(RelativeResidualRms(stereo_mix, SumStems(mix_stems)) < 1e-3);
+}
+
+OVT_TEST(mono_mid_band_routes_fraction_to_other_and_preserves_unity) {
+  constexpr int kSampleRate = 44100;
+  const AudioBuffer mono =
+      SynthNotes({{0.05, 1.45, 69, 0.7f, 3}}, kSampleRate, 1.5);
+
+  const HpssSeparator sep;
+  const StemSet stems = sep.Separate(mono);
+
+  const double e_mix = Energy(mono);
+  const double e_vocal = Energy(stems.vocals);
+  const double e_other = Energy(stems.other);
+  OVT_EXPECT_TRUE(e_other > 0.05 * e_mix);
+  OVT_EXPECT_TRUE(e_vocal > e_other);
+  OVT_EXPECT_TRUE(RelativeResidualRms(mono, SumStems(stems)) < 1e-3);
+
+  HpssConfig all_other_cfg;
+  all_other_cfg.mono_vocal_weight = 0.0f;
+  const StemSet all_other = HpssSeparator(all_other_cfg).Separate(mono);
+  OVT_EXPECT_TRUE(EnergyDbRatio(all_other.other, all_other.vocals) > 20.0);
+  OVT_EXPECT_TRUE(RelativeResidualRms(mono, SumStems(all_other)) < 1e-3);
+
+  HpssConfig all_vocal_cfg;
+  all_vocal_cfg.mono_vocal_weight = 1.0f;
+  const StemSet all_vocal = HpssSeparator(all_vocal_cfg).Separate(mono);
+  OVT_EXPECT_TRUE(EnergyDbRatio(all_vocal.vocals, all_vocal.other) > 20.0);
+  OVT_EXPECT_TRUE(RelativeResidualRms(mono, SumStems(all_vocal)) < 1e-3);
+}
+
+OVT_TEST(validate_config_rejects_invalid_mono_weight_and_crossovers) {
+  auto expect_invalid = [](const HpssConfig& cfg) {
+    bool threw = false;
+    try {
+      const HpssSeparator sep(cfg);
+      (void)sep;
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    OVT_EXPECT_TRUE(threw);
+  };
+
+  const float nan_val = std::numeric_limits<float>::quiet_NaN();
+  const float inf_val = std::numeric_limits<float>::infinity();
+
+  {
+    HpssConfig cfg;
+    cfg.mono_vocal_weight = -0.01f;
+    expect_invalid(cfg);
+  }
+  {
+    HpssConfig cfg;
+    cfg.mono_vocal_weight = 1.01f;
+    expect_invalid(cfg);
+  }
+  {
+    HpssConfig cfg;
+    cfg.mono_vocal_weight = nan_val;
+    expect_invalid(cfg);
+  }
+  {
+    HpssConfig cfg;
+    cfg.mono_vocal_weight = inf_val;
+    expect_invalid(cfg);
+  }
+  {
+    HpssConfig cfg;
+    cfg.mono_vocal_weight = -inf_val;
+    expect_invalid(cfg);
+  }
+  {
+    HpssConfig cfg;
+    cfg.bass_low_hz = -10.0f;
+    expect_invalid(cfg);
+  }
+  {
+    HpssConfig cfg;
+    cfg.bass_high_hz = -1.0f;
+    expect_invalid(cfg);
+  }
+  {
+    HpssConfig cfg;
+    cfg.vocal_low_hz = nan_val;
+    expect_invalid(cfg);
+  }
+  {
+    HpssConfig cfg;
+    cfg.vocal_high_hz = inf_val;
+    expect_invalid(cfg);
+  }
+  {
+    HpssConfig cfg;
+    cfg.bass_low_hz = 400.0f;
+    cfg.bass_high_hz = 300.0f;
+    expect_invalid(cfg);
+  }
+  {
+    HpssConfig cfg;
+    cfg.vocal_low_hz = 2000.0f;
+    cfg.vocal_high_hz = 1000.0f;
+    expect_invalid(cfg);
+  }
+
+  // Inclusive valid boundary values must succeed.
+  HpssConfig valid_cfg;
+  valid_cfg.mono_vocal_weight = 0.0f;
+  valid_cfg.bass_low_hz = 300.0f;
+  valid_cfg.bass_high_hz = 300.0f;
+  valid_cfg.vocal_low_hz = 1000.0f;
+  valid_cfg.vocal_high_hz = 1000.0f;
+  const HpssSeparator sep_zero(valid_cfg);
+  OVT_EXPECT_NEAR(sep_zero.config().mono_vocal_weight, 0.0, 1e-6);
+
+  valid_cfg.mono_vocal_weight = 1.0f;
+  const HpssSeparator sep_one(valid_cfg);
+  OVT_EXPECT_NEAR(sep_one.config().mono_vocal_weight, 1.0, 1e-6);
+}
+
+OVT_TEST(diagnostics_report_ratios_flatness_and_optional_masks) {
+  constexpr int kSampleRate = 44100;
+  const HpssSeparator sep;
+
+  const AudioBuffer tone =
+      SynthNotes({{0.05, 1.45, 69, 0.7f, 1}}, kSampleRate, 1.5);
+  const StemSet direct_stems = sep.Separate(tone);
+  const HpssDiagnostics tone_diag = sep.SeparateWithDiagnostics(tone, false);
+
+  OVT_EXPECT_EQ(tone_diag.stems.vocals.samples.size(),
+                direct_stems.vocals.samples.size());
+  OVT_EXPECT_NEAR(RelativeResidualRms(direct_stems.vocals, tone_diag.stems.vocals),
+                  0.0, 1e-6);
+  OVT_EXPECT_NEAR(RelativeResidualRms(direct_stems.bass, tone_diag.stems.bass),
+                  0.0, 1e-6);
+  OVT_EXPECT_NEAR(RelativeResidualRms(direct_stems.drums, tone_diag.stems.drums),
+                  0.0, 1e-6);
+  OVT_EXPECT_NEAR(RelativeResidualRms(direct_stems.other, tone_diag.stems.other),
+                  0.0, 1e-6);
+
+  OVT_EXPECT_TRUE(tone_diag.num_frames > 0);
+  OVT_EXPECT_EQ(tone_diag.num_bins, sep.config().fft_size / 2 + 1);
+  OVT_EXPECT_TRUE(tone_diag.harmonic_energy > tone_diag.percussive_energy);
+  OVT_EXPECT_TRUE(tone_diag.harmonic_ratio > 0.7f);
+  OVT_EXPECT_TRUE(tone_diag.percussive_ratio < 0.3f);
+  OVT_EXPECT_NEAR(tone_diag.harmonic_ratio + tone_diag.percussive_ratio, 1.0,
+                  1e-5);
+  OVT_EXPECT_TRUE(tone_diag.mask_h.empty());
+  OVT_EXPECT_TRUE(tone_diag.joint_mag.empty());
+
+  const HpssDiagnostics tone_masks = sep.SeparateWithDiagnostics(tone, true);
+  const std::size_t expected_cells =
+      static_cast<std::size_t>(tone_masks.num_frames) *
+      static_cast<std::size_t>(tone_masks.num_bins);
+  OVT_EXPECT_EQ(tone_masks.mask_h.size(), expected_cells);
+  OVT_EXPECT_EQ(tone_masks.joint_mag.size(), expected_cells);
+  for (std::size_t i = 0; i < expected_cells; ++i) {
+    OVT_EXPECT_TRUE(std::isfinite(tone_masks.mask_h[i]));
+    OVT_EXPECT_TRUE(tone_masks.mask_h[i] >= 0.0f &&
+                    tone_masks.mask_h[i] <= 1.0f);
+    OVT_EXPECT_TRUE(std::isfinite(tone_masks.joint_mag[i]));
+    OVT_EXPECT_TRUE(tone_masks.joint_mag[i] >= 0.0f);
+  }
+
+  AudioBuffer drums;
+  drums.sample_rate = kSampleRate;
+  drums.channels = 1;
+  drums.samples.assign(static_cast<std::size_t>(kSampleRate * 2), 0.0f);
+  for (double t = 0.2; t < 1.9; t += 0.35) {
+    AddDrumHit(drums, t, "snare", 0.85f);
+    AddDrumHit(drums, t + 0.175, "hihat", 0.7f);
+  }
+  const HpssDiagnostics drum_diag = sep.SeparateWithDiagnostics(drums, false);
+  OVT_EXPECT_TRUE(drum_diag.percussive_energy > drum_diag.harmonic_energy);
+  OVT_EXPECT_TRUE(drum_diag.percussive_ratio > drum_diag.harmonic_ratio);
+
+  AudioBuffer noise;
+  noise.sample_rate = kSampleRate;
+  noise.channels = 1;
+  noise.samples.resize(static_cast<std::size_t>(kSampleRate), 0.0f);
+  std::mt19937 rng(42u);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  for (float& s : noise.samples) s = dist(rng);
+  const HpssDiagnostics noise_diag = sep.SeparateWithDiagnostics(noise, false);
+  OVT_EXPECT_TRUE(tone_diag.spectral_flatness >= 0.0f &&
+                  tone_diag.spectral_flatness <= 1.0f);
+  OVT_EXPECT_TRUE(noise_diag.spectral_flatness >= 0.0f &&
+                  noise_diag.spectral_flatness <= 1.0f);
+  OVT_EXPECT_TRUE(noise_diag.spectral_flatness >
+                  tone_diag.spectral_flatness + 0.3f);
+
+  AudioBuffer empty;
+  empty.sample_rate = kSampleRate;
+  empty.channels = 1;
+  const HpssDiagnostics empty_diag = sep.SeparateWithDiagnostics(empty, true);
+  OVT_EXPECT_EQ(empty_diag.num_frames, 0);
+  OVT_EXPECT_EQ(empty_diag.num_bins, 0);
+  OVT_EXPECT_TRUE(empty_diag.mask_h.empty());
+  OVT_EXPECT_TRUE(empty_diag.joint_mag.empty());
+  OVT_EXPECT_NEAR(empty_diag.spectral_flatness, 0.0, 1e-6);
+}
+
+OVT_TEST(sliding_window_median_matches_reference_compute_median) {
+  constexpr int kSampleRate = 16000;
+  AudioBuffer mix =
+      SynthNotes({{0.0, 0.12, 60, 0.5f, 2}}, kSampleRate, 0.12);
+  AddDrumHit(mix, 0.04, "snare", 0.6f);
+
+  struct Case {
+    int h_kernel;
+    int p_kernel;
+    float wiener_power;
+    std::size_t max_frames;
+  };
+  const std::vector<Case> cases = {
+      {3, 5, 2.0f, mix.num_frames()},
+      {5, 3, 2.0f, mix.num_frames()},
+      {4, 6, 2.0f, mix.num_frames()},
+      {19, 5, 2.0f, 384},  // num_frames < h_kernel boundary truncation.
+      {1, 1, 2.0f, mix.num_frames()},
+      {5, 5, 1.0f, mix.num_frames()},
+  };
+
+  std::vector<float> scratch;
+  for (const Case& c : cases) {
+    AudioBuffer sub;
+    sub.sample_rate = mix.sample_rate;
+    sub.channels = mix.channels;
+    sub.samples.assign(mix.samples.begin(),
+                       mix.samples.begin() + static_cast<std::ptrdiff_t>(
+                                                 std::min(mix.samples.size(),
+                                                          c.max_frames)));
+
+    HpssConfig cfg;
+    cfg.fft_size = 256;
+    cfg.hop_size = 64;
+    cfg.harmonic_kernel = c.h_kernel;
+    cfg.percussive_kernel = c.p_kernel;
+    cfg.wiener_power = c.wiener_power;
+
+    const HpssDiagnostics diag =
+        HpssSeparator(cfg).SeparateWithDiagnostics(sub, true);
+    const int h_odd = (c.h_kernel % 2 == 0) ? (c.h_kernel + 1) : c.h_kernel;
+    const int p_odd = (c.p_kernel % 2 == 0) ? (c.p_kernel + 1) : c.p_kernel;
+    const int h_half = h_odd / 2;
+    const int p_half = p_odd / 2;
+    const double exp_d = static_cast<double>(c.wiener_power);
+    const std::size_t bins_sz = static_cast<std::size_t>(diag.num_bins);
+
+    float max_err = 0.0f;
+    for (int f = 0; f < diag.num_frames; ++f) {
+      const int f0 = std::max(0, f - h_half);
+      const int f1 = std::min(diag.num_frames - 1, f + h_half);
+      const std::size_t row = static_cast<std::size_t>(f) * bins_sz;
+      for (int b = 0; b < diag.num_bins; ++b) {
+        scratch.clear();
+        for (int fk = f0; fk <= f1; ++fk) {
+          scratch.push_back(diag.joint_mag[static_cast<std::size_t>(fk) * bins_sz +
+                                           static_cast<std::size_t>(b)]);
+        }
+        const float h_med = ComputeMedian(scratch);
+
+        const int b0 = std::max(0, b - p_half);
+        const int b1 = std::min(diag.num_bins - 1, b + p_half);
+        scratch.clear();
+        for (int bk = b0; bk <= b1; ++bk) {
+          scratch.push_back(diag.joint_mag[row + static_cast<std::size_t>(bk)]);
+        }
+        const float p_med = ComputeMedian(scratch);
+
+        const double hp = std::pow(static_cast<double>(h_med), exp_d);
+        const double pp = std::pow(static_cast<double>(p_med), exp_d);
+        const double sum = hp + pp;
+        const float ref_mask =
+            (sum > 1e-30) ? static_cast<float>(hp / sum) : 0.5f;
+        const float err = std::abs(diag.mask_h[row + static_cast<std::size_t>(b)] -
+                                   ref_mask);
+        if (err > max_err) max_err = err;
+      }
+    }
+    OVT_EXPECT_TRUE(max_err < 1e-6f);
+  }
 }
 
 OVT_TEST(onnx_demucs_availability_matches_build_flag) {

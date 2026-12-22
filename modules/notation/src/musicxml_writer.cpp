@@ -163,6 +163,96 @@ void EmitRests(std::ostringstream& out, int gap_ticks,
   }
 }
 
+struct MeasureChord {
+  int local_tick = 0;
+  const ChordEvent* event = nullptr;
+};
+
+const char* ChordQualityToMusicXmlKind(ChordQuality quality) {
+  switch (quality) {
+    case ChordQuality::kMajor:
+      return "major";
+    case ChordQuality::kMinor:
+      return "minor";
+    case ChordQuality::kDim:
+      return "diminished";
+    case ChordQuality::kAug:
+      return "augmented";
+    case ChordQuality::kSus2:
+      return "suspended-second";
+    case ChordQuality::kSus4:
+      return "suspended-fourth";
+    case ChordQuality::kMaj7:
+      return "major-seventh";
+    case ChordQuality::kDom7:
+      return "dominant";
+    case ChordQuality::kMin7:
+      return "minor-seventh";
+    case ChordQuality::kHalfDim7:
+      return "half-diminished";
+    case ChordQuality::kDim7:
+      return "diminished-seventh";
+    case ChordQuality::kPower5:
+      return "power";
+    case ChordQuality::kNone:
+      return "none";
+  }
+  return "none";
+}
+
+void EmitHarmony(std::ostringstream& out, const ChordEvent& chord,
+                 bool use_flats) {
+  if (chord.quality == ChordQuality::kNone || chord.root_pitch_class < 0) {
+    return;
+  }
+  const SpelledPitch root = SpellMidiPitch(chord.root_pitch_class, use_flats);
+  const int root_pc = overtone::core::MidiToPitchClass(chord.root_pitch_class);
+  out << "      <harmony>\n"
+      << "        <root>\n"
+      << "          <root-step>" << root.step << "</root-step>\n";
+  if (root.alter != 0) {
+    out << "          <root-alter>" << root.alter << "</root-alter>\n";
+  }
+  out << "        </root>\n"
+      << "        <kind>" << EscapeXml(ChordQualityToMusicXmlKind(chord.quality))
+      << "</kind>\n";
+  if (chord.bass_pitch_class >= 0) {
+    const int bass_pc =
+        overtone::core::MidiToPitchClass(chord.bass_pitch_class);
+    if (bass_pc != root_pc) {
+      const SpelledPitch bass = SpellMidiPitch(bass_pc, use_flats);
+      out << "        <bass>\n"
+          << "          <bass-step>" << bass.step << "</bass-step>\n";
+      if (bass.alter != 0) {
+        out << "          <bass-alter>" << bass.alter << "</bass-alter>\n";
+      }
+      out << "        </bass>\n";
+    }
+  }
+  out << "      </harmony>\n";
+}
+
+void EmitRestsWithChords(std::ostringstream& out, int start_local,
+                         int end_local,
+                         const std::vector<DurationSpec>& dur_table,
+                         const std::vector<MeasureChord>& measure_chords,
+                         std::size_t& chord_idx, bool use_flats) {
+  int pos = start_local;
+  while (chord_idx < measure_chords.size() &&
+         measure_chords[chord_idx].local_tick < end_local) {
+    const int c_tick = std::max(pos, measure_chords[chord_idx].local_tick);
+    if (c_tick > pos) {
+      EmitRests(out, c_tick - pos, dur_table);
+      pos = c_tick;
+    }
+    EmitHarmony(out, *measure_chords[chord_idx].event, use_flats);
+    ++chord_idx;
+  }
+  if (end_local > pos) {
+    EmitRests(out, end_local - pos, dur_table);
+  }
+}
+
 std::string FormatTempo(double bpm) {
   const double safe = (std::isfinite(bpm) && bpm > 0.0) ? bpm : 120.0;
   std::ostringstream oss;
@@ -336,6 +426,42 @@ std::string RenderMusicXml(const QuantizedScore& score,
       << "  </part-list>\n"
       << "  <part id=\"P1\">\n";
 
+  const bool emit_chords = options.include_chords && !options.chords.empty();
+  const double safe_bpm =
+      (std::isfinite(score.bpm) && score.bpm > 0.0) ? score.bpm : 120.0;
+  const double ticks_per_sec =
+      (safe_bpm / 60.0) * static_cast<double>(divisions);
+  std::map<int, std::vector<MeasureChord>> chords_by_measure;
+  if (emit_chords) {
+    for (const auto& ch : options.chords) {
+      if (ch.quality == ChordQuality::kNone || ch.root_pitch_class < 0 ||
+          !std::isfinite(ch.start_sec)) {
+        continue;
+      }
+      const int tick =
+          std::max(0, static_cast<int>(std::llround(ch.start_sec * ticks_per_sec)));
+      const int m_num = tick / ticks_per_measure + 1;
+      const int local = tick % ticks_per_measure;
+      chords_by_measure[m_num].push_back(MeasureChord{local, &ch});
+    }
+    for (auto& [m_num, list] : chords_by_measure) {
+      (void)m_num;
+      std::stable_sort(list.begin(), list.end(),
+                       [](const MeasureChord& a, const MeasureChord& b) {
+                         return a.local_tick < b.local_tick;
+                       });
+      std::vector<MeasureChord> dedup;
+      for (const auto& item : list) {
+        if (!dedup.empty() && dedup.back().local_tick == item.local_tick) {
+          dedup.back() = item;
+        } else {
+          dedup.push_back(item);
+        }
+      }
+      list = std::move(dedup);
+    }
+  }
+
   const std::size_t num_measures =
       score.measures.empty() ? 1 : score.measures.size();
 
@@ -360,8 +486,24 @@ std::string RenderMusicXml(const QuantizedScore& score,
           << "      </direction>\n";
     }
 
+    const std::vector<MeasureChord>* m_chords_ptr = nullptr;
+    if (emit_chords) {
+      const auto it = chords_by_measure.find(measure_num);
+      if (it != chords_by_measure.end()) {
+        m_chords_ptr = &it->second;
+      }
+    }
+    const std::vector<MeasureChord> empty_chords;
+    const auto& m_chords = m_chords_ptr ? *m_chords_ptr : empty_chords;
+    std::size_t chord_idx = 0;
+
     if (score.measures.empty() || score.measures[m_idx].notes.empty()) {
-      EmitRests(out, ticks_per_measure, dur_table);
+      if (emit_chords && !m_chords.empty()) {
+        EmitRestsWithChords(out, 0, ticks_per_measure, dur_table, m_chords,
+                            chord_idx, use_flats);
+      } else {
+        EmitRests(out, ticks_per_measure, dur_table);
+      }
       out << "    </measure>\n";
       continue;
     }
@@ -389,13 +531,24 @@ std::string RenderMusicXml(const QuantizedScore& score,
       }
 
       if (local_start > cursor) {
-        EmitRests(out, local_start - cursor, dur_table);
+        if (emit_chords && !m_chords.empty()) {
+          EmitRestsWithChords(out, cursor, local_start, dur_table, m_chords,
+                              chord_idx, use_flats);
+        } else {
+          EmitRests(out, local_start - cursor, dur_table);
+        }
         cursor = local_start;
       } else if (local_start < cursor) {
         out << "      <backup>\n"
             << "        <duration>" << (cursor - local_start) << "</duration>\n"
             << "      </backup>\n";
         cursor = local_start;
+      }
+
+      while (chord_idx < m_chords.size() &&
+             m_chords[chord_idx].local_tick <= local_start) {
+        EmitHarmony(out, *m_chords[chord_idx].event, use_flats);
+        ++chord_idx;
       }
 
       const int primary_dur =
@@ -424,10 +577,54 @@ std::string RenderMusicXml(const QuantizedScore& score,
           cursor = local_start + note_k.duration_ticks;
         }
       }
+
+      if (emit_chords && chord_idx < m_chords.size() &&
+          m_chords[chord_idx].local_tick < cursor) {
+        // Place mid-note harmonies using backup/forward so note durations stay intact.
+        const int next_onset =
+            (i < notes.size())
+                ? std::clamp(notes[i].start_tick - measure_start, 0,
+                             ticks_per_measure)
+                : ticks_per_measure;
+        const int span_limit = std::min(cursor, next_onset);
+        const int saved_cursor = cursor;
+        int h_pos = saved_cursor;
+        bool moved = false;
+        while (chord_idx < m_chords.size() &&
+               m_chords[chord_idx].local_tick < span_limit) {
+          const int c_tick = m_chords[chord_idx].local_tick;
+          if (c_tick < h_pos) {
+            out << "      <backup>\n"
+                << "        <duration>" << (h_pos - c_tick) << "</duration>\n"
+                << "      </backup>\n";
+            h_pos = c_tick;
+            moved = true;
+          } else if (c_tick > h_pos) {
+            out << "      <forward>\n"
+                << "        <duration>" << (c_tick - h_pos) << "</duration>\n"
+                << "      </forward>\n";
+            h_pos = c_tick;
+            moved = true;
+          }
+          EmitHarmony(out, *m_chords[chord_idx].event, use_flats);
+          ++chord_idx;
+        }
+        if (moved && h_pos < saved_cursor) {
+          out << "      <forward>\n"
+              << "        <duration>" << (saved_cursor - h_pos)
+              << "</duration>\n"
+              << "      </forward>\n";
+        }
+      }
     }
 
     if (cursor < ticks_per_measure) {
-      EmitRests(out, ticks_per_measure - cursor, dur_table);
+      if (emit_chords && !m_chords.empty()) {
+        EmitRestsWithChords(out, cursor, ticks_per_measure, dur_table, m_chords,
+                            chord_idx, use_flats);
+      } else {
+        EmitRests(out, ticks_per_measure - cursor, dur_table);
+      }
     }
 
     out << "    </measure>\n";

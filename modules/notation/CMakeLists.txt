@@ -1,6 +1,7 @@
 add_library(ovt_notation STATIC
     src/beat_tracker.cpp
     src/key_estimator.cpp
+    src/chord_estimator.cpp
     src/quantizer.cpp
     src/tab_solver.cpp
     src/musicxml_writer.cpp

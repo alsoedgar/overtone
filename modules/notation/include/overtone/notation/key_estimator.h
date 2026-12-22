@@ -3,9 +3,15 @@
 
 #include "overtone/core/types.h"
 
+#include <array>
 #include <vector>
 
 namespace overtone::notation {
+
+// Computes a normalized 12-bin chroma profile (C=0..B=11) from STFT magnitudes
+// using the given A4 tuning reference. Returns zeros on silence.
+std::array<double, 12> ComputeChromaProfile(
+    const overtone::core::AudioBuffer& audio, double reference_a4_hz = 440.0);
 
 // Estimates musical key via Pearson correlation of a duration-and-velocity-
 // weighted 12-bin pitch-class profile against Krumhansl-Kessler (1990) major

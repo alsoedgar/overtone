@@ -701,6 +701,13 @@ int CmdServe(int argc, char** argv) {
   wcfg.ffmpeg_path = ffmpeg_path;
   wcfg.default_unet_model = OVT_DEFAULT_UNET_MODEL;
   wcfg.default_cnn_model = OVT_DEFAULT_CNN_MODEL;
+  {
+    std::error_code dist_ec;
+    const fs::path dist_cand = fs::current_path(dist_ec) / "web" / "dist";
+    if (!dist_ec && fs::exists(dist_cand / "index.html", dist_ec)) {
+      wcfg.web_dist_dir = dist_cand.string();
+    }
+  }
   overtone::web_ui::WebServer server(analyzer, wcfg);
   std::string err;
   if (!server.Start(&err)) {

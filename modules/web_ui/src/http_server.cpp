@@ -250,6 +250,47 @@ bool IsMissingFfmpegError(const std::string& msg) {
          msg.find("ffprobe") != std::string::npos;
 }
 
+std::string StaticMimeType(const fs::path& p) {
+  const std::string ext = ToLowerAscii(p.extension().string());
+  if (ext == ".html") return "text/html; charset=utf-8";
+  if (ext == ".js" || ext == ".mjs") return "application/javascript; charset=utf-8";
+  if (ext == ".css") return "text/css; charset=utf-8";
+  if (ext == ".svg") return "image/svg+xml";
+  if (ext == ".json") return "application/json; charset=utf-8";
+  if (ext == ".png") return "image/png";
+  if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+  if (ext == ".woff2") return "font/woff2";
+  if (ext == ".ico") return "image/x-icon";
+  return "application/octet-stream";
+}
+
+bool TryServeStaticDist(SocketHandle client, const std::string& dist_dir,
+                        const std::string& req_path) {
+  if (dist_dir.empty() || req_path.empty() || req_path[0] != '/') return false;
+  if (req_path.find("..") != std::string::npos ||
+      req_path.find('\\') != std::string::npos) {
+    return false;
+  }
+  std::error_code ec;
+  const fs::path root = fs::weakly_canonical(fs::path(dist_dir), ec);
+  if (ec || !fs::is_directory(root, ec)) return false;
+  const std::string rel = (req_path == "/") ? "index.html" : req_path.substr(1);
+  const fs::path candidate = fs::weakly_canonical(root / rel, ec);
+  if (ec || !fs::is_regular_file(candidate, ec)) return false;
+  const std::string root_s = root.generic_string();
+  const std::string cand_s = candidate.generic_string();
+  if (cand_s.rfind(root_s + "/", 0) != 0) return false;
+  std::ifstream in(candidate, std::ios::binary);
+  if (!in) return false;
+  std::ostringstream buf;
+  buf << in.rdbuf();
+  const std::string bytes = buf.str();
+  const std::string extra =
+      (rel == "index.html") ? std::string(kIndexCspHeader) : std::string();
+  SendHttpString(client, 200, "OK", StaticMimeType(candidate), bytes, extra);
+  return true;
+}
+
 bool ParseRequestHeaders(const std::string& header_block, HttpRequest* out_req) {
   out_req->headers.clear();
   const auto first_end = header_block.find("\r\n");
@@ -1585,9 +1626,14 @@ void WebServer::HandleClient(ClientEntry* entry) {
   }
 
   if (req.method == "GET" && req.path == "/") {
-    const std::string html = BuildIndexHtml();
-    SendHttpString(client, 200, "OK", "text/html; charset=utf-8", html,
-                   kIndexCspHeader);
+    if (!TryServeStaticDist(client, config_.web_dist_dir, "/")) {
+      const std::string html = BuildIndexHtml();
+      SendHttpString(client, 200, "OK", "text/html; charset=utf-8", html,
+                     kIndexCspHeader);
+    }
+  } else if (req.method == "GET" && req.path.rfind("/api/", 0) != 0 &&
+             TryServeStaticDist(client, config_.web_dist_dir, req.path)) {
+    // Served static asset from configured web_dist_dir.
   } else if (req.method == "GET" && req.path == "/api/status") {
     std::uint64_t rev = 0;
     auto analyzer = GetActiveAnalyzer(&rev);

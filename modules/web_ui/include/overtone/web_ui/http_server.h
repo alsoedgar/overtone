@@ -40,6 +40,7 @@ struct WebServerConfig {
   std::string default_cnn_model;
   std::uint64_t max_upload_bytes = 64ULL * 1024ULL * 1024ULL;
   double max_audio_duration_sec = 600.0;
+  std::string web_dist_dir;
 };
 
 struct ByteRange {

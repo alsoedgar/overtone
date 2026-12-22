@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <istream>
 #include <string>
+#include <vector>
 
 namespace overtone::core {
 
@@ -33,6 +34,10 @@ void DecodeWavSamples(const std::uint8_t* src, std::size_t sample_count,
 
 // Reads PCM (8/16/24/32-bit int) or IEEE float32 WAV files.
 AudioBuffer ReadWav(const std::string& path);
+
+// Encodes an AudioBuffer as a RIFF/WAVE PCM16 byte vector, truncating trailing
+// unaligned samples and mapping non-finite samples to 0.0f.
+std::vector<std::uint8_t> EncodeWavPcm16(const AudioBuffer& audio);
 
 void WriteWavPcm16(const std::string& path, const AudioBuffer& audio);
 void WriteWavFloat32(const std::string& path, const AudioBuffer& audio);

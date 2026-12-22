@@ -1,6 +1,7 @@
 #include "overtone/core/audio_io.h"
 #include "overtone/core/audio_stream.h"
 #include "overtone/core/dsp.h"
+#include "overtone/core/process.h"
 #include "overtone/core/synth.h"
 #include "overtone/core/types.h"
 #include "overtone/core/wav.h"
@@ -29,10 +30,12 @@ using overtone::core::ComputeSpectralFlux;
 using overtone::core::DecodeOptions;
 using overtone::core::DetectAudioFormat;
 using overtone::core::DetectAudioFormatFromBytes;
+using overtone::core::EncodeWavPcm16;
 using overtone::core::FfmpegDecoder;
 using overtone::core::FftInPlace;
 using overtone::core::FftPlan;
 using overtone::core::HzToMidi;
+using overtone::core::IsExecutableAvailable;
 using overtone::core::IsFfmpegAvailable;
 using overtone::core::Istft;
 using overtone::core::MidiToHz;
@@ -40,10 +43,13 @@ using overtone::core::MidiToNoteName;
 using overtone::core::MidiToOctave;
 using overtone::core::MidiToPitchClass;
 using overtone::core::ParseWavHeader;
+using overtone::core::ProcessOptions;
+using overtone::core::ProcessResult;
 using overtone::core::ReadAudio;
 using overtone::core::ReadWav;
 using overtone::core::ResampleAudio;
 using overtone::core::RingBufferFrameSource;
+using overtone::core::RunProcess;
 using overtone::core::Stft;
 using overtone::core::SynthNotes;
 using overtone::core::WavHeader;
@@ -426,6 +432,20 @@ OVT_TEST(audio_format_detection_magic_and_extension) {
   OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.opus") == AudioFormat::kOpus);
   OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.MP3") == AudioFormat::kMp3);
   OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.m4a") == AudioFormat::kM4a);
+  OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.webm") == AudioFormat::kUnknown);
+
+  const std::uint8_t webm_ebml[] = {0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81};
+  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(webm_ebml, sizeof(webm_ebml)) ==
+                  AudioFormat::kUnknown);
+  const auto spoof_wav =
+      (std::filesystem::temp_directory_path() / "ovt_test_ebml_spoof.wav")
+          .string();
+  {
+    std::ofstream out(spoof_wav, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(webm_ebml), sizeof(webm_ebml));
+  }
+  OVT_EXPECT_TRUE(DetectAudioFormat(spoof_wav) == AudioFormat::kUnknown);
+  std::filesystem::remove(spoof_wav);
 }
 
 OVT_TEST(audio_io_wav_and_ffmpeg_fallback) {
@@ -720,6 +740,191 @@ OVT_TEST(spectral_flux_detects_onset) {
     }
   }
   OVT_EXPECT_NEAR(spec.FrameToSec(peak_frame), 0.3, 0.06);
+}
+
+OVT_TEST(encode_wav_pcm16_empty_roundtrip_nonfinite_and_unaligned) {
+  auto bytes_to_string = [](const std::vector<std::uint8_t>& bytes) {
+    return std::string(reinterpret_cast<const char*>(bytes.data()),
+                       bytes.size());
+  };
+
+  // Empty buffer yields a valid 44-byte RIFF/WAVE header with data_size = 0.
+  AudioBuffer empty;
+  empty.sample_rate = 16000;
+  empty.channels = 2;
+  const std::vector<std::uint8_t> empty_bytes = EncodeWavPcm16(empty);
+  OVT_EXPECT_EQ(empty_bytes.size(), 44u);
+  OVT_EXPECT_EQ(std::memcmp(empty_bytes.data(), "RIFF", 4), 0);
+  OVT_EXPECT_EQ(std::memcmp(empty_bytes.data() + 8, "WAVE", 4), 0);
+  OVT_EXPECT_EQ(std::memcmp(empty_bytes.data() + 12, "fmt ", 4), 0);
+  OVT_EXPECT_EQ(std::memcmp(empty_bytes.data() + 36, "data", 4), 0);
+  const std::uint32_t empty_data_size =
+      static_cast<std::uint32_t>(empty_bytes[40]) |
+      (static_cast<std::uint32_t>(empty_bytes[41]) << 8) |
+      (static_cast<std::uint32_t>(empty_bytes[42]) << 16) |
+      (static_cast<std::uint32_t>(empty_bytes[43]) << 24);
+  OVT_EXPECT_EQ(empty_data_size, 0u);
+  {
+    const std::string s = bytes_to_string(empty_bytes);
+    std::istringstream iss(s, std::ios::binary);
+    WavStreamFrameSource src(iss, s.size());
+    OVT_EXPECT_EQ(src.sample_rate(), 16000);
+    OVT_EXPECT_EQ(src.channels(), 2);
+    OVT_EXPECT_EQ(src.total_frames(), 0u);
+    float dummy = 0.0f;
+    OVT_EXPECT_EQ(src.ReadFrames(&dummy, 8), 0u);
+  }
+
+  // Invalid buffer parameters throw.
+  AudioBuffer invalid;
+  invalid.sample_rate = 44100;
+  invalid.channels = 0;
+  OVT_EXPECT_TRUE(ExpectThrows([&]() { (void)EncodeWavPcm16(invalid); }));
+
+  // Stereo roundtrip via WavStreamFrameSource.
+  AudioBuffer stereo;
+  stereo.sample_rate = 24000;
+  stereo.channels = 2;
+  stereo.samples = {0.0f, 0.5f, -0.5f, 0.25f, -0.25f, 0.75f};
+  const std::vector<std::uint8_t> stereo_bytes = EncodeWavPcm16(stereo);
+  OVT_EXPECT_EQ(stereo_bytes.size(), 44u + stereo.samples.size() * 2u);
+  {
+    const std::string s = bytes_to_string(stereo_bytes);
+    std::istringstream iss(s, std::ios::binary);
+    WavStreamFrameSource src(iss, s.size());
+    OVT_EXPECT_EQ(src.sample_rate(), 24000);
+    OVT_EXPECT_EQ(src.channels(), 2);
+    OVT_EXPECT_EQ(src.total_frames(), 3u);
+    std::vector<float> got(stereo.samples.size(), 0.0f);
+    OVT_EXPECT_EQ(src.ReadFrames(got.data(), 3), 3u);
+    for (std::size_t i = 0; i < stereo.samples.size(); ++i) {
+      OVT_EXPECT_NEAR(got[i], stereo.samples[i], 1e-3);
+    }
+  }
+
+  // Mono roundtrip with non-finite values mapped to 0.0f.
+  AudioBuffer mono_nf;
+  mono_nf.sample_rate = 16000;
+  mono_nf.channels = 1;
+  mono_nf.samples = {0.5f, std::numeric_limits<float>::quiet_NaN(),
+                     std::numeric_limits<float>::infinity(),
+                     -std::numeric_limits<float>::infinity(), -0.5f};
+  const std::vector<std::uint8_t> mono_bytes = EncodeWavPcm16(mono_nf);
+  OVT_EXPECT_EQ(mono_bytes.size(), 44u + mono_nf.samples.size() * 2u);
+  {
+    const std::string s = bytes_to_string(mono_bytes);
+    std::istringstream iss(s, std::ios::binary);
+    WavStreamFrameSource src(iss, s.size());
+    std::vector<float> got(mono_nf.samples.size(), -1.0f);
+    OVT_EXPECT_EQ(src.ReadFrames(got.data(), mono_nf.samples.size()), 5u);
+    OVT_EXPECT_NEAR(got[0], 0.5, 1e-3);
+    OVT_EXPECT_NEAR(got[1], 0.0, 1e-6);
+    OVT_EXPECT_NEAR(got[2], 0.0, 1e-6);
+    OVT_EXPECT_NEAR(got[3], 0.0, 1e-6);
+    OVT_EXPECT_NEAR(got[4], -0.5, 1e-3);
+  }
+
+  // Trailing unaligned sample is truncated to whole frames.
+  AudioBuffer unaligned;
+  unaligned.sample_rate = 16000;
+  unaligned.channels = 2;
+  unaligned.samples = {0.25f, -0.25f, 0.5f, -0.5f, 0.9f};
+  const std::vector<std::uint8_t> unaligned_bytes = EncodeWavPcm16(unaligned);
+  OVT_EXPECT_EQ(unaligned_bytes.size(), 44u + 4u * 2u);
+  {
+    const std::string s = bytes_to_string(unaligned_bytes);
+    std::istringstream iss(s, std::ios::binary);
+    WavStreamFrameSource src(iss, s.size());
+    OVT_EXPECT_EQ(src.total_frames(), 2u);
+    std::vector<float> got(4, 0.0f);
+    OVT_EXPECT_EQ(src.ReadFrames(got.data(), 4), 2u);
+    OVT_EXPECT_NEAR(got[0], 0.25, 1e-3);
+    OVT_EXPECT_NEAR(got[1], -0.25, 1e-3);
+    OVT_EXPECT_NEAR(got[2], 0.5, 1e-3);
+    OVT_EXPECT_NEAR(got[3], -0.5, 1e-3);
+  }
+}
+
+OVT_TEST(run_process_missing_shim_capture_and_timeout) {
+  const std::string missing = "ovt_nonexistent_executable_9f8e7d";
+  OVT_EXPECT_TRUE(!IsExecutableAvailable(missing));
+  OVT_EXPECT_TRUE(!IsExecutableAvailable(""));
+  const ProcessResult miss_res = RunProcess(missing, {"--help"});
+  OVT_EXPECT_TRUE(!miss_res.spawned);
+  OVT_EXPECT_TRUE(!miss_res.timed_out);
+  OVT_EXPECT_EQ(miss_res.exit_code, -1);
+
+  const ProcessResult empty_res = RunProcess("", {});
+  OVT_EXPECT_TRUE(!empty_res.spawned);
+
+#if defined(_WIN32)
+  // Batch shims must be rejected to avoid implicit cmd.exe invocation.
+  const auto tmp_bat =
+      (std::filesystem::temp_directory_path() / "ovt_test_shim.bat").string();
+  {
+    std::ofstream out(tmp_bat);
+    out << "@echo off\r\necho blocked\r\n";
+  }
+  OVT_EXPECT_TRUE(!IsExecutableAvailable(tmp_bat));
+  const ProcessResult bat_res = RunProcess(tmp_bat, {});
+  OVT_EXPECT_TRUE(!bat_res.spawned);
+  std::filesystem::remove(tmp_bat);
+
+  OVT_EXPECT_TRUE(IsExecutableAvailable("cmd.exe"));
+  const ProcessResult echo_res = RunProcess("cmd.exe", {"/c", "echo", "ovt_ok"});
+  OVT_EXPECT_TRUE(echo_res.spawned);
+  OVT_EXPECT_TRUE(!echo_res.timed_out);
+  OVT_EXPECT_EQ(echo_res.exit_code, 0);
+  const std::string echo_out(
+      reinterpret_cast<const char*>(echo_res.stdout_bytes.data()),
+      echo_res.stdout_bytes.size());
+  OVT_EXPECT_TRUE(echo_out.find("ovt_ok") != std::string::npos);
+
+  ProcessOptions err_opts;
+  err_opts.max_stderr_bytes = 8u;
+  const ProcessResult err_res =
+      RunProcess("cmd.exe", {"/c", "echo 0123456789abcdef 1>&2"}, err_opts);
+  OVT_EXPECT_TRUE(err_res.spawned);
+  OVT_EXPECT_TRUE(err_res.stderr_text.size() <= 8u);
+
+  ProcessOptions out_cap_opts;
+  out_cap_opts.max_stdout_bytes = 4u;
+  const ProcessResult cap_res =
+      RunProcess("cmd.exe", {"/c", "echo", "0123456789abcdef"}, out_cap_opts);
+  OVT_EXPECT_TRUE(cap_res.spawned);
+  OVT_EXPECT_TRUE(cap_res.stdout_limit_exceeded);
+
+  if (IsExecutableAvailable("powershell.exe")) {
+    ProcessOptions to_opts;
+    to_opts.timeout_ms = 200;
+    to_opts.capture_stdout = true;
+    to_opts.capture_stderr = true;
+    const ProcessResult to_res = RunProcess(
+        "powershell.exe",
+        {"-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 5"},
+        to_opts);
+    OVT_EXPECT_TRUE(to_res.spawned);
+    OVT_EXPECT_TRUE(to_res.timed_out);
+    OVT_EXPECT_EQ(to_res.exit_code, -1);
+  }
+#else
+  if (IsExecutableAvailable("sh")) {
+    const ProcessResult echo_res = RunProcess("sh", {"-c", "echo ovt_ok"});
+    OVT_EXPECT_TRUE(echo_res.spawned);
+    OVT_EXPECT_TRUE(!echo_res.timed_out);
+    OVT_EXPECT_EQ(echo_res.exit_code, 0);
+    const std::string echo_out(
+        reinterpret_cast<const char*>(echo_res.stdout_bytes.data()),
+        echo_res.stdout_bytes.size());
+    OVT_EXPECT_TRUE(echo_out.find("ovt_ok") != std::string::npos);
+
+    ProcessOptions to_opts;
+    to_opts.timeout_ms = 150;
+    const ProcessResult to_res = RunProcess("sh", {"-c", "sleep 5"}, to_opts);
+    OVT_EXPECT_TRUE(to_res.spawned);
+    OVT_EXPECT_TRUE(to_res.timed_out);
+  }
+#endif
 }
 
 OVT_MAIN()

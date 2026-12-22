@@ -1,0 +1,7 @@
+torch>=2.3
+torchaudio>=2.3
+numpy>=1.26
+onnx>=1.16
+onnxruntime>=1.18
+soundfile>=0.12
+mido>=1.3

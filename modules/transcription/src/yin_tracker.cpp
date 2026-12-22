@@ -387,6 +387,12 @@ std::vector<overtone::core::NoteEvent> YinTranscriber::Transcribe(
   for (std::size_t i = 1; i < notes.size(); ++i) {
     if (notes[i - 1].end_sec > notes[i].start_sec) {
       notes[i - 1].end_sec = notes[i].start_sec;
+      auto& bends = notes[i - 1].pitch_bends;
+      bends.erase(std::remove_if(bends.begin(), bends.end(),
+                                 [&](const overtone::core::PitchBendPoint& pb) {
+                                   return pb.time_sec > notes[i - 1].end_sec;
+                                 }),
+                  bends.end());
     }
   }
   notes.erase(std::remove_if(notes.begin(), notes.end(),

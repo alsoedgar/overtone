@@ -1,0 +1,39 @@
+# Build artifacts
+build/
+build-*/
+cmake-build-*/
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.so
+*.dylib
+
+# Local git worktrees for feature branch isolation
+.worktrees/
+
+# Generated runtime artifacts (keep tests fixtures if committed)
+out/
+*.tmp
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Python cache
+__pycache__/
+*.pyc
+.venv/
+
+# Large model weights (never commit ONNX/PyTorch weights)
+*.onnx
+*.pt
+*.pth
+*.safetensors
+*.bin
+!tests/**/*.bin

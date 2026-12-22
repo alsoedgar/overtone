@@ -31,6 +31,8 @@ std::string EscapeXml(const std::string& input) {
   std::string out;
   out.reserve(input.size());
   for (char c : input) {
+    const auto u = static_cast<unsigned char>(c);
+    if ((u < 0x20u && u != 0x09u && u != 0x0Au && u != 0x0Du)) continue;
     switch (c) {
       case '&':
         out += "&amp;";
@@ -299,13 +301,17 @@ void EmitNoteSegments(std::ostringstream& out, const QuantizedNote& qn,
     EmitTypeMetadata(out, ds);
 
     const bool has_tab = include_tab && tab_match != nullptr && idx == 0;
-    if (seg_tie_stop || seg_tie_start || has_tab) {
+    const bool has_tuplet = ds.triplet;
+    if (seg_tie_stop || seg_tie_start || has_tab || has_tuplet) {
       out << "        <notations>\n";
       if (seg_tie_stop) {
         out << "          <tied type=\"stop\"/>\n";
       }
       if (seg_tie_start) {
         out << "          <tied type=\"start\"/>\n";
+      }
+      if (has_tuplet) {
+        out << "          <tuplet type=\"start\" bracket=\"yes\"/>\n";
       }
       if (has_tab) {
         out << "          <technical>\n"
@@ -348,6 +354,9 @@ void EmitAttributes(std::ostringstream& out, const QuantizedScore& score,
       << "        <clef>\n"
       << "          <sign>" << (use_bass_clef ? "F" : "G") << "</sign>\n"
       << "          <line>" << (use_bass_clef ? 4 : 2) << "</line>\n"
+      << (use_bass_clef || options.tuning.open_midi.empty()
+              ? ""
+              : "          <clef-octave-change>-1</clef-octave-change>\n")
       << "        </clef>\n";
 
   if (options.include_tab && !options.tuning.open_midi.empty()) {
@@ -398,12 +407,22 @@ std::string RenderMusicXml(const QuantizedScore& score,
   auto find_tab = [&](const QuantizedNote& qn) -> const overtone::core::TabNote* {
     const TabLookupKey key{qn.start_tick, qn.midi_pitch};
     const auto it = tab_map.find(key);
-    if (it == tab_map.end() || it->second.empty()) return nullptr;
-    std::size_t& idx = tab_cursor[key];
-    if (idx < it->second.size()) {
-      return it->second[idx++];
+    if (it != tab_map.end() && !it->second.empty()) {
+      std::size_t& idx = tab_cursor[key];
+      if (idx < it->second.size()) return it->second[idx++];
+      return it->second.back();
     }
-    return it->second.back();
+    // Fall back to octave-folded entries produced when pitches lie outside tuning.
+    for (int shift : {12, -12, 24, -24}) {
+      const TabLookupKey folded{qn.start_tick, qn.midi_pitch + shift};
+      const auto fit = tab_map.find(folded);
+      if (fit != tab_map.end() && !fit->second.empty()) {
+        std::size_t& idx = tab_cursor[folded];
+        if (idx < fit->second.size()) return fit->second[idx++];
+        return fit->second.back();
+      }
+    }
+    return nullptr;
   };
 
   std::ostringstream out;
@@ -478,7 +497,10 @@ std::string RenderMusicXml(const QuantizedScore& score,
       out << "      <direction placement=\"above\">\n"
           << "        <direction-type>\n"
           << "          <metronome>\n"
-          << "            <beat-unit>quarter</beat-unit>\n"
+          << "            <beat-unit>"
+          << ((beat_type == 8 && beats % 3 == 0 && beats >= 6) ? "eighth"
+                                                               : "quarter")
+          << "</beat-unit>\n"
           << "            <per-minute>" << tempo_str << "</per-minute>\n"
           << "          </metronome>\n"
           << "        </direction-type>\n"
@@ -574,7 +596,15 @@ std::string RenderMusicXml(const QuantizedScore& score,
               << "      </backup>\n";
           EmitNoteSegments(out, note_k, alt_voice++, false, use_flats,
                            options.include_tab, find_tab(group[k]), dur_table);
-          cursor = local_start + note_k.duration_ticks;
+          const int alt_end = local_start + note_k.duration_ticks;
+          if (alt_end < cursor) {
+            out << "      <forward>\n"
+                << "        <duration>" << (cursor - alt_end)
+                << "</duration>\n"
+                << "      </forward>\n";
+          } else if (alt_end > cursor) {
+            cursor = alt_end;
+          }
         }
       }
 

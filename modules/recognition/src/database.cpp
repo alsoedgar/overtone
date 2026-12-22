@@ -4,9 +4,11 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace overtone::recognition {
@@ -22,6 +24,9 @@ constexpr double kSingleBinBackgroundBaseline = 1.0;
 constexpr double kTieEpsilon = 1e-12;
 constexpr std::uint32_t kFnvOffsetBasis = 2166136261u;
 constexpr std::uint32_t kFnvPrime = 16777619u;
+constexpr std::uint32_t kMaxDbTracks = 1'000'000u;
+constexpr std::uint32_t kMaxDbTitleBytes = 65536u;
+constexpr std::uint64_t kMaxDbPostings = 100'000'000ULL;
 
 struct FnvWriter {
   std::ostream& out;
@@ -150,7 +155,7 @@ std::vector<MatchResult> FingerprintDatabase::MatchHashes(
 
   const int max_dt =
       std::min(config_.max_time_delta, static_cast<int>(kHashTimeDeltaMask));
-  std::vector<std::pair<std::uint32_t, std::int64_t>> seen_hits;
+  std::unordered_set<std::uint64_t> seen_hits;
 
   struct Probe {
     std::uint32_t hash = 0;
@@ -199,13 +204,13 @@ std::vector<MatchResult> FingerprintDatabase::MatchHashes(
         const std::int64_t delta =
             static_cast<std::int64_t>(posting.anchor_time_frame) - q_time;
         if (probe_count > 1) {
-          const auto hit_key = std::make_pair(posting.track_id, delta);
-          if (p > 0 &&
-              std::find(seen_hits.begin(), seen_hits.end(), hit_key) !=
-                  seen_hits.end()) {
+          const std::uint64_t hit_key =
+              (static_cast<std::uint64_t>(posting.track_id) << 32u) ^
+              static_cast<std::uint64_t>(static_cast<std::uint32_t>(delta));
+          if (p > 0 && seen_hits.find(hit_key) != seen_hits.end()) {
             continue;
           }
-          seen_hits.push_back(hit_key);
+          seen_hits.insert(hit_key);
         }
         weighted_hist[posting.track_id][delta] += vote_weight;
         raw_hist[posting.track_id][delta] += 1;
@@ -368,74 +373,97 @@ std::vector<MatchResult> FingerprintDatabase::MatchHashes(
 }
 
 void FingerprintDatabase::Save(const std::string& path) const {
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (!out) {
-    throw std::runtime_error("cannot open fingerprint database for writing: " +
-                             path);
+  const std::filesystem::path target_path(path);
+  const std::filesystem::path tmp_path(path + ".tmp");
+  {
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      throw std::runtime_error(
+          "cannot open fingerprint database for writing: " + path);
+    }
+
+    FnvWriter writer{out};
+    writer.WriteBytes(kDbMagic.data(), kDbMagic.size());
+    writer.WriteU32(kDbVersion);
+
+    writer.WriteI32(config_.target_sample_rate);
+    writer.WriteI32(config_.fft_size);
+    writer.WriteI32(config_.hop_size);
+    writer.WriteI32(config_.peak_time_radius);
+    writer.WriteI32(config_.peak_freq_radius);
+    writer.WriteF32(config_.min_magnitude_db);
+    writer.WriteI32(config_.max_peaks_per_frame);
+    writer.WriteI32(config_.fan_value);
+    writer.WriteI32(config_.min_time_delta);
+    writer.WriteI32(config_.max_time_delta);
+    writer.WriteI32(config_.max_freq_delta);
+    writer.WriteU32(config_.use_log_band_peaks ? 1u : 0u);
+    writer.WriteU32(config_.use_adaptive_threshold ? 1u : 0u);
+    writer.WriteU32(config_.query_dt_neighbors ? 1u : 0u);
+    writer.WriteI32(config_.match_time_tolerance);
+
+    writer.WriteU32(static_cast<std::uint32_t>(tracks_.size()));
+    for (const std::string& title : tracks_) {
+      if (title.size() > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::overflow_error("track title exceeds binary format limit");
+      }
+      writer.WriteU32(static_cast<std::uint32_t>(title.size()));
+      if (!title.empty()) {
+        writer.WriteBytes(title.data(), title.size());
+      }
+    }
+
+    std::vector<std::uint32_t> sorted_keys;
+    sorted_keys.reserve(index_.size());
+    for (const auto& [hash, postings] : index_) {
+      if (!postings.empty()) {
+        sorted_keys.push_back(hash);
+      }
+    }
+    std::sort(sorted_keys.begin(), sorted_keys.end());
+
+    writer.WriteU64(static_cast<std::uint64_t>(sorted_keys.size()));
+    writer.WriteU64(static_cast<std::uint64_t>(num_hashes_));
+
+    for (const std::uint32_t hash : sorted_keys) {
+      const std::vector<Posting>& postings = index_.at(hash);
+      if (postings.size() > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::overflow_error("posting list exceeds binary format limit");
+      }
+      writer.WriteU32(hash);
+      writer.WriteU32(static_cast<std::uint32_t>(postings.size()));
+      for (const Posting& posting : postings) {
+        writer.WriteU32(posting.track_id);
+        writer.WriteU32(posting.anchor_time_frame);
+      }
+    }
+
+    const std::uint32_t checksum = writer.checksum;
+    writer.WriteU32(checksum);
+    out.flush();
+    if (!out) {
+      throw std::runtime_error("failed to flush fingerprint database: " + path);
+    }
   }
 
-  FnvWriter writer{out};
-  writer.WriteBytes(kDbMagic.data(), kDbMagic.size());
-  writer.WriteU32(kDbVersion);
-
-  writer.WriteI32(config_.target_sample_rate);
-  writer.WriteI32(config_.fft_size);
-  writer.WriteI32(config_.hop_size);
-  writer.WriteI32(config_.peak_time_radius);
-  writer.WriteI32(config_.peak_freq_radius);
-  writer.WriteF32(config_.min_magnitude_db);
-  writer.WriteI32(config_.max_peaks_per_frame);
-  writer.WriteI32(config_.fan_value);
-  writer.WriteI32(config_.min_time_delta);
-  writer.WriteI32(config_.max_time_delta);
-  writer.WriteI32(config_.max_freq_delta);
-  writer.WriteU32(config_.use_log_band_peaks ? 1u : 0u);
-  writer.WriteU32(config_.use_adaptive_threshold ? 1u : 0u);
-  writer.WriteU32(config_.query_dt_neighbors ? 1u : 0u);
-  writer.WriteI32(config_.match_time_tolerance);
-
-  writer.WriteU32(static_cast<std::uint32_t>(tracks_.size()));
-  for (const std::string& title : tracks_) {
-    if (title.size() > std::numeric_limits<std::uint32_t>::max()) {
-      throw std::overflow_error("track title exceeds binary format limit");
-    }
-    writer.WriteU32(static_cast<std::uint32_t>(title.size()));
-    if (!title.empty()) {
-      writer.WriteBytes(title.data(), title.size());
+  std::error_code ec;
+  std::filesystem::rename(tmp_path, target_path, ec);
+  if (ec) {
+    std::filesystem::remove(target_path, ec);
+    ec.clear();
+    std::filesystem::rename(tmp_path, target_path, ec);
+    if (ec) {
+      std::error_code rm_ec;
+      std::filesystem::remove(tmp_path, rm_ec);
+      throw std::runtime_error("failed to replace fingerprint database: " +
+                               path);
     }
   }
-
-  std::vector<std::uint32_t> sorted_keys;
-  sorted_keys.reserve(index_.size());
-  for (const auto& [hash, postings] : index_) {
-    if (!postings.empty()) {
-      sorted_keys.push_back(hash);
-    }
-  }
-  std::sort(sorted_keys.begin(), sorted_keys.end());
-
-  writer.WriteU64(static_cast<std::uint64_t>(sorted_keys.size()));
-  writer.WriteU64(static_cast<std::uint64_t>(num_hashes_));
-
-  for (const std::uint32_t hash : sorted_keys) {
-    const std::vector<Posting>& postings = index_.at(hash);
-    if (postings.size() > std::numeric_limits<std::uint32_t>::max()) {
-      throw std::overflow_error("posting list exceeds binary format limit");
-    }
-    writer.WriteU32(hash);
-    writer.WriteU32(static_cast<std::uint32_t>(postings.size()));
-    for (const Posting& posting : postings) {
-      writer.WriteU32(posting.track_id);
-      writer.WriteU32(posting.anchor_time_frame);
-    }
-  }
-
-  const std::uint32_t checksum = writer.checksum;
-  writer.WriteU32(checksum);
 }
 
 void FingerprintDatabase::Load(const std::string& path) {
-  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  std::ifstream in(std::filesystem::path(path),
+                   std::ios::binary | std::ios::ate);
   if (!in) {
     throw std::runtime_error("cannot open fingerprint database for reading: " +
                              path);
@@ -494,7 +522,8 @@ void FingerprintDatabase::Load(const std::string& path) {
   ValidateFingerprintConfig(loaded_config);
 
   const std::uint32_t track_count = reader.ReadU32();
-  if (static_cast<std::uint64_t>(track_count) * 4u > reader.remaining) {
+  if (track_count > kMaxDbTracks ||
+      static_cast<std::uint64_t>(track_count) * 4u > reader.remaining) {
     throw std::runtime_error("corrupt track count in fingerprint database");
   }
 
@@ -502,7 +531,8 @@ void FingerprintDatabase::Load(const std::string& path) {
   loaded_tracks.reserve(track_count);
   for (std::uint32_t i = 0; i < track_count; ++i) {
     const std::uint32_t title_len = reader.ReadU32();
-    if (static_cast<std::uint64_t>(title_len) > reader.remaining) {
+    if (title_len > kMaxDbTitleBytes ||
+        static_cast<std::uint64_t>(title_len) > reader.remaining) {
       throw std::runtime_error("corrupt title length in fingerprint database");
     }
     std::string title(title_len, '\0');
@@ -514,7 +544,8 @@ void FingerprintDatabase::Load(const std::string& path) {
 
   const std::uint64_t bucket_count = reader.ReadU64();
   const std::uint64_t expected_postings = reader.ReadU64();
-  if (bucket_count > reader.remaining / 8u ||
+  if (bucket_count > kMaxDbPostings || expected_postings > kMaxDbPostings ||
+      bucket_count > reader.remaining / 8u ||
       expected_postings > reader.remaining / 8u) {
     throw std::runtime_error("corrupt index counts in fingerprint database");
   }

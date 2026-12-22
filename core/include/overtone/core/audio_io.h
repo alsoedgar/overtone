@@ -17,6 +17,7 @@ enum class AudioFormat {
   kOpus,
   kMp3,
   kM4a,
+  kWebm,
 };
 
 const char* AudioFormatName(AudioFormat format);

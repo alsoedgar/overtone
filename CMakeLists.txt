@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(overtone VERSION 0.1.0 LANGUAGES CXX)
+project(overtone VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(OVERTONE_BUILD_TESTS "Build unit and integration tests" ON)
 option(OVERTONE_BUILD_WEB "Build optional loopback HTTP/SSE browser UI" ON)
+option(OVERTONE_USE_MINIAUDIO "Enable optional native microphone and WASAPI loopback capture via miniaudio" OFF)
 option(OVERTONE_USE_ONNXRUNTIME "Enable optional ONNX Runtime hooks for separation/transcription" OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -40,8 +41,11 @@ endif()
 add_subdirectory(core)
 
 # Auto-discover independently developed feature modules (conflict-free merges).
-foreach(STAGE spectral ml recognition separation transcription notation unet_separator cnn_transcriber analysis terminal_viz web_ui)
+foreach(STAGE spectral ml recognition separation transcription notation unet_separator cnn_transcriber analysis terminal_viz audio_capture web_ui)
     if(STAGE STREQUAL "web_ui" AND NOT OVERTONE_BUILD_WEB)
+        continue()
+    endif()
+    if(STAGE STREQUAL "audio_capture" AND NOT OVERTONE_USE_MINIAUDIO)
         continue()
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/modules/${STAGE}/CMakeLists.txt")

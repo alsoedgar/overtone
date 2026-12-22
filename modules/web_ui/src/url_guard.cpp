@@ -187,11 +187,19 @@ bool ExtractSpotifyResource(std::string_view path, std::string* out_type,
   if (clean.empty() || clean.front() != '/') return false;
   clean.remove_prefix(1);
 
-  // Skip optional lowercase locale prefix: intl-xx/
-  if (clean.size() > 8 && clean.substr(0, 5) == "intl-" &&
-      clean[5] >= 'a' && clean[5] <= 'z' && clean[6] >= 'a' &&
-      clean[6] <= 'z' && clean[7] == '/') {
-    clean.remove_prefix(8);
+  // Skip optional locale prefix: intl-xx/ or intl-xx-yy/
+  if (clean.size() > 8 && StartsWithAsciiInsensitive(clean, "intl-")) {
+    const std::size_t slash = clean.find('/');
+    if (slash != std::string_view::npos && slash >= 7 && slash <= 16) {
+      bool valid_locale = true;
+      for (std::size_t i = 5; i < slash; ++i) {
+        if (!IsAsciiAlpha(clean[i]) && clean[i] != '-') {
+          valid_locale = false;
+          break;
+        }
+      }
+      if (valid_locale) clean.remove_prefix(slash + 1);
+    }
   }
 
   const std::size_t slash = clean.find('/');
@@ -247,7 +255,11 @@ ClassifiedInput ClassifySongInput(std::string_view raw_input) {
   if (!has_scheme_sep) {
     for (std::string_view blocked : kBlockedSchemePrefixes) {
       if (StartsWithAsciiInsensitive(trimmed, blocked)) {
-        return Unsupported("Unsupported URL scheme");
+        const std::string_view after = trimmed.substr(blocked.size());
+        // Allow plain search queries like "data: test" while blocking URI form.
+        if (after.empty() || after.front() != ' ') {
+          return Unsupported("Unsupported URL scheme");
+        }
       }
     }
     ClassifiedInput result;
@@ -398,15 +410,13 @@ std::string SanitizeDisplayTitle(std::string_view raw_name,
   std::string_view name = ExtractBasename(raw_name);
   const std::size_t dot = name.rfind('.');
   if (dot != std::string_view::npos && dot > 0) {
-    const std::string_view ext = name.substr(dot + 1);
-    bool alnum_ext = !ext.empty() && ext.size() <= 8u;
-    for (char c : ext) {
-      if (!IsAsciiAlnum(c)) {
-        alnum_ext = false;
+    const std::string ext = AsciiLower(name.substr(dot));
+    for (std::string_view allowed : kAllowedAudioExtensions) {
+      if (ext == allowed) {
+        name = name.substr(0, dot);
         break;
       }
     }
-    if (alnum_ext) name = name.substr(0, dot);
   }
 
   std::string clean;

@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#141415" />
+    <title>Overtone Studio</title>
+  </head>
+  <body>
+    <a class="skip-link" href="#scoreDesk">Skip to score</a>
+    <header class="topbar">
+      <div class="brand">
+        <h1 class="wordmark" translate="no">Overtone</h1>
+        <span id="trackTitle" class="track-name mono">Loading…</span>
+      </div>
+      <dl class="readouts mono" aria-label="Track metrics">
+        <div><dt>Tempo</dt><dd id="bpm">--</dd></div>
+        <div><dt>Key</dt><dd id="keyName">--</dd></div>
+        <div><dt>Chord</dt><dd id="chordName">--</dd></div>
+        <div><dt>A4</dt><dd id="refA4">440.0</dd></div>
+      </dl>
+      <div class="pipe-controls">
+        <label class="sr-only" for="selInstrument">Instrument tuning</label>
+        <select id="selInstrument" name="instrument">
+          <option value="guitar">Guitar standard</option>
+          <option value="dropd">Guitar drop D</option>
+          <option value="bass">Bass 4-string</option>
+          <option value="ukulele">Ukulele</option>
+        </select>
+        <label class="sr-only" for="selSeparator">Stem separator</label>
+        <select id="selSeparator" name="separator">
+          <option value="hpss">HPSS</option>
+          <option value="unet">U-Net</option>
+        </select>
+        <label class="sr-only" for="selTranscriber">Note transcriber</label>
+        <select id="selTranscriber" name="transcriber">
+          <option value="poly">Polyphonic</option>
+          <option value="yin">YIN</option>
+          <option value="cnn">CQT CNN</option>
+        </select>
+        <button id="btnReanalyze" class="btn-primary" type="button">Analyze</button>
+      </div>
+    </header>
+
+    <section class="toolbar" aria-label="Audio input">
+      <input id="fileInput" type="file" class="sr-only" accept=".wav,.mp3,.flac,.ogg,.opus,.m4a,.webm" />
+      <div class="toolbar-group">
+        <button id="btnUpload" type="button">Load audio</button>
+        <button id="btnRecord" type="button">Record clip</button>
+        <span id="recTimer" class="rec-timer mono hidden" aria-live="polite">00:00.0</span>
+        <button id="btnMic" type="button">Live mic</button>
+        <button id="btnTabAudio" type="button">Tab audio</button>
+      </div>
+      <form id="urlForm" class="url-form" autocomplete="off">
+        <label class="sr-only" for="urlInput">Song URL or search query</label>
+        <input id="urlInput" name="query" type="text" spellcheck="false" placeholder="YouTube or Spotify link, or song title…" />
+        <label class="check-label">
+          <input id="chkRights" type="checkbox" />
+          <span>Rights confirmed</span>
+        </label>
+        <button id="btnUrlGo" type="submit">Import</button>
+      </form>
+      <div id="statusNotice" class="notice hidden" role="status" aria-live="polite">
+        <span id="noticeText"></span>
+        <span id="noticeActions" class="notice-actions"></span>
+        <button id="noticeDismiss" type="button" aria-label="Dismiss message">Dismiss</button>
+      </div>
+    </section>
+
+    <main class="workspace">
+      <audio id="audioEl" preload="metadata" class="hidden"></audio>
+
+      <section class="transport" aria-label="Playback transport">
+        <div class="transport-controls">
+          <button id="btnPlay" class="btn-primary btn-play" type="button">Play</button>
+          <button id="btnRestart" type="button">Restart</button>
+          <label class="sr-only" for="selSpeed">Playback speed</label>
+          <select id="selSpeed" name="speed">
+            <option value="0.5">0.5×</option>
+            <option value="0.75">0.75×</option>
+            <option value="1" selected>1.0×</option>
+            <option value="1.25">1.25×</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2.0×</option>
+          </select>
+          <div class="segmented" id="stemSwitcher" role="group" aria-label="Stem audition">
+            <button data-stem="mix" class="is-active" type="button">Mix</button>
+            <button data-stem="vocals" type="button">Vocals</button>
+            <button data-stem="bass" type="button">Bass</button>
+            <button data-stem="drums" type="button">Drums</button>
+            <button data-stem="other" type="button">Other</button>
+          </div>
+          <div class="loop-controls" role="group" aria-label="A-B loop">
+            <button id="btnLoopA" type="button">Set A</button>
+            <button id="btnLoopB" type="button">Set B</button>
+            <button id="btnLoopToggle" type="button">Loop</button>
+            <button id="btnLoopClear" type="button">Clear</button>
+            <span id="loopInfo" class="mono muted loop-info"></span>
+          </div>
+        </div>
+        <div class="scrubber-row mono">
+          <span id="timeCur">00:00.0</span>
+          <div class="scrub-wrap">
+            <div class="scrub-track" aria-hidden="true">
+              <div id="loopBand" class="loop-band hidden"></div>
+            </div>
+            <label class="sr-only" for="scrubber">Playback position</label>
+            <input id="scrubber" type="range" min="0" max="1000" value="0" />
+          </div>
+          <span id="timeTot">00:00.0</span>
+          <span id="lvlDb" class="db-readout">-96.0 dB</span>
+        </div>
+      </section>
+
+      <div class="analysis-grid">
+        <section class="panel spectrum-panel" aria-label="Spectrum and waveform">
+          <div class="panel-head">
+            <h2>Spectrum</h2>
+            <span id="modeBadge" class="meta mono">Track</span>
+          </div>
+          <canvas id="waterfall" width="760" height="200" aria-label="Spectrum waterfall"></canvas>
+          <div class="panel-head sub-head">
+            <h2>Waveform</h2>
+            <span id="flatBadge" class="meta mono">0.00</span>
+          </div>
+          <canvas id="waveform" width="760" height="84" aria-label="Waveform oscilloscope"></canvas>
+        </section>
+
+        <section class="panel side-panel" aria-label="Stem energy and detected frequencies">
+          <div class="panel-head">
+            <h2>Stem split</h2>
+            <span id="hpnText" class="meta mono">H 0% · P 0% · N 0%</span>
+          </div>
+          <div class="hpn-track" aria-hidden="true">
+            <div id="hpnH" class="hpn-seg hpn-h"></div>
+            <div id="hpnP" class="hpn-seg hpn-p"></div>
+            <div id="hpnN" class="hpn-seg hpn-n"></div>
+          </div>
+          <div id="stemsList" class="stems-list"></div>
+
+          <div class="panel-head sub-head">
+            <h2>Frequencies</h2>
+            <span class="meta mono">Hz · Cents · dBFS</span>
+          </div>
+          <table class="freq-table">
+            <thead>
+              <tr><th>Hz</th><th>Note</th><th>Cents</th><th class="num">dBFS</th></tr>
+            </thead>
+            <tbody id="freqRows" class="mono"></tbody>
+          </table>
+          <div id="activeNotes" class="active-notes mono" aria-live="off"></div>
+        </section>
+      </div>
+
+      <section class="score-desk" id="scoreDesk" aria-label="Sheet music and tablature">
+        <div class="score-head">
+          <div class="score-title-wrap">
+            <h2 id="scoreTitle">Score and tab</h2>
+            <span id="saveBadge" class="save-badge hidden" role="status" aria-live="polite"></span>
+          </div>
+          <div class="score-actions">
+            <div class="segmented" id="viewSwitcher" role="group" aria-label="Notation view">
+              <button data-view="both" class="is-active" type="button">Both</button>
+              <button data-view="sheet" type="button">Sheet</button>
+              <button data-view="tab" type="button">Tab</button>
+              <button data-view="hidden" type="button">Hide</button>
+            </div>
+            <a class="btn-link" href="/api/score.musicxml" download="overtone_score.musicxml">MusicXML</a>
+            <a class="btn-link" href="/api/score.mid" download="overtone_score.mid">MIDI</a>
+          </div>
+        </div>
+
+        <div class="editor-bar" id="editorBar">
+          <span id="selInfo" class="sel-info mono">Select a note</span>
+          <div class="ed-group" role="group" aria-label="Pitch adjustment">
+            <button id="edOctDown" type="button" disabled>-12</button>
+            <button id="edSemiDown" type="button" disabled>-1</button>
+            <button id="edSemiUp" type="button" disabled>+1</button>
+            <button id="edOctUp" type="button" disabled>+12</button>
+          </div>
+          <div class="ed-group" role="group" aria-label="String and fret">
+            <button id="edStrUp" type="button" disabled>Str up</button>
+            <button id="edStrDown" type="button" disabled>Str down</button>
+            <label class="inline-label" for="edFret">Fret</label>
+            <input id="edFret" class="fret-input mono" type="number" min="0" max="24" value="0" disabled />
+          </div>
+          <div class="ed-group" role="group" aria-label="Timing">
+            <button id="edStartMinus" type="button" disabled>Start -</button>
+            <button id="edStartPlus" type="button" disabled>Start +</button>
+            <button id="edDurMinus" type="button" disabled>Dur -</button>
+            <button id="edDurPlus" type="button" disabled>Dur +</button>
+          </div>
+          <div class="ed-group">
+            <button id="edAdd" type="button">Add note</button>
+            <button id="edDel" class="btn-danger" type="button" disabled>Delete</button>
+            <button id="edUndo" type="button" disabled>Undo</button>
+            <button id="edRedo" type="button" disabled>Redo</button>
+          </div>
+          <div class="ed-group">
+            <button id="edAutoFret" type="button">Auto-fret</button>
+            <button id="edApplySave" class="btn-primary" type="button">Save</button>
+            <button id="edPlayEdited" type="button">Play edited</button>
+          </div>
+        </div>
+
+        <div id="scoreWrap" class="score-wrap">
+          <div id="vexScore" class="vex-score" tabindex="0" aria-label="Interactive engraved score and guitar tablature"></div>
+          <div id="scorePlayhead" class="score-playhead" aria-hidden="true"></div>
+        </div>
+
+        <p class="kbd-hint mono">
+          <kbd>Space</kbd> Play/pause
+          <kbd>&larr;</kbd><kbd>&rarr;</kbd> Step notes
+          <kbd>&uarr;</kbd><kbd>&darr;</kbd> Pitch &plusmn;1
+          <kbd>Del</kbd> Delete
+          <kbd>Ctrl+Z</kbd> Undo
+          <kbd>[</kbd><kbd>]</kbd> Loop A/B
+        </p>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>Local loopback studio. Drop WAV, MP3, FLAC, OGG, Opus, M4A, or WebM up to 64&nbsp;MB.</span>
+      <span id="statusFoot" class="mono"></span>
+    </footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

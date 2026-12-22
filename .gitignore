@@ -30,6 +30,10 @@ __pycache__/
 *.pyc
 .venv/
 
+# Web UI build artifacts
+web/node_modules/
+web/dist/
+
 # Large model weights (never commit ONNX/PyTorch weights)
 *.onnx
 *.pt

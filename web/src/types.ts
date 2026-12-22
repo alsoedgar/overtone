@@ -1,0 +1,100 @@
+export interface TabNote {
+  string_number: number;
+  fret: number;
+  midi_pitch: number;
+  tick: number;
+  duration_ticks: number;
+  velocity: number;
+}
+
+export interface KeyInfo {
+  root_pitch_class?: number;
+  is_minor?: boolean;
+  fifths?: number;
+  name?: string;
+}
+
+export interface ChordInfo {
+  symbol: string;
+  start_sec?: number;
+  end_sec?: number;
+  tick?: number;
+}
+
+export interface ScoreData {
+  title: string;
+  tempo_bpm: number;
+  divisions: number;
+  beats_per_measure: number;
+  beat_type: number;
+  total_ticks: number;
+  duration_sec: number;
+  tuning_name: string;
+  open_midi: number[];
+  max_fret: number;
+  beats_sec: number[];
+  key: KeyInfo | null;
+  chords: ChordInfo[];
+  tab_notes: TabNote[];
+}
+
+export interface StemMetric {
+  name: string;
+  energy_ratio: number;
+  db_fs: number;
+  spectrum_db: number[];
+}
+
+export interface DominantFreq {
+  freq_hz: number;
+  note_name: string;
+  nearest_midi: number;
+  cents_error: number;
+  db_fs: number;
+}
+
+export interface ActiveNote {
+  midi_pitch: number;
+  note_name: string;
+  freq_hz: number;
+  is_active_now: boolean;
+}
+
+export interface AnalysisSnapshot {
+  track_title?: string;
+  time_sec?: number;
+  total_duration_sec?: number;
+  tempo_bpm?: number;
+  reference_a4_hz?: number;
+  db_fs?: number;
+  key?: KeyInfo;
+  chord?: ChordInfo;
+  waveform_peaks?: number[];
+  spectrum?: { fft_db: number[] };
+  decomposition?: {
+    harmonic_ratio: number;
+    percussive_ratio: number;
+    noise_ratio: number;
+    spectral_flatness: number;
+    stems: StemMetric[];
+  };
+  dominant_freqs?: DominantFreq[];
+  active_notes?: ActiveNote[];
+}
+
+export interface ServerStatus {
+  session_rev: number;
+  track_title: string;
+  duration_sec: number;
+  sample_rate: number;
+  bpm: number;
+  instrument: string;
+  separator: string;
+  transcriber: string;
+  stems?: string[];
+  ffmpeg_available?: boolean;
+  ytdlp_allowed?: boolean;
+  ytdlp_available?: boolean;
+}
+
+export type ScoreViewMode = 'both' | 'sheet' | 'tab' | 'hidden';

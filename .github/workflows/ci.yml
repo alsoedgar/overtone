@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev/overtone]
+  pull_request:
+    branches: [main, dev/overtone]
+
+jobs:
+  cpp-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++
+      - name: Configure
+        run: cmake --preset linux-release
+      - name: Build
+        run: cmake --build --preset linux-release -j 4
+      - name: Test
+        run: ctest --preset linux-release
+      - name: Configure without web UI
+        run: cmake -S . -B build-noweb -G Ninja -DCMAKE_BUILD_TYPE=Release -DOVERTONE_BUILD_WEB=OFF
+      - name: Build without web UI
+        run: cmake --build build-noweb -j 4
+
+  cpp-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+      - name: Configure, build, and test
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOVERTONE_BUILD_WEB=ON -DOVERTONE_BUILD_TESTS=ON
+          cmake --build build -j 4
+          ctest --test-dir build --output-on-failure
+
+  web-ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+        if: hashFiles('web/package-lock.json') == ''
+      - name: Clean install dependencies
+        run: npm ci --no-audit --no-fund
+        if: hashFiles('web/package-lock.json') != ''
+      - name: Typecheck and build
+        run: npx tsc --noEmit && npm run build
+
+  style:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install lint tools
+        run: pip install cpplint clang-format
+      - name: Run cpplint
+        run: cpplint --recursive --quiet core modules cli

@@ -159,13 +159,21 @@ std::vector<overtone::core::TabNote> OverlayExplicitTabs(
 
   for (const auto& exp : explicit_tabs) {
     const auto key = std::make_pair(exp.tick, exp.midi_pitch);
-    const auto it = by_key.find(key);
+    auto it = by_key.find(key);
+    if (it == by_key.end()) {
+      for (int dt : {-1, 1}) {
+        if (exp.tick + dt < 0) continue;
+        it = by_key.find(std::make_pair(exp.tick + dt, exp.midi_pitch));
+        if (it != by_key.end()) break;
+      }
+    }
     if (it == by_key.end()) continue;
-    std::size_t& idx_pos = cursor[key];
+    std::size_t& idx_pos = cursor[it->first];
     if (idx_pos >= it->second.size()) continue;
     const std::size_t solved_idx = it->second[idx_pos++];
     has_pending[solved_idx] = true;
     pending_note[solved_idx] = exp;
+    pending_note[solved_idx].tick = solved[solved_idx].tick;
   }
 
   // Revert any override colliding on (tick, string_number) until a fixed point.
@@ -331,10 +339,11 @@ float ComputeFlatness(const std::vector<float>& mag) {
   double log_sum = 0.0;
   double arith_sum = 0.0;
   std::size_t count = 0;
+  // Use linear magnitude to stay consistent with HpssSeparator diagnostics.
   for (std::size_t i = 1; i < mag.size(); ++i) {
-    const double p = static_cast<double>(mag[i]) * static_cast<double>(mag[i]);
-    log_sum += std::log(std::max(p, static_cast<double>(kMinFlatnessFloor)));
-    arith_sum += p;
+    const double m = static_cast<double>(mag[i]);
+    log_sum += std::log(std::max(m, static_cast<double>(kMinFlatnessFloor)));
+    arith_sum += m;
     ++count;
   }
   if (count == 0 || arith_sum <= static_cast<double>(kMinFlatnessFloor)) {
@@ -346,9 +355,10 @@ float ComputeFlatness(const std::vector<float>& mag) {
 }
 
 void ComputeWindowFftMag(const std::vector<float>& win_samples,
-                         const std::vector<float>& hann, int fft_size,
+                         const std::vector<float>& hann,
+                         const overtone::core::FftPlan& plan,
                          std::vector<float>& out_mag) {
-  const std::size_t n = static_cast<std::size_t>(fft_size);
+  const std::size_t n = plan.size();
   std::vector<float> windowed(n, 0.0f);
   const std::size_t copy_n = std::min(win_samples.size(), n);
   for (std::size_t i = 0; i < copy_n; ++i) {
@@ -356,7 +366,6 @@ void ComputeWindowFftMag(const std::vector<float>& win_samples,
   }
 
   std::vector<std::complex<float>> bins(n / 2 + 1);
-  overtone::core::FftPlan plan(n);
   plan.ExecuteReal(windowed.data(), bins.data());
 
   const float norm = 2.0f / static_cast<float>(std::max<std::size_t>(1, copy_n));
@@ -393,10 +402,15 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
   if (config_.waveform_points < 16) config_.waveform_points = 16;
   if (config_.window_sec <= 0.02) config_.window_sec = 0.25;
 
+  for (float& s : mix_.samples) {
+    if (!std::isfinite(s)) s = 0.0f;
+  }
   duration_sec_ = mix_.duration_sec();
   mix_mono_ = EnsureMono(mix_);
   window_hann_ = overtone::core::MakeWindow(
       config_.fft_size, overtone::core::WindowType::kHann, true);
+  fft_plan_ = std::make_shared<overtone::core::FftPlan>(
+      static_cast<std::size_t>(config_.fft_size));
 
   if (!mix_mono_.empty() && mix_mono_.sample_rate > 0) {
     if (config_.auto_tuning_offset) {
@@ -431,25 +445,24 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     const bool other_usable =
         stems_mono_.other.Rms() >= kMinStemRmsRatio * mix_rms;
 
-    std::vector<overtone::core::NoteEvent> other_notes;
-    if (other_usable) {
-      other_notes = transcriber->Transcribe(stems_.other, config_.instrument);
+    // Transcribe only the active target stem first, falling back lazily.
+    if (config_.instrument == "bass") {
+      target_notes_ =
+          overtone::transcription::YinTranscriber().Transcribe(stems_.bass,
+                                                               "bass");
     }
-    const auto vocal_notes = transcriber->Transcribe(stems_.vocals, "vocals");
-    const auto bass_notes =
-        overtone::transcription::YinTranscriber().Transcribe(stems_.bass,
-                                                             "bass");
-
-    if (config_.instrument == "bass" && !bass_notes.empty()) {
-      target_notes_ = bass_notes;
-    } else if (other_usable && !other_notes.empty()) {
-      target_notes_ = other_notes;
-    } else if (!vocal_notes.empty()) {
-      target_notes_ = vocal_notes;
-      fallback_note_ = "vocals";
-    } else {
-      target_notes_ = transcriber->Transcribe(mix_, config_.instrument);
-      fallback_note_ = "mix";
+    if (target_notes_.empty() && other_usable) {
+      target_notes_ = transcriber->Transcribe(stems_.other, config_.instrument);
+    }
+    if (target_notes_.empty()) {
+      const auto vocal_notes = transcriber->Transcribe(stems_.vocals, "vocals");
+      if (!vocal_notes.empty()) {
+        target_notes_ = vocal_notes;
+        fallback_note_ = "vocals";
+      } else {
+        target_notes_ = transcriber->Transcribe(mix_, config_.instrument);
+        fallback_note_ = "mix";
+      }
     }
 
     RebuildNotation(nullptr, /*resolve_tab=*/true, /*audio_fallback=*/true);
@@ -669,7 +682,7 @@ AnalysisSnapshot LiveAnalyzer::AnalyzeFrame(double cursor_sec,
   snap.waveform_peaks = DownsampleWaveform(win_mix, config_.waveform_points);
 
   std::vector<float> mag_mix;
-  ComputeWindowFftMag(win_mix, window_hann_, config_.fft_size, mag_mix);
+  ComputeWindowFftMag(win_mix, window_hann_, *fft_plan_, mag_mix);
 
   snap.spectrum.sample_rate = mix_mono_.sample_rate > 0 ? mix_mono_.sample_rate : 16000;
   snap.spectrum.fft_size = config_.fft_size;
@@ -702,7 +715,7 @@ AnalysisSnapshot LiveAnalyzer::AnalyzeFrame(double cursor_sec,
     SliceWindow(*stem_list[i].second, snap.time_sec, fft_n, win_stem);
     ComputeRmsAndPeak(win_stem, &sm.rms, &sm.peak);
     sm.db_fs = LinearToDbFs(sm.rms);
-    ComputeWindowFftMag(win_stem, window_hann_, config_.fft_size, mag_stem);
+    ComputeWindowFftMag(win_stem, window_hann_, *fft_plan_, mag_stem);
     sm.spectrum_db = ComputeLogBandSpectrumDb(
         mag_stem, snap.spectrum.sample_rate, config_.fft_size,
         snap.spectrum.min_hz, snap.spectrum.max_hz, config_.stem_bands, nullptr);

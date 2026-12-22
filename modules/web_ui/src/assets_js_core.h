@@ -351,7 +351,7 @@ function applySnapshot(s){
       const pct=Math.round((st.energy_ratio||0)*100);
       const pctEl=$('stPct-'+st.name), barEl=$('stBar-'+st.name), cv=$('stSpec-'+st.name);
       if(pctEl) pctEl.textContent=pct+'%';
-      if(barEl) barEl.style.width=clamp(((st.db_fs+60)/60)*100,0,100)+'%';
+      if(barEl) barEl.style.width=clamp(pct,0,100)+'%';
       if(cv) drawMiniSpec(cv,st.spectrum_db,STEM_COLORS[st.name]||'#e5a93c');
     }
   }
@@ -399,6 +399,12 @@ function applySnapshot(s){
   $('statusFoot').textContent='rev '+S.sessionRev+' · '+S.sampleRate+' Hz';
   if(revChanged){
     S.snapCache.clear();
+    for(const name of STEM_LIST){
+      const pctEl=$('stPct-'+name), barEl=$('stBar-'+name), cv=$('stSpec-'+name);
+      if(pctEl) pctEl.textContent='0%';
+      if(barEl) barEl.style.width='0%';
+      if(cv) drawMiniSpec(cv,[],STEM_COLORS[name]||'#e5a93c');
+    }
     loadSessionAudio(S.sessionRev,false);
     fetchScore();
     fetchSnapshot(0,true);
@@ -419,7 +425,7 @@ async function fetchStatus(){
 async function runReanalyze(){
   const btn=$('btnReanalyze');
   btn.disabled=true;
-  setNotice('Re-analyzing track with '+$('selInstrument').value+' / '+$('selSeparator').value+' / '+$('selTranscriber').value+'...','info');
+  setNotice('Re-analyzing track with '+$('selInstrument').value+' / '+$('selSeparator').value+' / '+$('selTranscriber').value+'\u2026','info');
   try{
     const res=await apiFetch('/api/reanalyze',{
       method:'POST',

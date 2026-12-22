@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 
 namespace overtone::core {
@@ -112,9 +113,9 @@ std::size_t AudioRingBuffer::Discard(std::size_t max_frames) {
 }
 
 void AudioRingBuffer::Reset() {
-  write_pos_.store(0, std::memory_order_relaxed);
-  read_pos_.store(0, std::memory_order_relaxed);
-  dropped_frames_.store(0, std::memory_order_relaxed);
+  write_pos_.store(0, std::memory_order_release);
+  read_pos_.store(0, std::memory_order_release);
+  dropped_frames_.store(0, std::memory_order_release);
 }
 
 BufferFrameSource::BufferFrameSource(const AudioBuffer& buffer)
@@ -137,17 +138,21 @@ std::size_t BufferFrameSource::ReadFrames(float* out_interleaved,
 }
 
 WavStreamFrameSource::WavStreamFrameSource(const std::string& path)
-    : owned_stream_(std::make_unique<std::ifstream>(path, std::ios::binary)) {
+    : owned_stream_(std::make_unique<std::ifstream>(std::filesystem::path(path),
+                                                    std::ios::binary)) {
   if (!owned_stream_ || !(*owned_stream_)) {
     throw std::runtime_error("Failed to open WAV stream file: " + path);
   }
   owned_stream_->seekg(0, std::ios::end);
   const std::streampos end_pos = owned_stream_->tellg();
-  if (end_pos < 0) {
-    throw std::runtime_error("Failed to determine WAV stream size: " + path);
+  std::uint64_t size = 0;
+  if (end_pos >= 0) {
+    size = static_cast<std::uint64_t>(end_pos);
+    owned_stream_->seekg(0, std::ios::beg);
+  } else {
+    owned_stream_->clear();
   }
-  owned_stream_->seekg(0, std::ios::beg);
-  InitFromStream(*owned_stream_, static_cast<std::uint64_t>(end_pos));
+  InitFromStream(*owned_stream_, size);
 }
 
 WavStreamFrameSource::WavStreamFrameSource(std::istream& stream,
@@ -219,7 +224,9 @@ std::size_t WavStreamFrameSource::ReadFrames(float* out_interleaved,
       frames_read += got_frames;
     }
     if (got_bytes < request_bytes) {
-      eof_ = true;
+      if (stream_->eof() || stream_->bad()) {
+        eof_ = true;
+      }
       break;
     }
   }

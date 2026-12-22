@@ -88,8 +88,29 @@ std::string RenderAsciiTab(const std::vector<overtone::core::TabNote>& tab_notes
 
     auto& row = grid[static_cast<std::size_t>(m_idx)]
                     [static_cast<std::size_t>(s_idx)];
+    const int len = static_cast<int>(fret_str.size());
+    int placed = -1;
+    for (int d = 0; d < measure_width && placed < 0; ++d) {
+      for (int sign : {1, -1}) {
+        if (d == 0 && sign == -1) continue;
+        const int cand = col + sign * d;
+        if (cand < 0 || cand + len > measure_width) continue;
+        bool free_slot = true;
+        for (int k = 0; k < len; ++k) {
+          if (row[static_cast<std::size_t>(cand + k)] != '-') {
+            free_slot = false;
+            break;
+          }
+        }
+        if (free_slot) {
+          placed = cand;
+          break;
+        }
+      }
+    }
+    if (placed < 0) placed = col;
     for (std::size_t k = 0; k < fret_str.size(); ++k) {
-      row[static_cast<std::size_t>(col) + k] = fret_str[k];
+      row[static_cast<std::size_t>(placed) + k] = fret_str[k];
     }
   }
 

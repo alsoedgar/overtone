@@ -92,10 +92,22 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
         continue;
       }
 
-      while (t_end < limit &&
-             out.note[static_cast<std::size_t>(t_end) * num_pitches +
-                      static_cast<std::size_t>(p)] >= config.frame_threshold) {
-        ++t_end;
+      while (t_end < limit) {
+        const float cur =
+            out.note[static_cast<std::size_t>(t_end) * num_pitches +
+                     static_cast<std::size_t>(p)];
+        if (cur >= config.frame_threshold) {
+          ++t_end;
+          continue;
+        }
+        // Bridge isolated 1-frame dropouts inside a sustained note.
+        if (t_end + 1 < limit &&
+            out.note[static_cast<std::size_t>(t_end + 1) * num_pitches +
+                     static_cast<std::size_t>(p)] >= config.frame_threshold) {
+          t_end += 2;
+          continue;
+        }
+        break;
       }
 
       const double start_sec = static_cast<double>(t_start) * frame_dur_sec;
@@ -236,21 +248,6 @@ std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
     output_names.push_back(output_name_allocs.back().get());
   }
 
-  const std::array<int64_t, 3> input_shape = {
-      1, static_cast<int64_t>(mono.samples.size()), 1};
-  std::vector<float> input_data = mono.samples;
-  Ort::MemoryInfo mem_info =
-      Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-  Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
-      mem_info, input_data.data(), input_data.size(), input_shape.data(),
-      input_shape.size());
-
-  auto outputs = session.Run(Ort::RunOptions{nullptr}, input_names.data(),
-                             &input_tensor, input_names.size(),
-                             output_names.data(), output_names.size());
-
-  // Resolve output heads by name when available, falling back to canonical
-  // [note, onset, contour] order.
   std::size_t note_idx = 0;
   std::size_t onset_idx = 1;
   std::size_t contour_idx = 2;
@@ -264,6 +261,22 @@ std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
       note_idx = i;
     }
   }
+  if (note_idx == onset_idx || note_idx == contour_idx ||
+      onset_idx == contour_idx) {
+    throw std::runtime_error(
+        "Basic Pitch ONNX output head indices must be distinct");
+  }
+  Ort::MemoryInfo mem_info =
+      Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+
+  // Sliding 43,844-sample window matching the Basic Pitch ONNX contract.
+  constexpr std::size_t kWindowSamples = 43844u;
+  constexpr std::size_t kHopSamples = kWindowSamples / 2u;
+  const std::size_t total_samples = mono.samples.size();
+  const std::size_t num_pitches = static_cast<std::size_t>(config_.num_pitches);
+  const std::size_t contour_bins =
+      num_pitches *
+      static_cast<std::size_t>(std::max(1, config_.contour_bins_per_semitone));
 
   auto copy_tensor = [](const Ort::Value& tensor) {
     const auto info = tensor.GetTensorTypeAndShapeInfo();
@@ -272,16 +285,65 @@ std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
     return std::vector<float>(ptr, ptr + count);
   };
 
-  BasicPitchOutputs decoded;
-  const auto note_shape = outputs[note_idx].GetTensorTypeAndShapeInfo().GetShape();
-  if (note_shape.size() < 2 || note_shape[note_shape.size() - 2] <= 0) {
-    throw std::runtime_error("Unexpected Basic Pitch note output tensor shape");
+  BasicPitchOutputs merged;
+  for (std::size_t start = 0; start < total_samples; start += kHopSamples) {
+    std::vector<float> win(kWindowSamples, 0.0f);
+    const std::size_t take = std::min(kWindowSamples, total_samples - start);
+    std::copy_n(mono.samples.data() + start, take, win.data());
+    const std::array<int64_t, 3> win_shape = {
+        1, static_cast<int64_t>(kWindowSamples), 1};
+    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
+        mem_info, win.data(), win.size(), win_shape.data(), win_shape.size());
+
+    auto outputs = session.Run(Ort::RunOptions{nullptr}, input_names.data(),
+                               &input_tensor, input_names.size(),
+                               output_names.data(), output_names.size());
+    if (outputs.empty()) {
+      throw std::runtime_error("Basic Pitch ONNX session returned no outputs");
+    }
+    const auto note_shape =
+        outputs[note_idx].GetTensorTypeAndShapeInfo().GetShape();
+    if (note_shape.size() < 2 || note_shape[note_shape.size() - 2] <= 0) {
+      throw std::runtime_error(
+          "Unexpected Basic Pitch note output tensor shape");
+    }
+    const std::size_t w_frames =
+        static_cast<std::size_t>(note_shape[note_shape.size() - 2]);
+    const std::vector<float> w_note = copy_tensor(outputs[note_idx]);
+    const std::vector<float> w_onset = copy_tensor(outputs[onset_idx]);
+    const std::vector<float> w_contour = copy_tensor(outputs[contour_idx]);
+
+    const bool is_last = (start + kWindowSamples >= total_samples);
+    const std::size_t f_off = (start == 0) ? 0 : (w_frames / 4);
+    std::size_t f_end = w_frames;
+    if (!is_last) {
+      f_end = (start == 0) ? (3 * w_frames / 4) : (f_off + w_frames / 2);
+    } else if (take < kWindowSamples) {
+      const std::size_t valid_frames =
+          (take * w_frames + kWindowSamples - 1) / kWindowSamples;
+      f_end = std::min(w_frames, std::max(f_off, valid_frames));
+    }
+    f_end = std::min(w_frames, f_end);
+    for (std::size_t f = f_off; f < f_end; ++f) {
+      if (w_note.size() < (f + 1) * num_pitches ||
+          w_onset.size() < (f + 1) * num_pitches) {
+        throw std::runtime_error(
+            "Basic Pitch ONNX note/onset tensor smaller than expected shape");
+      }
+      merged.note.insert(merged.note.end(), w_note.begin() + f * num_pitches,
+                         w_note.begin() + (f + 1) * num_pitches);
+      merged.onset.insert(merged.onset.end(), w_onset.begin() + f * num_pitches,
+                          w_onset.begin() + (f + 1) * num_pitches);
+      if (w_contour.size() >= (f + 1) * contour_bins) {
+        merged.contour.insert(merged.contour.end(),
+                              w_contour.begin() + f * contour_bins,
+                              w_contour.begin() + (f + 1) * contour_bins);
+      }
+      ++merged.num_frames;
+    }
+    if (is_last) break;
   }
-  decoded.num_frames = static_cast<int>(note_shape[note_shape.size() - 2]);
-  decoded.note = copy_tensor(outputs[note_idx]);
-  decoded.onset = copy_tensor(outputs[onset_idx]);
-  decoded.contour = copy_tensor(outputs[contour_idx]);
-  return DecodeBasicPitchOutputs(decoded, config_, instrument);
+  return DecodeBasicPitchOutputs(merged, config_, instrument);
 #endif
 }
 

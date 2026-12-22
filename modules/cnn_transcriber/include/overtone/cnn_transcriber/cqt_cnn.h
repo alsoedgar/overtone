@@ -143,8 +143,8 @@ std::vector<overtone::core::NoteEvent> DecodeNotes(
 class CqtCnnTranscriber : public overtone::core::Transcriber {
  public:
   explicit CqtCnnTranscriber(const CqtCnnConfig& config = {});
-  CqtCnnTranscriber(const std::string& weights_path,
-                    const CqtCnnConfig& config = {});
+  explicit CqtCnnTranscriber(const std::string& weights_path,
+                             const CqtCnnConfig& config = {});
 
   std::string Name() const override { return "CqtCnnTranscriber"; }
 

@@ -7,7 +7,7 @@ namespace overtone::web_ui {
 
 inline void AppendAssetsJsInput(std::string& h) {
   h += R"JS(let liveCtx=null, liveStream=null, liveAnalyser=null, liveRaf=0;
-let recCtx=null, recStream=null, recNode=null, recMute=null, recChunks=[], recTotal=0, recSr=44100, recStartMs=0, recTimerId=0;
+let recCtx=null, recStream=null, recNode=null, recMute=null, recRaf=0, recChunks=[], recTotal=0, recSr=44100, recStartMs=0, recTimerId=0;
 
 function estimatePitchAc(buf,sr){
   let rms=0;
@@ -47,6 +47,9 @@ function renderLiveFrame(td,fd,sr){
     const nm=midiName(mr);
     renderFreqRows([{freq_hz:est.freq,note_name:nm,nearest_midi:mr,cents_error:ce,db_fs:db}]);
     renderActivePills([{note_name:nm,midi_pitch:mr,freq_hz:est.freq}]);
+  }else{
+    renderFreqRows([]);
+    renderActivePills([]);
   }
 }
 
@@ -235,7 +238,7 @@ async function startRecording(){
       analyser.getFloatTimeDomainData(td);
       analyser.getFloatFrequencyData(fd);
       renderLiveFrame(td,fd,recSr);
-      requestAnimationFrame(visTick);
+      recRaf=requestAnimationFrame(visTick);
     };
     visTick();
     recTimerId=setInterval(()=>{
@@ -253,6 +256,7 @@ async function stopRecording(upload){
   if(!S.recActive) return;
   S.recActive=false;
   if(recTimerId){clearInterval(recTimerId);recTimerId=0;}
+  if(recRaf){cancelAnimationFrame(recRaf);recRaf=0;}
   const chunks=recChunks, total=recTotal, sr=recSr;
   recChunks=[]; recTotal=0;
   try{if(recNode) recNode.disconnect();}catch(_){}
@@ -287,7 +291,7 @@ async function stopRecording(upload){
     sep:$('selSeparator').value,
     transcribe:$('selTranscriber').value
   });
-  setNotice('Uploading and analyzing '+(filename||'audio')+' ('+(blob.size/1048576).toFixed(2)+' MB)...','info');
+  setNotice('Uploading and analyzing '+(filename||'audio')+' ('+(blob.size/1048576).toFixed(2)+' MB)\u2026','info');
   $('btnUpload').disabled=true;
   try{
     const res=await apiFetch('/api/upload?'+params.toString(),{
@@ -301,6 +305,7 @@ async function stopRecording(upload){
       clearLoop();
       if(res.data) applyStatus(res.data);
       else await fetchStatus();
+      await Promise.all([fetchScore(),fetchSnapshot(0,true)]);
       setNotice('Loaded and analyzed '+(filename||'audio')+'.','ok');
     }else{
       const msg=(res.data&&(res.data.error||res.data.message))||('Upload failed (HTTP '+res.status+').');
@@ -322,7 +327,7 @@ async function submitUrlOrSearch(ev){
   }
   const btn=$('btnUrlGo');
   btn.disabled=true;
-  setNotice('Checking source...','info');
+  setNotice('Checking source\u2026','info');
   try{
     const res=await apiFetch('/api/import-url',{
       method:'POST',

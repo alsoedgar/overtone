@@ -222,13 +222,15 @@ float LinearToDbFs(float v) {
 }
 
 overtone::notation::Tuning ResolveTuning(const std::string& instrument) {
-  if (instrument == "guitar") return overtone::notation::GuitarStandardTuning();
+  if (instrument == "guitar" || instrument == "vocals") {
+    return overtone::notation::GuitarStandardTuning();
+  }
   if (instrument == "dropd") return overtone::notation::GuitarDropDTuning();
   if (instrument == "bass") return overtone::notation::BassStandardTuning();
   if (instrument == "ukulele") return overtone::notation::UkuleleStandardTuning();
   throw std::invalid_argument(
       "Unknown instrument: " + instrument +
-      " (expected guitar, dropd, bass, or ukulele)");
+      " (expected guitar, dropd, bass, ukulele, or vocals)");
 }
 
 std::unique_ptr<overtone::core::Separator> MakeSeparator(
@@ -478,6 +480,8 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
       target_notes_ =
           overtone::transcription::YinTranscriber().Transcribe(stems_.bass,
                                                                "bass");
+    } else if (config_.instrument == "vocals") {
+      target_notes_ = transcriber->Transcribe(stems_.vocals, "vocals");
     }
     if (target_notes_.empty() && other_usable) {
       target_notes_ = transcriber->Transcribe(stems_.other, config_.instrument);

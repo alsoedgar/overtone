@@ -125,6 +125,11 @@ export interface ServerStatus {
   ffmpeg_available?: boolean;
   ytdlp_allowed?: boolean;
   ytdlp_available?: boolean;
+  auto_detected_ytdlp?: boolean;
+  auto_detected_ffmpeg?: boolean;
+  onnx_available?: boolean;
+  onnx_sep_available?: boolean;
+  onnx_transcribe_available?: boolean;
   supported_providers?: string[];
 }
 
@@ -161,6 +166,11 @@ export interface ImportUrlResponse {
   ffmpeg_available?: boolean;
   ytdlp_allowed?: boolean;
   ytdlp_available?: boolean;
+  auto_detected_ytdlp?: boolean;
+  auto_detected_ffmpeg?: boolean;
+  onnx_available?: boolean;
+  onnx_sep_available?: boolean;
+  onnx_transcribe_available?: boolean;
   supported_providers?: string[];
 }
 

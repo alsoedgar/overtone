@@ -9,6 +9,13 @@ import {
   safeExternalHref,
 } from './api';
 import {
+  LiveTranscriptTracker,
+  YinPitchDetector,
+  formatPositionLabel,
+  formatPositionShort,
+  type LivePitchInfo,
+} from './livePitch';
+import {
   renderVexScore,
   resolveNoteBends,
   secToTick,
@@ -74,23 +81,53 @@ const state = {
   editedPlaying: false,
   liveStream: null as MediaStream | null,
   liveCtx: null as AudioContext | null,
+  liveSrc: null as MediaStreamAudioSourceNode | null,
+  liveAnalyser: null as AnalyserNode | null,
+  liveMonitorGain: null as GainNode | null,
   liveRaf: 0,
   liveMode: null as 'mic' | 'tab' | null,
+  liveTrackMuted: false,
+  liveSilentSinceMs: 0,
+  liveEndHandler: null as (() => void) | null,
+  monitorOn: false,
+  liveTranscribeOn: true,
+  lastPitchMs: 0,
   recActive: false,
+  recSource: 'mic' as 'mic' | 'tab',
+  recOwnsStream: false,
   recChunks: [] as Float32Array[],
   recTotal: 0,
   recSr: 44100,
   recCtx: null as AudioContext | null,
+  recSrc: null as MediaStreamAudioSourceNode | null,
+  recAnalyser: null as AnalyserNode | null,
+  recMonitorGain: null as GainNode | null,
+  recProc: null as ScriptProcessorNode | null,
+  recSilentGain: null as GainNode | null,
   recStream: null as MediaStream | null,
+  recRaf: 0,
+  recTrackMuted: false,
+  recSilentSinceMs: 0,
+  recEndHandler: null as (() => void) | null,
   recTimerId: 0,
   recStartMs: 0,
+  recBlob: null as Blob | null,
+  recBlobUrl: null as string | null,
+  recBlobDurationSec: 0,
+  recBlobSource: null as 'mic' | 'tab' | null,
+  recPreviewPlaying: false,
+  lastModeBadgeKey: '',
 };
+
+const yinDetector = new YinPitchDetector();
+const liveTracker = new LiveTranscriptTracker(40);
 
 function el<K extends HTMLElement>(id: string): K {
   return document.getElementById(id) as K;
 }
 
 const audioEl = el<HTMLAudioElement>('audioEl');
+const recPreviewAudio = el<HTMLAudioElement>('recPreviewAudio');
 const wfCanvas = el<HTMLCanvasElement>('waterfall');
 const oscCanvas = el<HTMLCanvasElement>('waveform');
 const wfBackCanvas = document.createElement('canvas');
@@ -274,6 +311,25 @@ function renderSpotifyCard(d: ImportUrlResponse): void {
   card.classList.remove('hidden');
 }
 
+function updateOnnxOption(
+  selectId: string,
+  available: boolean | undefined,
+  baseLabel: string,
+  fallbackValue: string,
+): void {
+  const sel = el<HTMLSelectElement>(selectId);
+  const opt = sel.querySelector('option[value="onnx"]') as HTMLOptionElement | null;
+  if (!opt) return;
+  if (available === false) {
+    opt.disabled = true;
+    opt.textContent = `${baseLabel} (build w/ ONNX)`;
+    if (sel.value === 'onnx') sel.value = fallbackValue;
+  } else {
+    opt.disabled = false;
+    opt.textContent = baseLabel;
+  }
+}
+
 function updateToolStatus(st?: ServerStatus): void {
   const ffEl = el('stFfmpeg');
   const ytEl = el('stYtdlp');
@@ -291,15 +347,27 @@ function updateToolStatus(st?: ServerStatus): void {
     apply(ytEl, 'is-off', 'yt-dlp status unknown');
     apply(modeEl, 'is-off', 'URL import status unknown');
     modeLabel.textContent = 'url: --';
+    updateOnnxOption('selSeparator', undefined, 'ONNX (HTDemucs)', 'hpss');
+    updateOnnxOption('selTranscriber', undefined, 'ONNX (Basic Pitch)', 'poly');
     return;
   }
 
+  const sepOnnxAvail =
+    typeof st.onnx_sep_available === 'boolean' ? st.onnx_sep_available : st.onnx_available;
+  const trOnnxAvail =
+    typeof st.onnx_transcribe_available === 'boolean'
+      ? st.onnx_transcribe_available
+      : st.onnx_available;
+  updateOnnxOption('selSeparator', sepOnnxAvail, 'ONNX (HTDemucs)', 'hpss');
+  updateOnnxOption('selTranscriber', trOnnxAvail, 'ONNX (Basic Pitch)', 'poly');
+
   if (typeof st.ffmpeg_available === 'boolean') {
+    const ffAuto = st.auto_detected_ffmpeg ? ' (auto-detected)' : '';
     apply(
       ffEl,
       st.ffmpeg_available ? 'is-ok' : 'is-warn',
       st.ffmpeg_available
-        ? 'ffmpeg available for MP3/FLAC/OGG/M4A/WebM decoding'
+        ? `ffmpeg available${ffAuto} for MP3/FLAC/OGG/M4A/WebM decoding`
         : 'ffmpeg not found; only WAV decoding is active',
     );
   } else {
@@ -307,12 +375,13 @@ function updateToolStatus(st?: ServerStatus): void {
   }
 
   if (typeof st.ytdlp_available === 'boolean') {
+    const ytAuto = st.auto_detected_ytdlp ? ' (auto-detected)' : '';
     apply(
       ytEl,
       st.ytdlp_available ? 'is-ok' : 'is-off',
       st.ytdlp_available
-        ? 'yt-dlp found on PATH'
-        : 'yt-dlp not found on PATH (install for opt-in URL import)',
+        ? `yt-dlp available${ytAuto}`
+        : 'yt-dlp not found (install for YouTube/SoundCloud/Bandcamp/Vimeo import)',
     );
   } else {
     apply(ytEl, 'is-off', 'yt-dlp availability not reported');
@@ -321,29 +390,24 @@ function updateToolStatus(st?: ServerStatus): void {
   const providersHint = st.supported_providers?.length
     ? ` (${st.supported_providers.join(', ')})`
     : '';
-  if (typeof st.ytdlp_allowed === 'boolean') {
-    if (st.ytdlp_allowed && st.ytdlp_available !== false) {
-      apply(
-        modeEl,
-        'is-ok',
-        `URL import enabled via --allow-ytdlp${providersHint}`,
-      );
-      modeLabel.textContent = 'url: on';
-    } else if (st.ytdlp_allowed) {
-      apply(
-        modeEl,
-        'is-warn',
-        `--allow-ytdlp is enabled, but yt-dlp is missing${providersHint}`,
-      );
-      modeLabel.textContent = 'url: no bin';
-    } else {
-      apply(
-        modeEl,
-        'is-off',
-        `Direct URL import disabled. Restart server with --allow-ytdlp to enable${providersHint}`,
-      );
-      modeLabel.textContent = 'url: off';
-    }
+  if (st.ytdlp_available === false) {
+    apply(
+      modeEl,
+      'is-warn',
+      `yt-dlp is not installed. Install yt-dlp for URL import, or use Tab Audio capture${providersHint}`,
+    );
+    modeLabel.textContent = 'url: no bin';
+  } else if (st.ytdlp_allowed === false) {
+    apply(
+      modeEl,
+      'is-off',
+      `Direct URL import unavailable on this server. Use Tab Audio capture or Load Audio${providersHint}`,
+    );
+    modeLabel.textContent = 'url: off';
+  } else if (st.ytdlp_available === true || st.ytdlp_allowed === true) {
+    const autoHint = st.auto_detected_ytdlp ? ' (auto-detected)' : '';
+    apply(modeEl, 'is-ok', `URL import ready${autoHint}${providersHint}`);
+    modeLabel.textContent = 'url: ready';
   } else {
     apply(modeEl, 'is-off', 'URL import mode not reported');
     modeLabel.textContent = 'url: --';
@@ -995,11 +1059,17 @@ async function applyStatus(st: ServerStatus): Promise<void> {
   titleEl.title = st.track_title;
   el('timeTot').textContent = formatTime(st.duration_sec);
   el('bpm').textContent = st.bpm.toFixed(1);
-  el<HTMLSelectElement>('selInstrument').value = st.instrument;
-  el<HTMLSelectElement>('selSeparator').value = st.separator;
-  el<HTMLSelectElement>('selTranscriber').value = st.transcriber;
-  el('statusFoot').textContent = `${st.sample_rate} Hz · rev ${st.session_rev}`;
   updateToolStatus(st);
+  el<HTMLSelectElement>('selInstrument').value = st.instrument;
+  const sepSel = el<HTMLSelectElement>('selSeparator');
+  const sepOpt = sepSel.querySelector(`option[value="${st.separator}"]`) as HTMLOptionElement | null;
+  if (sepOpt && !sepOpt.disabled) sepSel.value = st.separator;
+  const trSel = el<HTMLSelectElement>('selTranscriber');
+  const trOpt = trSel.querySelector(`option[value="${st.transcriber}"]`) as HTMLOptionElement | null;
+  if (trOpt && !trOpt.disabled) trSel.value = st.transcriber;
+  liveTracker.recomputePositions(el<HTMLSelectElement>('selInstrument').value, state.capo);
+  renderLiveTranscriptStrip();
+  el('statusFoot').textContent = `${st.sample_rate} Hz · rev ${st.session_rev}`;
   if (changed) {
     state.wfHasData = false;
     state.oscHasData = false;
@@ -1034,82 +1104,475 @@ async function saveScore(resolveTab: boolean): Promise<void> {
   setNotice(resolveTab ? 'Auto-fret voicing saved.' : 'Changes saved.', 'ok');
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function updateMonitorUi(): void {
+  const btn = el<HTMLButtonElement>('btnMonitor');
+  const active = Boolean(state.liveCtx || state.recCtx);
+  btn.classList.toggle('hidden', !active);
+  if (!active) {
+    state.monitorOn = false;
+  }
+  btn.classList.toggle('is-active', state.monitorOn);
+  btn.setAttribute('aria-pressed', state.monitorOn ? 'true' : 'false');
+  btn.textContent = state.monitorOn ? 'Hear Audio: On' : 'Hear Audio';
+  const mode = state.liveMode ?? state.recSource;
+  btn.title =
+    mode === 'tab'
+      ? 'Route captured tab audio to speakers (off by default because tab audio plays natively; enable only if tab playback is muted)'
+      : 'Monitor microphone through speakers (use headphones to avoid speaker feedback)';
+}
+
+function updateModeBadge(
+  mode: 'mic' | 'tab' | null,
+  muted: boolean,
+  silent: boolean,
+  recording: boolean,
+): void {
+  const badge = el('modeBadge');
+  const liveMeta = el('liveStatusMeta');
+  const key = `${mode ?? 'none'}|${muted ? 1 : 0}|${silent ? 1 : 0}|${recording ? 1 : 0}|${state.monitorOn ? 1 : 0}`;
+  if (key === state.lastModeBadgeKey) return;
+  state.lastModeBadgeKey = key;
+
+  badge.classList.remove('is-ok', 'is-warn', 'is-rec');
+  if (!mode) {
+    badge.textContent = 'Track';
+    badge.title = 'Analyzing loaded track playback';
+    liveMeta.textContent = state.liveTranscribeOn ? 'Idle' : 'Paused';
+    return;
+  }
+  const srcLabel = mode === 'mic' ? 'Live Mic' : 'Tab Audio';
+  let statusWord = 'Active';
+  let cls: 'is-ok' | 'is-warn' | 'is-rec' = recording ? 'is-rec' : 'is-ok';
+  if (muted) {
+    statusWord = 'Muted';
+    cls = 'is-warn';
+  } else if (silent) {
+    statusWord = 'Silent';
+    cls = 'is-warn';
+  }
+  const prefix = recording ? `Rec ${mode === 'mic' ? 'Mic' : 'Tab'}` : srcLabel;
+  const monTag = state.monitorOn ? ' · Mon' : '';
+  badge.textContent = `${prefix} · ${statusWord}${monTag}`;
+  badge.classList.add(cls);
+  badge.title =
+    muted
+      ? `${srcLabel} track is muted by the browser or source.`
+      : silent
+        ? `${srcLabel} is connected but currently quiet or silent.`
+        : `${srcLabel} is receiving live audio${state.monitorOn ? ' (speaker monitor on)' : ''}.`;
+
+  if (!state.liveTranscribeOn) {
+    liveMeta.textContent = `${prefix} · Transcribe off`;
+  } else {
+    liveMeta.textContent = `${prefix} · ${statusWord}`;
+  }
+}
+
+function renderLiveReadout(pitch: LivePitchInfo | null): void {
+  const noteEl = el('livePitchNote');
+  const metaEl = el('livePitchMeta');
+  const needleEl = el('liveCentsNeedle');
+  const activeNotesEl = el('activeNotes');
+
+  if (!state.liveTranscribeOn) {
+    noteEl.textContent = '--';
+    noteEl.classList.add('is-idle');
+    metaEl.textContent = 'Live transcription paused — toggle Live Transcribe to resume';
+    needleEl.classList.add('hidden');
+    return;
+  }
+
+  if (!pitch) {
+    noteEl.textContent = '--';
+    noteEl.classList.add('is-idle');
+    if (state.liveCtx || state.recActive) {
+      const src = state.liveMode ?? state.recSource;
+      metaEl.textContent =
+        src === 'tab'
+          ? 'Listening to tab audio… waiting for a steady pitched note'
+          : 'Listening to mic… play a note or sing steadily';
+    } else {
+      metaEl.textContent = 'Start Live Mic, Tab Audio, or Record to detect pitch in real time';
+    }
+    needleEl.classList.add('hidden');
+    if (state.liveCtx || state.recActive) clearEl(activeNotesEl);
+    return;
+  }
+
+  const inst = el<HTMLSelectElement>('selInstrument').value;
+  const posText = formatPositionLabel(pitch.position, inst, state.capo);
+  const centsSign = pitch.cents >= 0 ? '+' : '';
+  const centsAbs = Math.abs(pitch.cents);
+
+  noteEl.textContent = pitch.name;
+  noteEl.classList.remove('is-idle');
+  metaEl.textContent = `${pitch.hz.toFixed(1)} Hz · ${centsSign}${pitch.cents.toFixed(1)}c · ${posText}`;
+
+  const needlePct = clamp(50 + pitch.cents, 2, 98);
+  needleEl.style.left = `${needlePct.toFixed(1)}%`;
+  needleEl.classList.remove('hidden', 'is-warn', 'is-off');
+  if (centsAbs > 25) needleEl.classList.add('is-off');
+  else if (centsAbs > 8) needleEl.classList.add('is-warn');
+
+  clearEl(activeNotesEl);
+  const chip = document.createElement('span');
+  chip.className = 'note-chip';
+  chip.textContent = `${pitch.name} ${Math.round(pitch.hz)} Hz`;
+  activeNotesEl.appendChild(chip);
+}
+
+function renderLiveTranscriptStrip(): void {
+  const strip = el('liveTranscriptStrip');
+  const events = liveTracker.getEvents();
+  clearEl(strip);
+
+  if (!events.length) {
+    const empty = document.createElement('span');
+    empty.id = 'liveStripEmpty';
+    empty.className = 'live-strip-empty';
+    empty.textContent = 'Detected notes appear here in real time (latest 40)';
+    strip.appendChild(empty);
+    return;
+  }
+
+  const inst = el<HTMLSelectElement>('selInstrument').value;
+  for (const ev of events) {
+    const chip = document.createElement('span');
+    chip.className = ev.active ? 'live-note-chip is-active' : 'live-note-chip';
+    chip.title = `${ev.name} · ${ev.hz.toFixed(1)} Hz · ${formatPositionLabel(ev.position, inst, state.capo)} · ${ev.durationSec.toFixed(2)}s`;
+
+    const nameSpan = document.createElement('strong');
+    nameSpan.textContent = ev.name;
+
+    const subSpan = document.createElement('span');
+    subSpan.className = 'live-note-chip-sub';
+    const posShort = formatPositionShort(ev.position, inst);
+    subSpan.textContent = `${posShort} · ${ev.durationSec.toFixed(1)}s`;
+
+    chip.append(nameSpan, subSpan);
+    strip.appendChild(chip);
+  }
+  strip.scrollTop = strip.scrollHeight;
+}
+
+function clearLiveTranscript(): void {
+  liveTracker.reset();
+  renderLiveReadout(null);
+  renderLiveTranscriptStrip();
+  if (state.liveCtx || state.recActive) {
+    clearEl(el('activeNotes'));
+  }
+}
+
+async function acquireCaptureStream(mode: 'mic' | 'tab'): Promise<MediaStream | null> {
+  if (!navigator.mediaDevices) {
+    setNotice('Media capture API is unavailable in this browser context.', 'err');
+    return null;
+  }
+  try {
+    let stream: MediaStream;
+    if (mode === 'mic') {
+      if (typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        setNotice('Microphone capture is not supported in this browser.', 'err');
+        return null;
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+        });
+      } catch (err) {
+        const name = (err as DOMException)?.name;
+        if (name === 'NotAllowedError' || name === 'AbortError') throw err;
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+    } else {
+      if (typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+        setNotice('Tab audio capture is not supported in this browser.', 'err');
+        return null;
+      }
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: {
+            suppressLocalAudioPlayback: false,
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          } as MediaTrackConstraints,
+        });
+      } catch (err) {
+        const name = (err as DOMException)?.name;
+        if (name === 'NotAllowedError' || name === 'AbortError') throw err;
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      }
+      stream.getVideoTracks().forEach((t) => t.stop());
+      if (!stream.getAudioTracks().length) {
+        stream.getTracks().forEach((t) => t.stop());
+        setNotice(
+          'No tab audio track shared. Select a browser tab and enable "Share tab audio".',
+          'warn',
+        );
+        return null;
+      }
+    }
+    return stream;
+  } catch (err) {
+    const name = (err as DOMException)?.name;
+    if (name === 'NotAllowedError' || name === 'AbortError') {
+      setNotice(
+        mode === 'tab' ? 'Tab audio capture cancelled.' : 'Microphone permission denied.',
+        'warn',
+      );
+    } else {
+      setNotice(`Capture unavailable: ${(err as Error).message}`, 'warn');
+    }
+    return null;
+  }
+}
+
+function processLiveAudioFrame(
+  ctx: AudioContext,
+  analyser: AnalyserNode,
+  td: Float32Array<ArrayBuffer>,
+  fd: Float32Array<ArrayBuffer>,
+  mode: 'mic' | 'tab',
+  muted: boolean,
+  isRecording: boolean,
+  isLiveOwner: boolean,
+): void {
+  analyser.getFloatTimeDomainData(td);
+  analyser.getFloatFrequencyData(fd);
+  const bands: number[] = [];
+  const binHz = ctx.sampleRate / analyser.fftSize;
+  for (let i = 0; i < 48; i++) {
+    const hz = 40 * Math.pow(8000 / 40, i / 47);
+    const k = Math.min(fd.length - 1, Math.max(1, Math.round(hz / binHz)));
+    bands.push(Math.max(-96, fd[k]));
+  }
+  let sumSq = 0;
+  for (let i = 0; i < td.length; i++) sumSq += td[i] * td[i];
+  const rms = Math.sqrt(sumSq / td.length);
+  const db = rms > 1e-6 ? Math.max(-96, 20 * Math.log10(rms)) : -96;
+  el('lvlDb').textContent = `${db.toFixed(1)} dB`;
+  el('lvlBar').style.transform = `scaleX(${clamp((db + 60) / 60, 0, 1).toFixed(3)})`;
+  drawWaterfall(bands);
+  const peaks = Array.from({ length: 120 }, (_, i) => td[Math.floor((i * td.length) / 120)]);
+  drawWaveform(peaks);
+
+  const now = performance.now();
+  if (db < -50) {
+    if (isLiveOwner) {
+      if (!state.liveSilentSinceMs) state.liveSilentSinceMs = now;
+    } else if (!state.recSilentSinceMs) {
+      state.recSilentSinceMs = now;
+    }
+  } else if (isLiveOwner) {
+    state.liveSilentSinceMs = 0;
+  } else {
+    state.recSilentSinceMs = 0;
+  }
+  const silentSince = isLiveOwner ? state.liveSilentSinceMs : state.recSilentSinceMs;
+  const isSilent = silentSince > 0 && now - silentSince > 1800;
+  updateModeBadge(mode, muted, isSilent, isRecording);
+
+  if (state.liveTranscribeOn && now - state.lastPitchMs >= 52) {
+    state.lastPitchMs = now;
+    const inst = el<HTMLSelectElement>('selInstrument').value;
+    const pitch = yinDetector.detect(td, ctx.sampleRate, state.refA4, inst, state.capo);
+    const changed = liveTracker.push(pitch, now);
+    renderLiveReadout(pitch);
+    if (changed) renderLiveTranscriptStrip();
+  }
+}
+
+async function toggleMonitor(): Promise<void> {
+  const ctx = state.liveCtx ?? state.recCtx;
+  const gain = state.liveMonitorGain ?? state.recMonitorGain;
+  if (!ctx || !gain) return;
+  if (ctx.state === 'suspended') {
+    try {
+      await ctx.resume();
+    } catch {
+      // Continue and attempt setting gain anyway.
+    }
+  }
+  state.monitorOn = !state.monitorOn;
+  gain.gain.setTargetAtTime(state.monitorOn ? 1 : 0, ctx.currentTime, 0.015);
+  const mode = state.liveMode ?? state.recSource;
+  if (state.monitorOn) {
+    if (mode === 'mic') {
+      setNotice('Mic monitoring enabled — use headphones to avoid speaker feedback.', 'warn');
+    } else {
+      setNotice('Tab audio monitor enabled. If you hear echo, turn it off so the tab plays natively.', 'info');
+    }
+  }
+  state.lastModeBadgeKey = '';
+  updateMonitorUi();
+  updateModeBadge(
+    mode,
+    state.liveCtx ? state.liveTrackMuted : state.recTrackMuted,
+    false,
+    state.recActive,
+  );
+}
+
 function stopLive(): void {
+  if (state.recActive && !state.recOwnsStream) {
+    void stopRecording({
+      keepBuffer: true,
+      reason: 'Live capture stopped — clip saved to Recording bar.',
+    });
+  }
   if (state.liveRaf) cancelAnimationFrame(state.liveRaf);
   state.liveRaf = 0;
+  const track = state.liveStream?.getAudioTracks()[0];
+  if (track && state.liveEndHandler) {
+    track.removeEventListener('ended', state.liveEndHandler);
+  }
+  state.liveEndHandler = null;
   state.liveStream?.getTracks().forEach((t) => t.stop());
+  try {
+    state.liveSrc?.disconnect();
+    state.liveAnalyser?.disconnect();
+    state.liveMonitorGain?.disconnect();
+  } catch {
+    // Ignore already disconnected nodes.
+  }
   void state.liveCtx?.close();
   state.liveStream = null;
   state.liveCtx = null;
+  state.liveSrc = null;
+  state.liveAnalyser = null;
+  state.liveMonitorGain = null;
   state.liveMode = null;
+  state.liveTrackMuted = false;
+  state.liveSilentSinceMs = 0;
+  if (!state.recCtx) state.monitorOn = false;
+
   const micBtn = el('btnMic');
   const tabBtn = el('btnTabAudio');
   micBtn.textContent = 'Live Mic';
   micBtn.classList.remove('is-active');
   tabBtn.textContent = 'Tab Audio';
   tabBtn.classList.remove('is-active');
-  el('modeBadge').textContent = 'Track';
+
+  if (liveTracker.endActiveNote()) renderLiveTranscriptStrip();
+  renderLiveReadout(null);
+  state.lastModeBadgeKey = '';
+  updateMonitorUi();
+  if (!state.recActive) {
+    updateModeBadge(null, false, false, false);
+  }
 }
 
 async function startLive(mode: 'mic' | 'tab'): Promise<void> {
   const sameMode = state.liveMode === mode;
   stopLive();
   if (sameMode) return;
+
+  const stream = await acquireCaptureStream(mode);
+  if (!stream) return;
+
   try {
-    const stream =
-      mode === 'mic'
-        ? await navigator.mediaDevices.getUserMedia({ audio: true })
-        : await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-    if (mode === 'tab') {
-      stream.getVideoTracks().forEach((t) => t.stop());
-      if (!stream.getAudioTracks().length) {
-        setNotice(
-          'No tab audio track shared. Select a browser tab and enable "Share tab audio".',
-          'warn',
-        );
-        return;
-      }
-    }
     const audioTrack = stream.getAudioTracks()[0];
+    const onEnded = () => {
+      if (state.recActive && !state.recOwnsStream) {
+        void stopRecording({
+          keepBuffer: true,
+          reason:
+            mode === 'tab'
+              ? 'Tab share ended — recording saved to Recording bar.'
+              : 'Microphone disconnected — recording saved to Recording bar.',
+        });
+      }
+      stopLive();
+    };
+    state.liveEndHandler = onEnded;
     if (audioTrack) {
-      audioTrack.addEventListener('ended', stopLive, { once: true });
+      state.liveTrackMuted = audioTrack.muted;
+      audioTrack.addEventListener('ended', onEnded, { once: true });
+      audioTrack.addEventListener('mute', () => {
+        state.liveTrackMuted = true;
+      });
+      audioTrack.addEventListener('unmute', () => {
+        state.liveTrackMuted = false;
+        state.liveSilentSinceMs = 0;
+      });
     }
+
     const ctx = new AudioContext();
+    if (ctx.state === 'suspended') await ctx.resume();
+
+    const src = ctx.createMediaStreamSource(stream);
     const analyser = ctx.createAnalyser();
-    analyser.fftSize = 2048;
-    ctx.createMediaStreamSource(stream).connect(analyser);
+    analyser.fftSize = 4096;
+    const monitorGain = ctx.createGain();
+    monitorGain.gain.value = 0;
+
+    src.connect(analyser);
+    src.connect(monitorGain);
+    monitorGain.connect(ctx.destination);
+
     state.liveStream = stream;
     state.liveCtx = ctx;
+    state.liveSrc = src;
+    state.liveAnalyser = analyser;
+    state.liveMonitorGain = monitorGain;
     state.liveMode = mode;
-    el('modeBadge').textContent = mode === 'mic' ? 'Live Mic' : 'Tab Audio';
+    if (!state.recActive) {
+      el<HTMLSelectElement>('selRecSource').value = mode;
+    }
+    state.liveSilentSinceMs = 0;
+    state.monitorOn = false;
+    state.lastPitchMs = 0;
+    state.lastModeBadgeKey = '';
+
+    liveTracker.reset();
+    renderLiveReadout(null);
+    renderLiveTranscriptStrip();
+
     const activeBtn = el(mode === 'mic' ? 'btnMic' : 'btnTabAudio');
     activeBtn.textContent = mode === 'mic' ? 'Stop Mic' : 'Stop Tab';
     activeBtn.classList.add('is-active');
-    const td = new Float32Array(2048);
-    const fd = new Float32Array(analyser.frequencyBinCount);
+    updateMonitorUi();
+    updateModeBadge(mode, state.liveTrackMuted, false, state.recActive);
+
+    if (mode === 'tab') {
+      setNotice(
+        'Tab audio active. Plays natively from the source tab; use Hear Audio only if tab playback is muted.',
+        'info',
+      );
+    }
+
+    const td = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+    const fd = new Float32Array(new ArrayBuffer(analyser.frequencyBinCount * 4));
     const tick = () => {
-      if (!state.liveCtx) return;
-      analyser.getFloatTimeDomainData(td);
-      analyser.getFloatFrequencyData(fd);
-      const bands: number[] = [];
-      for (let i = 0; i < 48; i++) {
-        const hz = 40 * Math.pow(8000 / 40, i / 47);
-        const k = Math.min(fd.length - 1, Math.max(1, Math.round(hz / (ctx.sampleRate / 2048))));
-        bands.push(Math.max(-96, fd[k]));
-      }
-      let sumSq = 0;
-      for (let i = 0; i < td.length; i++) sumSq += td[i] * td[i];
-      const rms = Math.sqrt(sumSq / td.length);
-      const db = rms > 1e-6 ? Math.max(-96, 20 * Math.log10(rms)) : -96;
-      el('lvlDb').textContent = `${db.toFixed(1)} dB`;
-      el('lvlBar').style.transform = `scaleX(${clamp((db + 60) / 60, 0, 1).toFixed(3)})`;
-      drawWaterfall(bands);
-      const peaks = Array.from({ length: 120 }, (_, i) => td[Math.floor((i * td.length) / 120)]);
-      drawWaveform(peaks);
+      if (!state.liveCtx || !state.liveAnalyser) return;
+      processLiveAudioFrame(
+        state.liveCtx,
+        state.liveAnalyser,
+        td,
+        fd,
+        mode,
+        state.liveTrackMuted,
+        state.recActive,
+        true,
+      );
       state.liveRaf = requestAnimationFrame(tick);
     };
     tick();
   } catch (err) {
+    stream.getTracks().forEach((t) => t.stop());
     setNotice(`Capture unavailable: ${(err as Error).message}`, 'warn');
   }
 }
@@ -1166,53 +1629,331 @@ async function uploadBlob(blob: Blob, filename: string): Promise<void> {
   setNotice(`Loaded ${filename}.`, 'ok');
 }
 
-async function toggleRecord(): Promise<void> {
-  const btn = el('btnRecord');
-  const label = el('btnRecordLabel');
-  if (state.recActive) {
-    state.recActive = false;
-    if (state.recTimerId) clearInterval(state.recTimerId);
-    state.recStream?.getTracks().forEach((t) => t.stop());
-    await state.recCtx?.close();
-    btn.classList.remove('is-recording');
-    label.textContent = 'Record Clip';
-    el('recTimer').classList.add('hidden');
-    if (state.recTotal > state.recSr * 0.1) {
-      const blob = encodeWavPcm16(state.recChunks, state.recTotal, state.recSr);
-      state.recChunks = [];
-      state.recTotal = 0;
-      await uploadBlob(blob, 'recording.wav');
-    }
-    return;
+function setRecPreviewState(playing: boolean): void {
+  state.recPreviewPlaying = playing;
+  const btn = el('btnRecPlay');
+  btn.textContent = playing ? 'Stop Preview' : 'Play Preview';
+  btn.classList.toggle('is-active', playing);
+}
+
+function updateRecBarUi(): void {
+  const bar = el('recBar');
+  const sendBtn = el<HTMLButtonElement>('btnLiveSendScore');
+  const sendHint = el('liveSendHint');
+  const hasBlob = Boolean(state.recBlob && state.recBlobUrl);
+  bar.classList.toggle('hidden', !hasBlob);
+  sendBtn.disabled = !hasBlob;
+  if (hasBlob && state.recBlob) {
+    const srcWord = state.recBlobSource === 'tab' ? 'Tab recording' : 'Mic recording';
+    el('recBarSummary').textContent = `${srcWord} · ${formatTime(state.recBlobDurationSec)} · ${formatBytes(state.recBlob.size)}`;
+    const link = el<HTMLAnchorElement>('linkRecDownload');
+    link.href = state.recBlobUrl!;
+    sendBtn.title = 'Upload recorded clip to analyze full stems, score, and tab';
+    sendHint.textContent = `${formatTime(state.recBlobDurationSec)} clip ready`;
+  } else {
+    el<HTMLAnchorElement>('linkRecDownload').removeAttribute('href');
+    sendBtn.title = 'Record a clip to generate full score and tab';
+    sendHint.textContent = 'Record a clip to send to Score & Tab';
   }
+}
+
+function revokeRecBlob(): void {
+  if (!recPreviewAudio.paused) recPreviewAudio.pause();
+  recPreviewAudio.currentTime = 0;
+  recPreviewAudio.removeAttribute('src');
+  recPreviewAudio.load();
+  setRecPreviewState(false);
+  if (state.recBlobUrl) {
+    URL.revokeObjectURL(state.recBlobUrl);
+    state.recBlobUrl = null;
+  }
+  state.recBlob = null;
+  state.recBlobDurationSec = 0;
+  state.recBlobSource = null;
+  updateRecBarUi();
+}
+
+async function stopRecording(opts: { keepBuffer: boolean; reason?: string }): Promise<void> {
+  if (!state.recActive && !state.recCtx && !state.recProc) return;
+  const chunks = state.recChunks;
+  const total = state.recTotal;
+  const sr = state.recSr;
+  const srcMode = state.recSource;
+  const ownsStream = state.recOwnsStream;
+
+  state.recActive = false;
+  if (state.recTimerId) clearInterval(state.recTimerId);
+  state.recTimerId = 0;
+  if (state.recRaf) cancelAnimationFrame(state.recRaf);
+  state.recRaf = 0;
+
+  if (state.recProc) {
+    state.recProc.onaudioprocess = null;
+    try {
+      state.recProc.disconnect();
+    } catch {
+      // Ignore already disconnected processor.
+    }
+    state.recProc = null;
+  }
+  if (state.recSilentGain) {
+    try {
+      state.recSilentGain.disconnect();
+    } catch {
+      // Ignore already disconnected gain.
+    }
+    state.recSilentGain = null;
+  }
+
+  if (ownsStream) {
+    const track = state.recStream?.getAudioTracks()[0];
+    if (track && state.recEndHandler) {
+      track.removeEventListener('ended', state.recEndHandler);
+    }
+    state.recEndHandler = null;
+    state.recStream?.getTracks().forEach((t) => t.stop());
+    try {
+      state.recSrc?.disconnect();
+      state.recAnalyser?.disconnect();
+      state.recMonitorGain?.disconnect();
+    } catch {
+      // Ignore already disconnected nodes.
+    }
+    const ctxToClose = state.recCtx;
+    state.recCtx = null;
+    state.recSrc = null;
+    state.recAnalyser = null;
+    state.recMonitorGain = null;
+    state.recStream = null;
+    state.recTrackMuted = false;
+    state.recSilentSinceMs = 0;
+    if (ctxToClose) await ctxToClose.close();
+    if (!state.liveCtx) state.monitorOn = false;
+  }
+  state.recOwnsStream = false;
+  state.recChunks = [];
+  state.recTotal = 0;
+
+  el('btnRecord').classList.remove('is-recording');
+  el('btnRecordLabel').textContent = 'Record';
+  el('btnRecDiscard').classList.add('hidden');
+  el<HTMLSelectElement>('selRecSource').disabled = false;
+  state.lastModeBadgeKey = '';
+  updateMonitorUi();
+
+  if (!state.liveCtx) {
+    if (liveTracker.endActiveNote()) renderLiveTranscriptStrip();
+    renderLiveReadout(null);
+    updateModeBadge(null, false, false, false);
+  } else if (state.liveMode) {
+    updateModeBadge(state.liveMode, state.liveTrackMuted, false, false);
+  }
+
+  if (opts.keepBuffer) {
+    if (total > Math.floor(sr * 0.05)) {
+      const blob = encodeWavPcm16(chunks, total, sr);
+      revokeRecBlob();
+      const url = URL.createObjectURL(blob);
+      state.recBlob = blob;
+      state.recBlobUrl = url;
+      state.recBlobDurationSec = total / sr;
+      state.recBlobSource = srcMode;
+      recPreviewAudio.src = url;
+      recPreviewAudio.load();
+      el('recTimer').textContent = formatTime(state.recBlobDurationSec);
+      el('recTimer').classList.remove('hidden');
+      updateRecBarUi();
+      setNotice(
+        opts.reason || 'Recording ready — preview, analyze, download WAV, or clear.',
+        'ok',
+      );
+    } else {
+      if (!state.recBlob) {
+        el('recTimer').textContent = '00:00.0';
+        el('recTimer').classList.add('hidden');
+      }
+      setNotice('Recording too short (under 0.1s) — nothing saved.', 'warn');
+    }
+  } else {
+    el('recTimer').textContent = '00:00.0';
+    if (!state.recBlob) el('recTimer').classList.add('hidden');
+  }
+}
+
+async function clearAllRecording(): Promise<void> {
+  if (state.recActive) {
+    await stopRecording({ keepBuffer: false });
+  }
+  revokeRecBlob();
+  el('recTimer').textContent = '00:00.0';
+  el('recTimer').classList.add('hidden');
+  clearLiveTranscript();
+  setNotice('Recording and live transcript cleared.', 'info');
+}
+
+async function startRecording(): Promise<void> {
+  const source = el<HTMLSelectElement>('selRecSource').value === 'tab' ? 'tab' : 'mic';
+  state.recSource = source;
+
+  const reuseLive = Boolean(
+    state.liveMode === source && state.liveCtx && state.liveStream && state.liveSrc,
+  );
+  let ctx: AudioContext;
+  let src: MediaStreamAudioSourceNode;
+  let stream: MediaStream;
+
+  if (reuseLive) {
+    ctx = state.liveCtx!;
+    src = state.liveSrc!;
+    stream = state.liveStream!;
+    state.recOwnsStream = false;
+  } else {
+    const acquired = await acquireCaptureStream(source);
+    if (!acquired) return;
+    stream = acquired;
+    try {
+      ctx = new AudioContext();
+      src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 4096;
+      const monitorGain = ctx.createGain();
+      monitorGain.gain.value = 0;
+      src.connect(analyser);
+      src.connect(monitorGain);
+      monitorGain.connect(ctx.destination);
+      state.recCtx = ctx;
+      state.recSrc = src;
+      state.recAnalyser = analyser;
+      state.recMonitorGain = monitorGain;
+      state.recStream = stream;
+      state.recOwnsStream = true;
+      state.recSilentSinceMs = 0;
+      state.monitorOn = false;
+    } catch (err) {
+      stream.getTracks().forEach((t) => t.stop());
+      setNotice(`Could not start recording: ${(err as Error).message}`, 'err');
+      return;
+    }
+  }
+
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const ctx = new AudioContext();
-    const src = ctx.createMediaStreamSource(stream);
+    if (ctx.state === 'suspended') await ctx.resume();
+
+    if (state.recOwnsStream) {
+      const audioTrack = stream.getAudioTracks()[0];
+      const onEnded = () => {
+        void stopRecording({
+          keepBuffer: true,
+          reason:
+            source === 'tab'
+              ? 'Tab share ended — recording saved to Recording bar.'
+              : 'Microphone disconnected — recording saved to Recording bar.',
+        });
+      };
+      state.recEndHandler = onEnded;
+      if (audioTrack) {
+        state.recTrackMuted = audioTrack.muted;
+        audioTrack.addEventListener('ended', onEnded, { once: true });
+        audioTrack.addEventListener('mute', () => {
+          state.recTrackMuted = true;
+        });
+        audioTrack.addEventListener('unmute', () => {
+          state.recTrackMuted = false;
+          state.recSilentSinceMs = 0;
+        });
+      }
+    }
+
     const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+
     state.recChunks = [];
     state.recTotal = 0;
     state.recSr = ctx.sampleRate;
-    state.recCtx = ctx;
-    state.recStream = stream;
+    state.recProc = proc;
+    state.recSilentGain = silentGain;
     state.recActive = true;
     state.recStartMs = performance.now();
+    state.lastModeBadgeKey = '';
+
     proc.onaudioprocess = (ev) => {
       if (!state.recActive) return;
       const copy = new Float32Array(ev.inputBuffer.getChannelData(0));
       state.recChunks.push(copy);
       state.recTotal += copy.length;
     };
+    // Route through silentGain(0) so onaudioprocess fires cleanly without feedback or echo.
     src.connect(proc);
-    proc.connect(ctx.destination);
-    btn.classList.add('is-recording');
-    label.textContent = 'Stop & Analyze';
+    proc.connect(silentGain);
+    silentGain.connect(ctx.destination);
+
+    if (state.recOwnsStream) {
+      liveTracker.reset();
+      state.lastPitchMs = 0;
+      renderLiveReadout(null);
+      renderLiveTranscriptStrip();
+      const analyser = state.recAnalyser!;
+      const td = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+      const fd = new Float32Array(new ArrayBuffer(analyser.frequencyBinCount * 4));
+      const tick = () => {
+        if (!state.recActive || !state.recCtx || !state.recAnalyser) return;
+        processLiveAudioFrame(
+          state.recCtx,
+          state.recAnalyser,
+          td,
+          fd,
+          source,
+          state.recTrackMuted,
+          true,
+          false,
+        );
+        state.recRaf = requestAnimationFrame(tick);
+      };
+      tick();
+    }
+
+    el('btnRecord').classList.add('is-recording');
+    el('btnRecordLabel').textContent = 'Stop';
+    el('btnRecDiscard').classList.remove('hidden');
+    el<HTMLSelectElement>('selRecSource').disabled = true;
+    el('recTimer').textContent = '00:00.0';
     el('recTimer').classList.remove('hidden');
+    updateMonitorUi();
+    updateModeBadge(
+      source,
+      state.recOwnsStream ? state.recTrackMuted : state.liveTrackMuted,
+      false,
+      true,
+    );
     state.recTimerId = window.setInterval(() => {
       el('recTimer').textContent = formatTime((performance.now() - state.recStartMs) / 1000);
     }, 100);
   } catch (err) {
-    setNotice(`Microphone unavailable: ${(err as Error).message}`, 'err');
+    setNotice(`Recording failed: ${(err as Error).message}`, 'err');
+    await stopRecording({ keepBuffer: false });
+  }
+}
+
+async function toggleRecord(): Promise<void> {
+  if (state.recActive) {
+    await stopRecording({ keepBuffer: true });
+    return;
+  }
+  await startRecording();
+}
+
+async function analyzeRecordedClip(): Promise<void> {
+  if (!state.recBlob) return;
+  const analyzeBtn = el<HTMLButtonElement>('btnRecAnalyze');
+  const sendBtn = el<HTMLButtonElement>('btnLiveSendScore');
+  analyzeBtn.disabled = true;
+  sendBtn.disabled = true;
+  try {
+    await uploadBlob(state.recBlob, 'recording.wav');
+  } finally {
+    analyzeBtn.disabled = false;
+    sendBtn.disabled = !state.recBlob;
   }
 }
 
@@ -1231,6 +1972,7 @@ function playEdited(): void {
   }
   if (!state.score?.tab_notes.length) return;
   audioEl.pause();
+  if (!recPreviewAudio.paused) recPreviewAudio.pause();
   const ctx = new AudioContext();
   const base = ctx.currentTime + 0.05;
   const startSec = audioEl.currentTime || 0;
@@ -1351,12 +2093,60 @@ function bindEvents(): void {
   el('noticeDismiss').addEventListener('click', () => el('statusNotice').classList.add('hidden'));
   el('btnUpload').addEventListener('click', () => el<HTMLInputElement>('fileInput').click());
   el<HTMLInputElement>('fileInput').addEventListener('change', (ev) => {
-    const file = (ev.target as HTMLInputElement).files?.[0];
+    const input = ev.target as HTMLInputElement;
+    const file = input.files?.[0];
     if (file) void uploadBlob(file, file.name);
+    input.value = '';
   });
   el('btnRecord').addEventListener('click', () => void toggleRecord());
+  el('btnRecDiscard').addEventListener('click', () => void clearAllRecording());
   el('btnMic').addEventListener('click', () => void startLive('mic'));
   el('btnTabAudio').addEventListener('click', () => void startLive('tab'));
+  el('btnMonitor').addEventListener('click', () => void toggleMonitor());
+  el('btnRecAnalyze').addEventListener('click', () => void analyzeRecordedClip());
+  el('btnRecClear').addEventListener('click', () => void clearAllRecording());
+  el('btnRecPlay').addEventListener('click', () => {
+    if (!state.recBlobUrl) return;
+    if (recPreviewAudio.paused) {
+      audioEl.pause();
+      stopEdited();
+      void recPreviewAudio.play();
+    } else {
+      recPreviewAudio.pause();
+    }
+  });
+  recPreviewAudio.addEventListener('play', () => setRecPreviewState(true));
+  recPreviewAudio.addEventListener('pause', () => setRecPreviewState(false));
+  recPreviewAudio.addEventListener('ended', () => setRecPreviewState(false));
+
+  el('btnLiveTranscribe').addEventListener('click', () => {
+    state.liveTranscribeOn = !state.liveTranscribeOn;
+    const btn = el<HTMLButtonElement>('btnLiveTranscribe');
+    btn.classList.toggle('is-active', state.liveTranscribeOn);
+    btn.setAttribute('aria-pressed', state.liveTranscribeOn ? 'true' : 'false');
+    if (!state.liveTranscribeOn) {
+      if (liveTracker.endActiveNote()) renderLiveTranscriptStrip();
+      renderLiveReadout(null);
+    } else if (!state.liveCtx && !state.recActive) {
+      renderLiveReadout(null);
+    }
+    state.lastModeBadgeKey = '';
+    updateModeBadge(
+      state.liveMode ?? (state.recActive ? state.recSource : null),
+      state.liveCtx ? state.liveTrackMuted : state.recTrackMuted,
+      false,
+      state.recActive,
+    );
+  });
+  el('btnLiveClear').addEventListener('click', clearLiveTranscript);
+  el('btnLiveSendScore').addEventListener('click', () => void analyzeRecordedClip());
+  el<HTMLSelectElement>('selInstrument').addEventListener('change', (ev) => {
+    const inst = (ev.target as HTMLSelectElement).value;
+    liveTracker.recomputePositions(inst, state.capo);
+    renderLiveTranscriptStrip();
+    const cur = liveTracker.getCurrent();
+    if (cur) renderLiveReadout(cur);
+  });
 
   const btnReanalyze = el<HTMLButtonElement>('btnReanalyze');
   btnReanalyze.addEventListener('click', async () => {
@@ -1425,16 +2215,16 @@ function bindEvents(): void {
       if (d?.official_url) links.push({ label: 'Open Link', url: d.official_url });
       if (d?.youtube_search_url) links.push({ label: 'Find on YouTube', url: d.youtube_search_url });
       if (d?.search_links) links.push(...d.search_links);
+      const rawMsg = d?.message || d?.error || res.error || 'Source unavailable.';
+      const msg =
+        d?.code === 'ytdlp_disabled' || rawMsg.includes('--allow-ytdlp')
+          ? 'Direct URL import is unavailable on this server. Click Tab Audio to capture playback directly, or load a local audio file you own.'
+          : rawMsg;
       const captureAction =
         d?.supports_live_tab_capture || d?.code === 'ytdlp_disabled' || d?.code === 'ytdlp_missing'
           ? { label: 'Capture Tab Audio', onClick: () => void startLive('tab') }
           : undefined;
-      setNotice(
-        d?.message || d?.error || res.error || 'Source unavailable.',
-        res.ok ? 'info' : 'warn',
-        links,
-        captureAction,
-      );
+      setNotice(msg, res.ok ? 'info' : 'warn', links, captureAction);
     } finally {
       btnUrlGo.disabled = false;
       btnUrlGo.textContent = 'Import';
@@ -1442,8 +2232,13 @@ function bindEvents(): void {
   });
 
   el('btnPlay').addEventListener('click', () => {
-    if (audioEl.paused) void audioEl.play();
-    else audioEl.pause();
+    if (audioEl.paused) {
+      if (!recPreviewAudio.paused) recPreviewAudio.pause();
+      stopEdited();
+      void audioEl.play();
+    } else {
+      audioEl.pause();
+    }
   });
   audioEl.addEventListener('play', () => setPlayButtonState(true));
   audioEl.addEventListener('pause', () => setPlayButtonState(false));
@@ -1514,6 +2309,10 @@ function bindEvents(): void {
 
   el<HTMLSelectElement>('selCapo').addEventListener('change', (ev) => {
     state.capo = clamp(Math.round(Number((ev.target as HTMLSelectElement).value) || 0), 0, 12);
+    liveTracker.recomputePositions(el<HTMLSelectElement>('selInstrument').value, state.capo);
+    renderLiveTranscriptStrip();
+    const cur = liveTracker.getCurrent();
+    if (cur) renderLiveReadout(cur);
     updateSelectionUi();
     renderScore();
   });

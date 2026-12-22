@@ -34,13 +34,15 @@ struct WebServerConfig {
   bool loop = true;
   bool allow_ffmpeg = true;
   std::string ffmpeg_path = "ffmpeg";
-  bool allow_ytdlp = false;
+  bool allow_ytdlp = true;
   std::string ytdlp_path = "yt-dlp";
   bool allow_direct_url = true;
   bool enable_spotify_oembed = true;
   std::string curl_path = "curl";
   std::string default_unet_model;
   std::string default_cnn_model;
+  std::string default_onnx_sep_model;
+  std::string default_onnx_transcribe_model;
   std::uint64_t max_upload_bytes = 64ULL * 1024ULL * 1024ULL;
   double max_audio_duration_sec = 600.0;
   std::string web_dist_dir;
@@ -119,7 +121,12 @@ class WebServer {
       const overtone::analysis::LiveAnalyzer& analyzer) const;
   void ReplaceSession(std::shared_ptr<overtone::analysis::LiveAnalyzer> next);
   std::string CurrentSnapshotJson();
-  std::string ResolveModelPath(const std::string& backend) const;
+  std::string ResolveModelPath(const std::string& backend,
+                               bool is_separator) const;
+  bool ValidatePipelineSelection(const std::string& instrument,
+                                 const std::string& sep,
+                                 const std::string& tr,
+                                 std::string* out_err) const;
 
   WebServerConfig config_;
   SocketRuntime runtime_;

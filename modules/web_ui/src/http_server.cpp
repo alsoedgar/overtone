@@ -6,6 +6,8 @@
 #include "overtone/core/audio_io.h"
 #include "overtone/core/process.h"
 #include "overtone/core/wav.h"
+#include "overtone/separation/onnx_demucs_separator.h"
+#include "overtone/transcription/basic_pitch_decoder.h"
 #include "url_guard.h"
 
 #include <algorithm>
@@ -434,15 +436,22 @@ bool IsValidStemName(const std::string& stem) {
 }
 
 bool IsValidInstrument(const std::string& s) {
-  return s == "guitar" || s == "dropd" || s == "bass" || s == "ukulele";
+  return s == "guitar" || s == "dropd" || s == "bass" || s == "ukulele" ||
+         s == "vocals";
 }
 
 bool IsValidSeparator(const std::string& s) {
-  return s == "hpss" || s == "unet";
+  return s == "hpss" || s == "unet" || s == "onnx";
 }
 
 bool IsValidTranscriber(const std::string& s) {
-  return s == "yin" || s == "poly" || s == "cnn";
+  return s == "yin" || s == "poly" || s == "cnn" || s == "onnx";
+}
+
+bool HasExistingFile(const std::string& path) {
+  if (path.empty()) return false;
+  std::error_code ec;
+  return fs::is_regular_file(fs::path(path), ec) && !ec;
 }
 
 std::string SafeJsonString(const JsonValue* obj, const char* key,
@@ -864,10 +873,55 @@ std::string WebServer::url() const {
   return "http://" + host + ":" + std::to_string(bound_port_) + "/";
 }
 
-std::string WebServer::ResolveModelPath(const std::string& backend) const {
+std::string WebServer::ResolveModelPath(const std::string& backend,
+                                        bool is_separator) const {
   if (backend == "unet") return config_.default_unet_model;
   if (backend == "cnn") return config_.default_cnn_model;
+  if (backend == "onnx") {
+    return is_separator ? config_.default_onnx_sep_model
+                        : config_.default_onnx_transcribe_model;
+  }
   return {};
+}
+
+bool WebServer::ValidatePipelineSelection(const std::string& instrument,
+                                          const std::string& sep,
+                                          const std::string& tr,
+                                          std::string* out_err) const {
+  if (!IsValidInstrument(instrument) || !IsValidSeparator(sep) ||
+      !IsValidTranscriber(tr)) {
+    *out_err = "Invalid pipeline selection";
+    return false;
+  }
+  if (sep == "onnx") {
+    if (!overtone::separation::OnnxDemucsSeparator::IsAvailable()) {
+      *out_err =
+          "ONNX separator is disabled in this build; rebuild with "
+          "-DOVERTONE_USE_ONNXRUNTIME=ON.";
+      return false;
+    }
+    if (!HasExistingFile(config_.default_onnx_sep_model)) {
+      *out_err =
+          "ONNX separator model not found; place "
+          "htdemucs_6s_fp16weights.onnx in models/onnx/ or pass --sep-model.";
+      return false;
+    }
+  }
+  if (tr == "onnx") {
+    if (!overtone::transcription::OnnxBasicPitchTranscriber::IsAvailable()) {
+      *out_err =
+          "ONNX transcriber is disabled in this build; rebuild with "
+          "-DOVERTONE_USE_ONNXRUNTIME=ON.";
+      return false;
+    }
+    if (!HasExistingFile(config_.default_onnx_transcribe_model)) {
+      *out_err =
+          "ONNX transcriber model not found; place basic_pitch_nmp.onnx in "
+          "models/onnx/ or pass --transcribe-model.";
+      return false;
+    }
+  }
+  return true;
 }
 
 std::shared_ptr<overtone::analysis::LiveAnalyzer> WebServer::GetActiveAnalyzer(
@@ -966,6 +1020,13 @@ std::string WebServer::BuildStatusJson(
       overtone::core::IsExecutableAvailable(config_.ytdlp_path);
   const bool curl_ok =
       overtone::core::IsExecutableAvailable(config_.curl_path);
+  const bool onnx_sep_ok =
+      overtone::separation::OnnxDemucsSeparator::IsAvailable() &&
+      HasExistingFile(config_.default_onnx_sep_model);
+  const bool onnx_tr_ok =
+      overtone::transcription::OnnxBasicPitchTranscriber::IsAvailable() &&
+      HasExistingFile(config_.default_onnx_transcribe_model);
+  const bool onnx_ok = onnx_sep_ok || onnx_tr_ok;
   std::ostringstream out;
   out.imbue(std::locale::classic());
   out << "{\"ok\":true,\"session_rev\":" << rev << ",\"track_title\":\""
@@ -988,6 +1049,9 @@ std::string WebServer::BuildStatusJson(
       << ",\"curl_available\":" << (curl_ok ? "true" : "false")
       << ",\"direct_url_allowed\":"
       << (config_.allow_direct_url ? "true" : "false")
+      << ",\"onnx_available\":" << (onnx_ok ? "true" : "false")
+      << ",\"onnx_sep_available\":" << (onnx_sep_ok ? "true" : "false")
+      << ",\"onnx_transcribe_available\":" << (onnx_tr_ok ? "true" : "false")
       << ",\"supported_providers\":[\"youtube\",\"spotify\",\"soundcloud\","
          "\"bandcamp\",\"vimeo\",\"direct\"]"
       << ",\"stems\":[\"mix\",\"vocals\",\"bass\",\"drums\",\"other\"]}";
@@ -1280,9 +1344,9 @@ void WebServer::HandleUpload(SocketHandle client, const HttpRequest& req,
   if (sep.empty()) sep = "hpss";
   std::string tr = req.QueryParam("transcribe");
   if (tr.empty()) tr = "poly";
-  if (!IsValidInstrument(instrument) || !IsValidSeparator(sep) ||
-      !IsValidTranscriber(tr)) {
-    SendJsonError(client, 400, "Bad Request", "Invalid pipeline selection");
+  std::string pipe_err;
+  if (!ValidatePipelineSelection(instrument, sep, tr, &pipe_err)) {
+    SendJsonError(client, 400, "Bad Request", pipe_err);
     return;
   }
 
@@ -1361,9 +1425,9 @@ void WebServer::HandleUpload(SocketHandle client, const HttpRequest& req,
   acfg.track_title = title;
   acfg.instrument = instrument;
   acfg.separator_backend = sep;
-  acfg.separator_model_path = ResolveModelPath(sep);
+  acfg.separator_model_path = ResolveModelPath(sep, true);
   acfg.transcriber_backend = tr;
-  acfg.transcriber_model_path = ResolveModelPath(tr);
+  acfg.transcriber_model_path = ResolveModelPath(tr, false);
 
   try {
     auto next =
@@ -1418,14 +1482,15 @@ void WebServer::HandleReanalyze(SocketHandle client, const HttpRequest& req) {
       SafeJsonString(&doc, "separator", acfg.separator_backend);
   acfg.transcriber_backend =
       SafeJsonString(&doc, "transcriber", acfg.transcriber_backend);
-  if (!IsValidInstrument(acfg.instrument) ||
-      !IsValidSeparator(acfg.separator_backend) ||
-      !IsValidTranscriber(acfg.transcriber_backend)) {
-    SendJsonError(client, 400, "Bad Request", "Invalid pipeline selection");
+  std::string pipe_err;
+  if (!ValidatePipelineSelection(acfg.instrument, acfg.separator_backend,
+                                 acfg.transcriber_backend, &pipe_err)) {
+    SendJsonError(client, 400, "Bad Request", pipe_err);
     return;
   }
-  acfg.separator_model_path = ResolveModelPath(acfg.separator_backend);
-  acfg.transcriber_model_path = ResolveModelPath(acfg.transcriber_backend);
+  acfg.separator_model_path = ResolveModelPath(acfg.separator_backend, true);
+  acfg.transcriber_model_path =
+      ResolveModelPath(acfg.transcriber_backend, false);
 
   try {
     auto next = std::make_shared<overtone::analysis::LiveAnalyzer>(
@@ -1535,9 +1600,9 @@ void WebServer::FinalizeImportedAudio(SocketHandle client,
   acfg.track_title = title;
   acfg.instrument = instrument;
   acfg.separator_backend = sep;
-  acfg.separator_model_path = ResolveModelPath(sep);
+  acfg.separator_model_path = ResolveModelPath(sep, true);
   acfg.transcriber_backend = tr;
-  acfg.transcriber_model_path = ResolveModelPath(tr);
+  acfg.transcriber_model_path = ResolveModelPath(tr, false);
 
   try {
     auto next =
@@ -1784,9 +1849,9 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
   std::string instrument = SafeJsonString(&doc, "instrument", "guitar");
   std::string sep = SafeJsonString(&doc, "separator", "hpss");
   std::string tr = SafeJsonString(&doc, "transcriber", "poly");
-  if (!IsValidInstrument(instrument) || !IsValidSeparator(sep) ||
-      !IsValidTranscriber(tr)) {
-    SendJsonError(client, 400, "Bad Request", "Invalid pipeline selection");
+  std::string pipe_err;
+  if (!ValidatePipelineSelection(instrument, sep, tr, &pipe_err)) {
+    SendJsonError(client, 400, "Bad Request", pipe_err);
     return;
   }
 
@@ -1809,8 +1874,8 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
     return;
   }
 
-  // YouTube, SoundCloud, Bandcamp, and Vimeo: strictly opt-in via
-  // --allow-ytdlp with zero cookie or anti-bot bypass flags.
+  // YouTube, SoundCloud, Bandcamp, and Vimeo: enabled by default (opt out via
+  // --no-ytdlp), with zero cookie or anti-bot bypass flags.
   const std::string provider_label = ProviderDisplayName(info.provider);
   if (!config_.allow_ytdlp) {
     std::ostringstream oss;
@@ -1820,9 +1885,9 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
         << overtone::analysis::EscapeJsonString(info.canonical_url)
         << "\",\"message\":\"Direct "
         << overtone::analysis::EscapeJsonString(provider_label)
-        << " import is disabled. Restart with --allow-ytdlp (for audio you "
-           "own or have permission to analyze), upload a local file, or use "
-           "Capture Tab Audio.\"}";
+        << " import is disabled (--no-ytdlp is active). Restart without "
+           "--no-ytdlp (for audio you own or have permission to analyze), "
+           "upload a local file, or use Capture Tab Audio.\"}";
     SendHttpString(client, 403, "Forbidden",
                    "application/json; charset=utf-8", oss.str());
     return;

@@ -32,6 +32,10 @@ struct LiveAnalyzerConfig {
   bool auto_tuning_offset = true;
 };
 
+// Computes the measure length in quantized score ticks matching the quantizer.
+int ComputeMeasureTicks(int divisions,
+                        const overtone::core::TimeSignature& time_signature);
+
 class LiveAnalyzer {
  public:
   LiveAnalyzer(overtone::core::AudioBuffer mix,
@@ -40,12 +44,32 @@ class LiveAnalyzer {
   AnalysisSnapshot AnalyzeFrame(double cursor_sec,
                                 std::uint64_t frame_index = 0) const;
 
+  int SecToTick(double time_sec) const;
+  double TickToSec(int tick) const;
+  double BeatToSec(double beat) const;
+
+  std::vector<overtone::core::NoteEvent> TabNotesToNoteEvents(
+      const std::vector<overtone::core::TabNote>& tab_notes) const;
+
+  void ApplyEditedNotes(
+      std::vector<overtone::core::NoteEvent> notes,
+      const std::vector<overtone::core::TabNote>* explicit_tabs = nullptr,
+      bool resolve_tab = true);
+
+  std::vector<std::uint8_t> RenderMidiBytes() const;
+
+  const std::string& title() const { return config_.track_title; }
   const std::string& musicxml() const { return musicxml_; }
   const std::string& separator_name() const { return separator_name_; }
   const std::string& transcriber_name() const { return transcriber_name_; }
   const std::string& fallback_note() const { return fallback_note_; }
   double duration_sec() const { return duration_sec_; }
   double tempo_bpm() const { return beat_grid_.bpm; }
+  const LiveAnalyzerConfig& config() const { return config_; }
+  const overtone::core::AudioBuffer& mix() const { return mix_; }
+  const overtone::core::BeatGrid& beat_grid() const { return beat_grid_; }
+  int total_ticks() const { return total_ticks_; }
+  int max_fret() const { return tuning_.max_fret; }
   const overtone::core::KeySignature& key() const { return key_; }
   const overtone::core::StemSet& stems() const { return stems_; }
   const overtone::notation::Tuning& tuning() const { return tuning_; }
@@ -61,13 +85,16 @@ class LiveAnalyzer {
   }
 
  private:
-  int SecToTick(double time_sec) const;
+  void RebuildNotation(
+      const std::vector<overtone::core::TabNote>* explicit_tabs,
+      bool resolve_tab, bool audio_fallback);
   std::vector<float> ComputeLogBandSpectrumDb(
       const std::vector<float>& linear_mag, int sample_rate, int fft_size,
       float min_hz, float max_hz, int num_bands,
       std::vector<float>* out_centers) const;
 
   LiveAnalyzerConfig config_;
+  overtone::core::AudioBuffer mix_;
   overtone::core::AudioBuffer mix_mono_;
   overtone::core::StemSet stems_;
   overtone::core::StemSet stems_mono_;
@@ -78,6 +105,7 @@ class LiveAnalyzer {
   std::string transcriber_name_;
   std::string fallback_note_;
   overtone::core::BeatGrid beat_grid_;
+  std::vector<double> sorted_beats_;
   overtone::core::KeySignature key_;
   overtone::notation::Tuning tuning_;
   std::vector<overtone::core::NoteEvent> target_notes_;

@@ -7,8 +7,11 @@
 
 namespace overtone::analysis {
 
+class LiveAnalyzer;
+
 std::string EscapeJsonString(const std::string& input);
 std::string SnapshotToJson(const AnalysisSnapshot& snapshot);
+std::string FullScoreToJson(const LiveAnalyzer& analyzer);
 
 }  // namespace overtone::analysis
 

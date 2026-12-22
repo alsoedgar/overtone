@@ -1,8 +1,13 @@
 #include "overtone/analysis/json_writer.h"
 
+#include "overtone/analysis/live_analyzer.h"
+#include "overtone/core/types.h"
+
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <sstream>
+#include <vector>
 
 namespace overtone::analysis {
 namespace {
@@ -34,6 +39,64 @@ void AppendIntArray(std::ostringstream& out, const std::vector<int>& vals) {
   for (std::size_t i = 0; i < vals.size(); ++i) {
     if (i > 0) out << ',';
     out << vals[i];
+  }
+  out << ']';
+}
+
+void AppendDoubleArray(std::ostringstream& out, const std::vector<double>& vals,
+                       int precision = 4) {
+  out << '[';
+  for (std::size_t i = 0; i < vals.size(); ++i) {
+    if (i > 0) out << ',';
+    AppendNumber(out, vals[i], precision);
+  }
+  out << ']';
+}
+
+void AppendKeySignature(std::ostringstream& out,
+                        const overtone::core::KeySignature& key) {
+  out << "{\"name\":";
+  AppendQuoted(out, key.Name());
+  out << ",\"tonic_pitch_class\":" << key.tonic_pitch_class
+      << ",\"is_minor\":" << (key.is_minor ? "true" : "false")
+      << ",\"fifths\":" << key.fifths << ",\"correlation\":";
+  AppendNumber(out, key.correlation, 3);
+  out << '}';
+}
+
+void AppendQuantizedNotes(
+    std::ostringstream& out,
+    const std::vector<overtone::notation::QuantizedNote>& notes) {
+  out << '[';
+  for (std::size_t i = 0; i < notes.size(); ++i) {
+    if (i > 0) out << ',';
+    const auto& qn = notes[i];
+    out << "{\"midi_pitch\":" << qn.midi_pitch
+        << ",\"start_tick\":" << qn.start_tick
+        << ",\"duration_ticks\":" << qn.duration_ticks
+        << ",\"velocity\":";
+    AppendNumber(out, qn.velocity, 3);
+    out << ",\"tie_start\":" << (qn.tie_start ? "true" : "false")
+        << ",\"tie_stop\":" << (qn.tie_stop ? "true" : "false")
+        << ",\"is_chord\":" << (qn.is_chord ? "true" : "false") << '}';
+  }
+  out << ']';
+}
+
+void AppendTabNotes(std::ostringstream& out,
+                    const std::vector<overtone::core::TabNote>& tab_notes) {
+  out << '[';
+  for (std::size_t i = 0; i < tab_notes.size(); ++i) {
+    if (i > 0) out << ',';
+    const auto& tn = tab_notes[i];
+    out << "{\"string_number\":" << tn.string_number
+        << ",\"fret\":" << tn.fret
+        << ",\"midi_pitch\":" << tn.midi_pitch
+        << ",\"tick\":" << tn.tick
+        << ",\"duration_ticks\":" << tn.duration_ticks
+        << ",\"velocity\":";
+    AppendNumber(out, tn.velocity, 3);
+    out << '}';
   }
   out << ']';
 }
@@ -209,13 +272,8 @@ std::string SnapshotToJson(const AnalysisSnapshot& s) {
 
   out << ",\"tempo_bpm\":";
   AppendNumber(out, s.tempo_bpm, 2);
-  out << ",\"key\":{\"name\":";
-  AppendQuoted(out, s.key.Name());
-  out << ",\"tonic_pitch_class\":" << s.key.tonic_pitch_class
-      << ",\"is_minor\":" << (s.key.is_minor ? "true" : "false")
-      << ",\"fifths\":" << s.key.fifths << ",\"correlation\":";
-  AppendNumber(out, s.key.correlation, 3);
-  out << '}';
+  out << ",\"key\":";
+  AppendKeySignature(out, s.key);
 
   out << ",\"notation\":{\"divisions\":" << s.notation.divisions
       << ",\"beats_per_measure\":" << s.notation.beats_per_measure
@@ -228,35 +286,105 @@ std::string SnapshotToJson(const AnalysisSnapshot& s) {
   AppendQuoted(out, s.notation.tuning_name);
   out << ",\"open_midi\":";
   AppendIntArray(out, s.notation.open_midi);
-  out << ",\"notes\":[";
-  for (std::size_t i = 0; i < s.notation.notes.size(); ++i) {
-    if (i > 0) out << ',';
-    const auto& qn = s.notation.notes[i];
-    out << "{\"midi_pitch\":" << qn.midi_pitch
-        << ",\"start_tick\":" << qn.start_tick
-        << ",\"duration_ticks\":" << qn.duration_ticks
-        << ",\"velocity\":";
-    AppendNumber(out, qn.velocity, 3);
-    out << ",\"tie_start\":" << (qn.tie_start ? "true" : "false")
-        << ",\"tie_stop\":" << (qn.tie_stop ? "true" : "false")
-        << ",\"is_chord\":" << (qn.is_chord ? "true" : "false") << '}';
-  }
-  out << "],\"tab_notes\":[";
-  for (std::size_t i = 0; i < s.notation.tab_notes.size(); ++i) {
-    if (i > 0) out << ',';
-    const auto& tn = s.notation.tab_notes[i];
-    out << "{\"string_number\":" << tn.string_number
-        << ",\"fret\":" << tn.fret
-        << ",\"midi_pitch\":" << tn.midi_pitch
-        << ",\"tick\":" << tn.tick
-        << ",\"duration_ticks\":" << tn.duration_ticks
-        << ",\"velocity\":";
-    AppendNumber(out, tn.velocity, 3);
-    out << '}';
-  }
-  out << "],\"scrolling_ascii_tab\":";
+  out << ",\"notes\":";
+  AppendQuantizedNotes(out, s.notation.notes);
+  out << ",\"tab_notes\":";
+  AppendTabNotes(out, s.notation.tab_notes);
+  out << ",\"scrolling_ascii_tab\":";
   AppendQuoted(out, s.notation.scrolling_ascii_tab);
   out << "}}";
+  return out.str();
+}
+
+std::string FullScoreToJson(const LiveAnalyzer& analyzer) {
+  std::vector<overtone::notation::QuantizedNote> quantized_notes;
+  for (const auto& measure : analyzer.score().measures) {
+    quantized_notes.insert(quantized_notes.end(), measure.notes.begin(),
+                           measure.notes.end());
+  }
+
+  std::ostringstream out;
+  out << "{\"title\":";
+  AppendQuoted(out, analyzer.title());
+  out << ",\"separator_name\":";
+  AppendQuoted(out, analyzer.separator_name());
+  out << ",\"transcriber_name\":";
+  AppendQuoted(out, analyzer.transcriber_name());
+  out << ",\"fallback_note\":";
+  AppendQuoted(out, analyzer.fallback_note());
+  out << ",\"duration_sec\":";
+  AppendNumber(out, analyzer.duration_sec(), 4);
+  out << ",\"tempo_bpm\":";
+  AppendNumber(out, analyzer.tempo_bpm(), 2);
+  out << ",\"divisions\":" << std::max(1, analyzer.score().divisions)
+      << ",\"beats_per_measure\":"
+      << std::max(1, analyzer.score().time_signature.numerator)
+      << ",\"beat_type\":"
+      << std::max(1, analyzer.score().time_signature.denominator)
+      << ",\"total_ticks\":" << analyzer.total_ticks()
+      << ",\"tuning_name\":";
+  AppendQuoted(out, analyzer.tuning().name);
+  out << ",\"open_midi\":";
+  AppendIntArray(out, analyzer.tuning().open_midi);
+  out << ",\"max_fret\":" << analyzer.max_fret()
+      << ",\"beats_sec\":";
+  AppendDoubleArray(out, analyzer.beat_grid().beats_sec, 4);
+  out << ",\"key\":";
+  AppendKeySignature(out, analyzer.key());
+
+  out << ",\"notes\":[";
+  const auto& notes = analyzer.target_notes();
+  for (std::size_t i = 0; i < notes.size(); ++i) {
+    if (i > 0) out << ',';
+    const auto& n = notes[i];
+    out << "{\"midi_pitch\":" << n.midi_pitch << ",\"note_name\":";
+    AppendQuoted(out, overtone::core::MidiToNoteName(n.midi_pitch));
+    out << ",\"start_sec\":";
+    AppendNumber(out, n.start_sec, 4);
+    out << ",\"end_sec\":";
+    AppendNumber(out, n.end_sec, 4);
+    out << ",\"velocity\":";
+    AppendNumber(out, n.velocity, 3);
+    out << ",\"confidence\":";
+    AppendNumber(out, n.confidence, 3);
+    out << ",\"instrument\":";
+    AppendQuoted(out, n.instrument);
+    out << ",\"pitch_bends\":[";
+    for (std::size_t j = 0; j < n.pitch_bends.size(); ++j) {
+      if (j > 0) out << ',';
+      out << "{\"time_sec\":";
+      AppendNumber(out, n.pitch_bends[j].time_sec, 4);
+      out << ",\"cents\":";
+      AppendNumber(out, n.pitch_bends[j].cents, 2);
+      out << '}';
+    }
+    out << "]}";
+  }
+  out << "],\"quantized_notes\":";
+  AppendQuantizedNotes(out, quantized_notes);
+  out << ",\"tab_notes\":";
+  AppendTabNotes(out, analyzer.tab_notes());
+
+  out << ",\"chords\":[";
+  const auto& chords = analyzer.chords();
+  for (std::size_t i = 0; i < chords.size(); ++i) {
+    if (i > 0) out << ',';
+    const auto& ch = chords[i];
+    out << "{\"start_sec\":";
+    AppendNumber(out, ch.start_sec, 4);
+    out << ",\"end_sec\":";
+    AppendNumber(out, ch.end_sec, 4);
+    out << ",\"symbol\":";
+    AppendQuoted(out, ch.symbol);
+    out << ",\"root_pitch_class\":" << ch.root_pitch_class
+        << ",\"bass_pitch_class\":" << ch.bass_pitch_class
+        << ",\"confidence\":";
+    AppendNumber(out, ch.confidence, 3);
+    out << ",\"pitch_classes\":";
+    AppendIntArray(out, ch.pitch_classes);
+    out << '}';
+  }
+  out << "]}";
   return out.str();
 }
 

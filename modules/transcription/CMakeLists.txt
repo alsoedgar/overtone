@@ -25,4 +25,16 @@ if(OVERTONE_BUILD_TESTS)
     target_link_libraries(test_transcription PRIVATE ovt_transcription)
     overtone_copy_onnx_dlls(test_transcription)
     add_test(NAME transcription_unit_tests COMMAND test_transcription)
+
+    set(OVERTONE_TEST_BASIC_PITCH_MODEL "" CACHE FILEPATH
+        "Optional Basic Pitch ONNX model for transcription model tests")
+    if(TARGET ovt_onnxruntime AND OVERTONE_TEST_BASIC_PITCH_MODEL)
+        get_filename_component(test_bp_path "${OVERTONE_TEST_BASIC_PITCH_MODEL}"
+                               ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+        add_executable(test_basic_pitch_model tests/test_basic_pitch_model.cpp)
+        target_link_libraries(test_basic_pitch_model PRIVATE ovt_transcription)
+        overtone_copy_onnx_dlls(test_basic_pitch_model)
+        add_test(NAME transcription_model_test
+                 COMMAND test_basic_pitch_model "${test_bp_path}")
+    endif()
 endif()

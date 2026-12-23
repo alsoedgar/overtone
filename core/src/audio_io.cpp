@@ -28,6 +28,11 @@ constexpr std::size_t kMaxProbeBytes = 65536;
 constexpr int kVersionTimeoutMs = 5000;
 constexpr int kProbeTimeoutMs = 15000;
 
+constexpr int kMinValidSampleRate = 8000;
+constexpr int kMaxValidSampleRate = 384000;
+constexpr int kMinValidChannels = 1;
+constexpr int kMaxValidChannels = 16;
+
 bool HasWebmEbmlMagic(const std::uint8_t* data, std::size_t size) {
   return data != nullptr && size >= 4 && data[0] == 0x1Au &&
          data[1] == 0x45u && data[2] == 0xDFu && data[3] == 0xA3u;
@@ -156,6 +161,135 @@ bool ProbeAudioStreamParams(const std::string& ffprobe_path,
     }
   }
   return sample_rate > 0 && channels > 0;
+}
+
+std::string TrimAscii(const std::string& s) {
+  std::size_t start = 0;
+  while (start < s.size() &&
+         std::isspace(static_cast<unsigned char>(s[start]))) {
+    ++start;
+  }
+  std::size_t end = s.size();
+  while (end > start &&
+         std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+    --end;
+  }
+  return s.substr(start, end - start);
+}
+
+bool ParsePositiveInt(const std::string& text, int& value) {
+  if (text.empty()) return false;
+  std::int64_t acc = 0;
+  for (char c : text) {
+    if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    acc = acc * 10 + (c - '0');
+    if (acc > 1000000) return false;
+  }
+  if (acc <= 0) return false;
+  value = static_cast<int>(acc);
+  return true;
+}
+
+int ParseChannelCountToken(const std::string& raw_token) {
+  std::string token = ToLowerAscii(TrimAscii(raw_token));
+  const std::size_t paren_pos = token.find('(');
+  if (paren_pos != std::string::npos) {
+    token = TrimAscii(token.substr(0, paren_pos));
+  }
+  if (token == "mono") return 1;
+  if (token == "stereo") return 2;
+  if (token == "2.1" || token == "3.0") return 3;
+  if (token == "quad" || token == "4.0") return 4;
+  if (token == "5.0") return 5;
+  if (token == "5.1") return 6;
+  if (token == "6.1") return 7;
+  if (token == "7.1") return 8;
+  for (const char* suffix : {" channels", " channel"}) {
+    const std::size_t suffix_len = std::strlen(suffix);
+    if (token.size() > suffix_len &&
+        token.compare(token.size() - suffix_len, suffix_len, suffix) == 0) {
+      int ch = 0;
+      const std::string count_str =
+          TrimAscii(token.substr(0, token.size() - suffix_len));
+      if (ParsePositiveInt(count_str, ch)) {
+        return ch;
+      }
+    }
+  }
+  return 0;
+}
+
+bool ProbeAudioStreamParamsViaFfmpeg(const std::string& ffmpeg_path,
+                                     const std::string& path, int& sample_rate,
+                                     int& channels) {
+  const std::vector<std::string> args = {
+      "-nostdin",
+      "-hide_banner",
+      "-protocol_whitelist",
+      "file,pipe",
+      "-i",
+      SafeCliPathArg(path),
+  };
+  ProcessOptions opts;
+  opts.timeout_ms = kProbeTimeoutMs;
+  opts.max_stderr_bytes = kMaxProbeBytes;
+  opts.capture_stdout = false;
+  opts.capture_stderr = true;
+  const ProcessResult res = RunProcess(ffmpeg_path, args, opts);
+  // ffmpeg exits non-zero when invoked with -i and no output file; stderr
+  // still contains the probed stream descriptions.
+  if (!res.spawned || res.timed_out) {
+    return false;
+  }
+
+  std::istringstream iss(res.stderr_text);
+  std::string line;
+  while (std::getline(iss, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.find("Stream #") == std::string::npos) continue;
+    const std::size_t audio_pos = line.find("Audio:");
+    if (audio_pos == std::string::npos) continue;
+
+    std::vector<std::string> fields;
+    std::size_t pos = audio_pos + 6;
+    while (pos <= line.size()) {
+      const std::size_t comma = line.find(',', pos);
+      if (comma == std::string::npos) {
+        fields.push_back(TrimAscii(line.substr(pos)));
+        break;
+      }
+      fields.push_back(TrimAscii(line.substr(pos, comma - pos)));
+      pos = comma + 1;
+    }
+
+    int parsed_sr = 0;
+    int parsed_ch = 0;
+    std::size_t sr_field_idx = fields.size();
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+      const std::string lower = ToLowerAscii(fields[i]);
+      const std::size_t hz_pos = lower.find(" hz");
+      if (hz_pos != std::string::npos) {
+        const std::string sr_str = TrimAscii(fields[i].substr(0, hz_pos));
+        if (ParsePositiveInt(sr_str, parsed_sr)) {
+          sr_field_idx = i;
+          break;
+        }
+      }
+    }
+    if (sr_field_idx < fields.size()) {
+      for (std::size_t i = sr_field_idx + 1; i < fields.size(); ++i) {
+        parsed_ch = ParseChannelCountToken(fields[i]);
+        if (parsed_ch > 0) break;
+      }
+    }
+    if (parsed_sr >= kMinValidSampleRate && parsed_sr <= kMaxValidSampleRate &&
+        parsed_ch >= kMinValidChannels && parsed_ch <= kMaxValidChannels) {
+      sample_rate = parsed_sr;
+      channels = parsed_ch;
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -339,10 +473,15 @@ AudioBuffer FfmpegDecoder::Decode(const std::string& path,
     int probed_sr = 0;
     int probed_ch = 0;
     const std::string ffprobe = ResolveFfprobePath(options);
-    if (!ProbeAudioStreamParams(ffprobe, path, probed_sr, probed_ch)) {
+    const bool probed =
+        ProbeAudioStreamParams(ffprobe, path, probed_sr, probed_ch) ||
+        ProbeAudioStreamParamsViaFfmpeg(options.ffmpeg_path, path, probed_sr,
+                                        probed_ch);
+    if (!probed) {
       throw std::runtime_error(
           "Failed to probe " + std::string(AudioFormatName(format)) +
           " stream metadata for '" + path + "' using '" + ffprobe +
+          "' or '" + options.ffmpeg_path +
           "'. Convert the file to WAV or install ffmpeg/ffprobe.");
     }
     if (sample_rate <= 0) sample_rate = probed_sr;

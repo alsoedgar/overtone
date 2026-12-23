@@ -63,7 +63,10 @@ constexpr char kIndexCspHeader[] =  // NOLINT(whitespace/indent_namespace)
     "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "  // NOLINT
     "font-src 'self' data:; "  // NOLINT
     "media-src 'self' blob:; worker-src 'self' blob:; "  // NOLINT
-    "connect-src 'self'; img-src 'self' data: blob: https://i.scdn.co; "  // NOLINT
+    "connect-src 'self'; img-src 'self' data: blob: "  // NOLINT
+    "https://i.scdn.co https://i.ytimg.com https://i9.ytimg.com "  // NOLINT
+    "https://i1.sndcdn.com https://i2.sndcdn.com https://i3.sndcdn.com "  // NOLINT
+    "https://i4.sndcdn.com https://f4.bcbits.com https://i.vimeocdn.com; "  // NOLINT
     "frame-ancestors 'none'\r\n";  // NOLINT
 
 namespace fs = std::filesystem;
@@ -631,14 +634,128 @@ std::string SanitizeMetadataField(std::string_view raw,
   return trimmed;
 }
 
-bool IsSafeSpotifyThumbnailUrl(std::string_view url) {
-  constexpr std::string_view kPrefix = "https://i.scdn.co/";
+bool IsSafeThumbnailUrl(std::string_view url) {
+  constexpr std::string_view kPrefix = "https://";
   if (url.size() <= kPrefix.size() || url.size() > 512u) return false;
   if (url.substr(0, kPrefix.size()) != kPrefix) return false;
   for (unsigned char c : url) {
-    if (c <= 0x20u || c == 0x7Fu || c == '\\' || c == '"') return false;
+    if (c <= 0x20u || c == 0x7Fu || c == '\\' || c == '"' || c == '\'') {
+      return false;
+    }
+  }
+  const std::string_view rest = url.substr(kPrefix.size());
+  const std::size_t slash = rest.find('/');
+  if (slash == std::string_view::npos || slash == 0 ||
+      slash + 1 >= rest.size()) {
+    return false;
+  }
+  const std::string host = ToLowerAscii(rest.substr(0, slash));
+  static constexpr const char* kSafeHosts[] = {
+      "i.scdn.co",     "i.ytimg.com",   "i9.ytimg.com",
+      "i1.sndcdn.com", "i2.sndcdn.com", "i3.sndcdn.com",
+      "i4.sndcdn.com", "f4.bcbits.com", "i.vimeocdn.com",
+  };
+  for (const char* allowed : kSafeHosts) {
+    if (host == allowed) return true;
+  }
+  return false;
+}
+
+bool IsSafeSourceUrl(std::string_view url) {
+  std::string_view rest;
+  if (url.rfind("https://", 0) == 0) {
+    rest = url.substr(8);
+  } else if (url.rfind("http://", 0) == 0) {
+    rest = url.substr(7);
+  } else {
+    return false;
+  }
+  if (rest.empty() || url.size() > 1024u) return false;
+  if (rest.front() == '/' || rest.front() == '?' || rest.front() == '#') {
+    return false;
+  }
+  for (unsigned char c : url) {
+    if (c <= 0x20u || c == 0x7Fu || c == '\\' || c == '"' || c == '\'') {
+      return false;
+    }
   }
   return true;
+}
+
+std::string CleanPrintedMetadataField(std::string_view raw) {
+  std::string trimmed = TrimAscii(raw);
+  if (trimmed.empty() || trimmed == "NA") return {};
+  return trimmed;
+}
+
+std::vector<std::string> SplitLinesAscii(std::string_view raw) {
+  std::vector<std::string> lines;
+  std::size_t pos = 0;
+  while (pos <= raw.size()) {
+    const std::size_t nl = raw.find('\n', pos);
+    const std::size_t end = (nl == std::string_view::npos) ? raw.size() : nl;
+    std::string_view line = raw.substr(pos, end - pos);
+    if (!line.empty() && line.back() == '\r') {
+      line.remove_suffix(1);
+    }
+    lines.emplace_back(line);
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
+  }
+  return lines;
+}
+
+std::string DetectHardwareGpuNameImpl() {
+  std::string nvidia_smi;
+#ifdef _WIN32
+  const fs::path sys_smi("C:/Windows/System32/nvidia-smi.exe");
+  std::error_code ec;
+  if (fs::is_regular_file(sys_smi, ec) && !ec) {
+    nvidia_smi = sys_smi.string();
+  } else if (overtone::core::IsExecutableAvailable("nvidia-smi")) {
+    nvidia_smi = "nvidia-smi";
+  }
+#else
+  if (overtone::core::IsExecutableAvailable("nvidia-smi")) {
+    nvidia_smi = "nvidia-smi";
+  }
+#endif
+  if (nvidia_smi.empty()) return {};
+
+  overtone::core::ProcessOptions popts;
+  popts.timeout_ms = 2000;
+  popts.max_stdout_bytes = 4096;
+  popts.max_stderr_bytes = 1024;
+  const auto proc = overtone::core::RunProcess(
+      nvidia_smi, {"--query-gpu=name", "--format=csv,noheader"}, popts);
+  if (!proc.spawned || proc.timed_out || proc.stdout_limit_exceeded ||
+      proc.exit_code != 0 || proc.stdout_bytes.empty()) {
+    return {};
+  }
+  std::string out(proc.stdout_bytes.begin(), proc.stdout_bytes.end());
+  const auto nl = out.find_first_of("\r\n");
+  if (nl != std::string::npos) out.resize(nl);
+  return SanitizeMetadataField(out, 128u);
+}
+
+const std::string& DetectHardwareGpuName() {
+  static const std::string kCached = DetectHardwareGpuNameImpl();
+  return kCached;
+}
+
+std::shared_ptr<overtone::analysis::LiveAnalyzer> MakeEmptyAnalyzer() {
+  overtone::core::AudioBuffer empty_mix;
+  empty_mix.sample_rate = 16000;
+  empty_mix.channels = 1;
+  overtone::analysis::LiveAnalyzerConfig acfg;
+  acfg.track_title = "No track loaded";
+  return std::make_shared<overtone::analysis::LiveAnalyzer>(
+      std::move(empty_mix), acfg);
+}
+
+bool IsEmptyPlaceholder(const overtone::analysis::LiveAnalyzer& analyzer) {
+  return analyzer.duration_sec() <= 0.0 &&
+         analyzer.title() == "No track loaded";
 }
 
 struct SpotifyOembed {
@@ -692,7 +809,7 @@ SpotifyOembed FetchSpotifyOembed(const std::string& curl_path,
   result.author_name =
       SanitizeMetadataField(SafeJsonString(&doc, "author_name"));
   const std::string thumb = SafeJsonString(&doc, "thumbnail_url");
-  if (IsSafeSpotifyThumbnailUrl(thumb)) {
+  if (IsSafeThumbnailUrl(thumb)) {
     result.thumbnail_url = thumb;
   }
   result.ok = !result.title.empty() || !result.author_name.empty() ||
@@ -875,6 +992,11 @@ WebServer::WebServer(std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer,
   config_.stream_fps = std::clamp(config_.stream_fps, 2, 30);
   playing_ = config_.autoplay;
   if (active_analyzer_) {
+    TrackEntry entry;
+    entry.id = "track-1";
+    entry.analyzer = active_analyzer_;
+    active_track_id_ = entry.id;
+    tracks_.push_back(std::move(entry));
     latest_snapshot_json_ = overtone::analysis::SnapshotToJson(
         active_analyzer_->AnalyzeFrame(0.0, 0));
   }
@@ -898,6 +1020,11 @@ bool WebServer::Start(std::string* out_error) {
   if (listen_sock_ == kInvalidSocket) return false;
 
   running_.store(true);
+  gpu_probe_thread_ = std::thread([this]() {
+    const std::string name = DetectHardwareGpuName();
+    std::lock_guard<std::mutex> lock(gpu_mutex_);
+    gpu_device_name_ = name;
+  });
   playback_thread_ = std::thread(&WebServer::PlaybackLoop, this);
   accept_thread_ = std::thread(&WebServer::AcceptLoop, this);
   return true;
@@ -923,6 +1050,7 @@ void WebServer::Stop() {
   }
   if (accept_thread_.joinable()) accept_thread_.join();
   if (playback_thread_.joinable()) playback_thread_.join();
+  if (gpu_probe_thread_.joinable()) gpu_probe_thread_.join();
 
   std::vector<std::unique_ptr<ClientEntry>> pending;
   {
@@ -946,6 +1074,22 @@ void WebServer::Stop() {
 std::string WebServer::url() const {
   const std::string host = config_.host.empty() ? "127.0.0.1" : config_.host;
   return "http://" + host + ":" + std::to_string(bound_port_) + "/";
+}
+
+std::string WebServer::DefaultSeparatorBackend() const {
+  if (overtone::separation::OnnxDemucsSeparator::IsAvailable() &&
+      HasExistingFile(config_.default_onnx_sep_model)) {
+    return "onnx";
+  }
+  return "hpss";
+}
+
+std::string WebServer::DefaultTranscriberBackend() const {
+  if (overtone::transcription::OnnxBasicPitchTranscriber::IsAvailable() &&
+      HasExistingFile(config_.default_onnx_transcribe_model)) {
+    return "onnx";
+  }
+  return "poly";
 }
 
 std::string WebServer::ResolveModelPath(const std::string& backend,
@@ -1011,9 +1155,11 @@ bool WebServer::ValidatePipelineSelection(const std::string& instrument,
 }
 
 std::shared_ptr<overtone::analysis::LiveAnalyzer> WebServer::GetActiveAnalyzer(
-    std::uint64_t* out_rev) {
+    std::uint64_t* out_rev, std::string* out_id, TrackMeta* out_meta) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   if (out_rev) *out_rev = session_rev_;
+  if (out_id) *out_id = active_track_id_;
+  if (out_meta) *out_meta = active_meta_;
   return active_analyzer_;
 }
 
@@ -1149,6 +1295,12 @@ void WebServer::HandleLyricsPost(SocketHandle client, const HttpRequest& req) {
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     lyrics_ = clean;
+    for (auto& entry : tracks_) {
+      if (entry.id == active_track_id_) {
+        entry.lyrics = clean;
+        break;
+      }
+    }
     rev = session_rev_;
     analyzer = active_analyzer_;
   }
@@ -1161,12 +1313,51 @@ void WebServer::HandleLyricsPost(SocketHandle client, const HttpRequest& req) {
   SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
 }
 
-void WebServer::ReplaceSession(
-    std::shared_ptr<overtone::analysis::LiveAnalyzer> next) {
+std::string WebServer::MakeUniqueTrackIdLocked() const {
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    const std::string cand = "t-" + RandomHex32().substr(0, 8);
+    bool exists = false;
+    for (const auto& entry : tracks_) {
+      if (entry.id == cand) {
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) return cand;
+  }
+  return "t-" + RandomHex32().substr(0, 12);
+}
+
+void WebServer::AddOrReplaceTrack(
+    std::shared_ptr<overtone::analysis::LiveAnalyzer> next,
+    const TrackMeta& meta) {
   std::string snap_json =
       overtone::analysis::SnapshotToJson(next->AnalyzeFrame(0.0, 0));
   std::lock_guard<std::mutex> lock(state_mutex_);
+  const std::string new_id = MakeUniqueTrackIdLocked();
+  if (tracks_.size() == 1 && tracks_[0].analyzer &&
+      IsEmptyPlaceholder(*tracks_[0].analyzer)) {
+    tracks_[0].id = new_id;
+    tracks_[0].analyzer = next;
+    tracks_[0].lyrics.clear();
+    tracks_[0].meta = meta;
+  } else {
+    TrackEntry entry;
+    entry.id = new_id;
+    entry.analyzer = next;
+    entry.meta = meta;
+    tracks_.push_back(std::move(entry));
+    while (tracks_.size() > kMaxLibraryTracks) {
+      auto evict = std::find_if(
+          tracks_.begin(), tracks_.end(),
+          [&new_id](const TrackEntry& e) { return e.id != new_id; });
+      if (evict == tracks_.end()) break;
+      tracks_.erase(evict);
+    }
+  }
+  active_track_id_ = new_id;
   active_analyzer_ = std::move(next);
+  active_meta_ = meta;
   ++session_rev_;
   stem_wav_cache_.clear();
   lyrics_.clear();
@@ -1174,6 +1365,389 @@ void WebServer::ReplaceSession(
   frame_index_ = 0;
   playing_ = false;
   latest_snapshot_json_ = std::move(snap_json);
+}
+
+void WebServer::ReplaceSession(
+    std::shared_ptr<overtone::analysis::LiveAnalyzer> next,
+    bool preserve_lyrics) {
+  std::string snap_json =
+      overtone::analysis::SnapshotToJson(next->AnalyzeFrame(0.0, 0));
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  bool updated = false;
+  for (auto& entry : tracks_) {
+    if (entry.id == active_track_id_) {
+      entry.analyzer = next;
+      if (!preserve_lyrics) {
+        entry.lyrics.clear();
+      }
+      updated = true;
+      break;
+    }
+  }
+  if (!updated) {
+    TrackEntry entry;
+    entry.id = active_track_id_.empty() ? MakeUniqueTrackIdLocked()
+                                        : active_track_id_;
+    entry.analyzer = next;
+    entry.meta = active_meta_;
+    if (preserve_lyrics) {
+      entry.lyrics = lyrics_;
+    }
+    active_track_id_ = entry.id;
+    tracks_.push_back(std::move(entry));
+  }
+  active_analyzer_ = std::move(next);
+  ++session_rev_;
+  stem_wav_cache_.clear();
+  if (!preserve_lyrics) {
+    lyrics_.clear();
+  }
+  cursor_sec_ = 0.0;
+  frame_index_ = 0;
+  playing_ = false;
+  latest_snapshot_json_ = std::move(snap_json);
+}
+
+std::string WebServer::BuildTracksJson() {
+  std::string active_id;
+  std::vector<TrackEntry> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    active_id = active_track_id_;
+    snapshot = tracks_;
+  }
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::fixed;
+  out << "{\"ok\":true,\"active_id\":\""
+      << overtone::analysis::EscapeJsonString(active_id) << "\",\"tracks\":[";
+  std::lock_guard<std::mutex> alock(analyzer_mutex_);
+  for (std::size_t i = 0; i < snapshot.size(); ++i) {
+    const auto& entry = snapshot[i];
+    if (i > 0) out << ',';
+    const auto* a = entry.analyzer.get();
+    const std::string title = a ? a->title() : std::string();
+    const double duration = a ? a->duration_sec() : 0.0;
+    const double bpm = a ? a->tempo_bpm() : 120.0;
+    const std::string key = a ? a->key().Name() : std::string();
+    const std::string inst = a ? a->config().instrument : std::string();
+    const std::string sep = a ? a->config().separator_backend : std::string();
+    const std::string tr = a ? a->config().transcriber_backend : std::string();
+    out << "{\"id\":\"" << overtone::analysis::EscapeJsonString(entry.id)
+        << "\",\"title\":\"" << overtone::analysis::EscapeJsonString(title)
+        << "\",\"artist\":\""
+        << overtone::analysis::EscapeJsonString(entry.meta.artist)
+        << "\",\"thumbnail_url\":\""
+        << overtone::analysis::EscapeJsonString(entry.meta.thumbnail_url)
+        << "\",\"source_url\":\""
+        << overtone::analysis::EscapeJsonString(entry.meta.source_url)
+        << "\",\"provider\":\""
+        << overtone::analysis::EscapeJsonString(entry.meta.provider)
+        << "\",\"duration_sec\":" << std::setprecision(3) << duration
+        << ",\"bpm\":" << std::setprecision(1) << bpm << ",\"key\":\""
+        << overtone::analysis::EscapeJsonString(key) << "\",\"instrument\":\""
+        << overtone::analysis::EscapeJsonString(inst) << "\",\"separator\":\""
+        << overtone::analysis::EscapeJsonString(sep) << "\",\"transcriber\":\""
+        << overtone::analysis::EscapeJsonString(tr) << "\"}";
+  }
+  out << "]}";
+  return out.str();
+}
+
+void WebServer::HandleTracksGet(SocketHandle client) {
+  const std::string json = BuildTracksJson();
+  SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+}
+
+void WebServer::HandleTracksSelect(SocketHandle client,
+                                   const HttpRequest& req) {
+  std::string csrf_err;
+  if (!CheckCsrfAndHost(req, &csrf_err)) {
+    SendJsonError(client, 403, "Forbidden", csrf_err);
+    return;
+  }
+  JsonValue doc;
+  std::string jerr;
+  if (!ParseJson(req.body, &doc, &jerr) || !doc.IsObject()) {
+    SendJsonError(client, 400, "Bad Request",
+                  jerr.empty() ? "Invalid JSON body" : jerr);
+    return;
+  }
+  const std::string target_id = SafeNonEmptyJsonString(&doc, "id", {});
+  if (target_id.empty()) {
+    SendJsonError(client, 400, "Bad Request", "Missing track id");
+    return;
+  }
+  std::shared_ptr<overtone::analysis::LiveAnalyzer> target_analyzer;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (const auto& entry : tracks_) {
+      if (entry.id == target_id) {
+        target_analyzer = entry.analyzer;
+        break;
+      }
+    }
+  }
+  if (!target_analyzer) {
+    SendJsonError(client, 404, "Not Found", "Track not found");
+    return;
+  }
+  std::string snap_json;
+  {
+    std::lock_guard<std::mutex> alock(analyzer_mutex_);
+    snap_json = overtone::analysis::SnapshotToJson(
+        target_analyzer->AnalyzeFrame(0.0, 0));
+  }
+  std::uint64_t rev = 0;
+  std::string active_id;
+  TrackMeta meta;
+  bool found = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (const auto& entry : tracks_) {
+      if (entry.id == target_id) {
+        active_track_id_ = entry.id;
+        active_analyzer_ = entry.analyzer;
+        active_meta_ = entry.meta;
+        lyrics_ = entry.lyrics;
+        target_analyzer = entry.analyzer;
+        ++session_rev_;
+        stem_wav_cache_.clear();
+        cursor_sec_ = 0.0;
+        frame_index_ = 0;
+        playing_ = false;
+        latest_snapshot_json_ = std::move(snap_json);
+        rev = session_rev_;
+        active_id = active_track_id_;
+        meta = active_meta_;
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found) {
+    SendJsonError(client, 404, "Not Found", "Track not found");
+    return;
+  }
+  std::string json;
+  {
+    std::lock_guard<std::mutex> alock(analyzer_mutex_);
+    json = BuildStatusJson(rev, *target_analyzer, active_id, meta);
+  }
+  SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+}
+
+void WebServer::RemoveActiveTrackAndRespond(SocketHandle client) {
+  std::string next_id;
+  std::shared_ptr<overtone::analysis::LiveAnalyzer> next_analyzer;
+  TrackMeta next_meta;
+  std::vector<overtone::analysis::LyricLine> next_lyrics;
+  bool need_placeholder = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = std::find_if(
+        tracks_.begin(), tracks_.end(),
+        [this](const TrackEntry& e) { return e.id == active_track_id_; });
+    if (it != tracks_.end()) {
+      tracks_.erase(it);
+    }
+    if (!tracks_.empty()) {
+      const TrackEntry& fallback = tracks_.back();
+      next_id = fallback.id;
+      next_analyzer = fallback.analyzer;
+      next_meta = fallback.meta;
+      next_lyrics = fallback.lyrics;
+    } else {
+      need_placeholder = true;
+    }
+  }
+  if (need_placeholder) {
+    try {
+      next_analyzer = MakeEmptyAnalyzer();
+    } catch (const std::exception& e) {
+      SendJsonError(client, 500, "Internal Server Error", e.what());
+      return;
+    }
+  }
+  std::string snap_json;
+  {
+    std::lock_guard<std::mutex> alock(analyzer_mutex_);
+    snap_json =
+        overtone::analysis::SnapshotToJson(next_analyzer->AnalyzeFrame(0.0, 0));
+  }
+  std::uint64_t rev = 0;
+  std::string active_id;
+  TrackMeta active_meta;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (need_placeholder) {
+      if (tracks_.empty()) {
+        TrackEntry entry;
+        entry.id = MakeUniqueTrackIdLocked();
+        entry.analyzer = next_analyzer;
+        active_track_id_ = entry.id;
+        active_analyzer_ = next_analyzer;
+        active_meta_ = TrackMeta{};
+        lyrics_.clear();
+        tracks_.push_back(std::move(entry));
+      } else {
+        const TrackEntry& fallback = tracks_.back();
+        active_track_id_ = fallback.id;
+        active_analyzer_ = fallback.analyzer;
+        active_meta_ = fallback.meta;
+        lyrics_ = fallback.lyrics;
+        next_analyzer = fallback.analyzer;
+      }
+    } else {
+      active_track_id_ = next_id;
+      active_analyzer_ = next_analyzer;
+      active_meta_ = next_meta;
+      lyrics_ = next_lyrics;
+    }
+    ++session_rev_;
+    stem_wav_cache_.clear();
+    cursor_sec_ = 0.0;
+    frame_index_ = 0;
+    playing_ = false;
+    latest_snapshot_json_ = std::move(snap_json);
+    rev = session_rev_;
+    active_id = active_track_id_;
+    active_meta = active_meta_;
+  }
+  std::string json;
+  {
+    std::lock_guard<std::mutex> alock(analyzer_mutex_);
+    json = BuildStatusJson(rev, *next_analyzer, active_id, active_meta);
+  }
+  SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+}
+
+void WebServer::HandleTracksDelete(SocketHandle client,
+                                   const HttpRequest& req) {
+  std::string csrf_err;
+  if (!CheckCsrfAndHost(req, &csrf_err)) {
+    SendJsonError(client, 403, "Forbidden", csrf_err);
+    return;
+  }
+  JsonValue doc;
+  std::string jerr;
+  if (!ParseJson(req.body, &doc, &jerr) || !doc.IsObject()) {
+    SendJsonError(client, 400, "Bad Request",
+                  jerr.empty() ? "Invalid JSON body" : jerr);
+    return;
+  }
+  const std::string target_id = SafeNonEmptyJsonString(&doc, "id", {});
+  if (target_id.empty()) {
+    SendJsonError(client, 400, "Bad Request", "Missing track id");
+    return;
+  }
+
+  bool found = false;
+  bool deleted_active = false;
+  bool need_placeholder = false;
+  std::shared_ptr<overtone::analysis::LiveAnalyzer> next_analyzer;
+  std::string next_id;
+  TrackMeta next_meta;
+  std::vector<overtone::analysis::LyricLine> next_lyrics;
+  std::uint64_t rev = 0;
+  std::string active_id;
+  TrackMeta active_meta;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto it = std::find_if(
+        tracks_.begin(), tracks_.end(),
+        [&target_id](const TrackEntry& e) { return e.id == target_id; });
+    if (it != tracks_.end()) {
+      found = true;
+      deleted_active = (it->id == active_track_id_);
+      tracks_.erase(it);
+      if (deleted_active) {
+        if (!tracks_.empty()) {
+          const TrackEntry& fallback = tracks_.back();
+          next_id = fallback.id;
+          next_analyzer = fallback.analyzer;
+          next_meta = fallback.meta;
+          next_lyrics = fallback.lyrics;
+        } else {
+          need_placeholder = true;
+        }
+      } else {
+        rev = session_rev_;
+        active_id = active_track_id_;
+        active_meta = active_meta_;
+        next_analyzer = active_analyzer_;
+      }
+    }
+  }
+  if (!found) {
+    SendJsonError(client, 404, "Not Found", "Track not found");
+    return;
+  }
+  if (!deleted_active) {
+    std::string json;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      json = BuildStatusJson(rev, *next_analyzer, active_id, active_meta);
+    }
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+    return;
+  }
+  if (need_placeholder) {
+    try {
+      next_analyzer = MakeEmptyAnalyzer();
+    } catch (const std::exception& e) {
+      SendJsonError(client, 500, "Internal Server Error", e.what());
+      return;
+    }
+  }
+  std::string snap_json;
+  {
+    std::lock_guard<std::mutex> alock(analyzer_mutex_);
+    snap_json =
+        overtone::analysis::SnapshotToJson(next_analyzer->AnalyzeFrame(0.0, 0));
+  }
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (need_placeholder) {
+      if (tracks_.empty()) {
+        TrackEntry entry;
+        entry.id = MakeUniqueTrackIdLocked();
+        entry.analyzer = next_analyzer;
+        active_track_id_ = entry.id;
+        active_analyzer_ = next_analyzer;
+        active_meta_ = TrackMeta{};
+        lyrics_.clear();
+        tracks_.push_back(std::move(entry));
+      } else {
+        const TrackEntry& fallback = tracks_.back();
+        active_track_id_ = fallback.id;
+        active_analyzer_ = fallback.analyzer;
+        active_meta_ = fallback.meta;
+        lyrics_ = fallback.lyrics;
+        next_analyzer = fallback.analyzer;
+      }
+    } else {
+      active_track_id_ = next_id;
+      active_analyzer_ = next_analyzer;
+      active_meta_ = next_meta;
+      lyrics_ = next_lyrics;
+    }
+    ++session_rev_;
+    stem_wav_cache_.clear();
+    cursor_sec_ = 0.0;
+    frame_index_ = 0;
+    playing_ = false;
+    latest_snapshot_json_ = std::move(snap_json);
+    rev = session_rev_;
+    active_id = active_track_id_;
+    active_meta = active_meta_;
+  }
+  std::string json;
+  {
+    std::lock_guard<std::mutex> alock(analyzer_mutex_);
+    json = BuildStatusJson(rev, *next_analyzer, active_id, active_meta);
+  }
+  SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
 }
 
 std::string WebServer::CurrentSnapshotJson() {
@@ -1256,7 +1830,8 @@ std::uint64_t WebServer::EstimateStemWavBytes(const std::string& stem,
 
 std::string WebServer::BuildStatusJson(
     std::uint64_t rev,
-    const overtone::analysis::LiveAnalyzer& analyzer) const {
+    const overtone::analysis::LiveAnalyzer& analyzer,
+    const std::string& active_track_id, const TrackMeta& meta) const {
   const auto& cfg = analyzer.config();
   const bool ffmpeg_ok =
       config_.allow_ffmpeg &&
@@ -1287,10 +1862,25 @@ std::string WebServer::BuildStatusJson(
     onnx_gpu_available =
         overtone::transcription::OnnxBasicPitchTranscriber::IsGpuAvailable();
   }
+  std::string gpu_name;
+  {
+    std::lock_guard<std::mutex> lock(gpu_mutex_);
+    gpu_name = gpu_device_name_;
+  }
   std::ostringstream out;
   out.imbue(std::locale::classic());
-  out << "{\"ok\":true,\"session_rev\":" << rev << ",\"track_title\":\""
+  out << "{\"ok\":true,\"session_rev\":" << rev << ",\"active_track_id\":\""
+      << overtone::analysis::EscapeJsonString(active_track_id)
+      << "\",\"track_title\":\""
       << overtone::analysis::EscapeJsonString(analyzer.title())
+      << "\",\"artist\":\""
+      << overtone::analysis::EscapeJsonString(meta.artist)
+      << "\",\"thumbnail_url\":\""
+      << overtone::analysis::EscapeJsonString(meta.thumbnail_url)
+      << "\",\"source_url\":\""
+      << overtone::analysis::EscapeJsonString(meta.source_url)
+      << "\",\"provider\":\""
+      << overtone::analysis::EscapeJsonString(meta.provider)
       << "\",\"duration_sec\":" << std::fixed << analyzer.duration_sec()
       << ",\"sample_rate\":"
       << (analyzer.mix().sample_rate > 0 ? analyzer.mix().sample_rate : 16000)
@@ -1316,7 +1906,9 @@ std::string WebServer::BuildStatusJson(
       << overtone::analysis::EscapeJsonString(onnx_provider)
       << "\",\"onnx_gpu_available\":"
       << (onnx_gpu_available ? "true" : "false")
-      << ",\"supported_providers\":[\"youtube\",\"spotify\",\"soundcloud\","
+      << ",\"gpu_device_name\":\""
+      << overtone::analysis::EscapeJsonString(gpu_name)
+      << "\",\"supported_providers\":[\"youtube\",\"spotify\",\"soundcloud\","
          "\"bandcamp\",\"vimeo\",\"direct\"]"
       << ",\"stems\":[\"mix\",\"vocals\",\"bass\",\"drums\",\"other\"";
   if (!analyzer.stems().guitar.empty()) out << ",\"guitar\"";
@@ -1608,9 +2200,12 @@ void WebServer::HandleUpload(SocketHandle client, const HttpRequest& req,
   std::string instrument = NormalizePipelineToken(req.QueryParam("instrument"));
   if (instrument.empty()) instrument = "guitar";
   std::string sep = NormalizePipelineToken(req.QueryParam("sep"));
-  if (sep.empty()) sep = "hpss";
+  if (sep.empty()) sep = NormalizePipelineToken(req.QueryParam("separator"));
+  if (sep.empty()) sep = DefaultSeparatorBackend();
   std::string tr = NormalizePipelineToken(req.QueryParam("transcribe"));
-  if (tr.empty()) tr = "poly";
+  if (tr.empty()) tr = NormalizePipelineToken(req.QueryParam("tr"));
+  if (tr.empty()) tr = NormalizePipelineToken(req.QueryParam("transcriber"));
+  if (tr.empty()) tr = DefaultTranscriberBackend();
   std::string pipe_err;
   if (!ValidatePipelineSelection(instrument, sep, tr, &pipe_err)) {
     SendJsonError(client, 400, "Bad Request", pipe_err);
@@ -1718,13 +2313,17 @@ void WebServer::HandleUpload(SocketHandle client, const HttpRequest& req,
                        std::llround(static_cast<double>(pct) * 0.72));
           UpdateProgress(mapped, stage);
         });
-    ReplaceSession(next);
+    TrackMeta upload_meta;
+    upload_meta.provider = "upload";
+    AddOrReplaceTrack(next, upload_meta);
     std::uint64_t rev = 0;
-    auto active = GetActiveAnalyzer(&rev);
+    std::string active_id;
+    TrackMeta meta;
+    auto active = GetActiveAnalyzer(&rev, &active_id, &meta);
     std::string json;
     {
       std::lock_guard<std::mutex> alock(analyzer_mutex_);
-      json = BuildStatusJson(rev, *active);
+      json = BuildStatusJson(rev, *active, active_id, meta);
     }
     SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
   } catch (const std::exception& e) {
@@ -1790,13 +2389,15 @@ void WebServer::HandleReanalyze(SocketHandle client, const HttpRequest& req) {
         std::move(mix_copy), acfg, [this](int pct, const std::string& stage) {
           UpdateProgress(pct, stage);
         });
-    ReplaceSession(next);
+    ReplaceSession(next, /*preserve_lyrics=*/true);
     std::uint64_t rev = 0;
-    auto active = GetActiveAnalyzer(&rev);
+    std::string active_id;
+    TrackMeta meta;
+    auto active = GetActiveAnalyzer(&rev, &active_id, &meta);
     std::string json;
     {
       std::lock_guard<std::mutex> alock(analyzer_mutex_);
-      json = BuildStatusJson(rev, *active);
+      json = BuildStatusJson(rev, *active, active_id, meta);
     }
     SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
   } catch (const std::exception& e) {
@@ -1810,26 +2411,7 @@ void WebServer::HandleClear(SocketHandle client, const HttpRequest& req) {
     SendJsonError(client, 403, "Forbidden", csrf_err);
     return;
   }
-  overtone::core::AudioBuffer empty_mix;
-  empty_mix.sample_rate = 16000;
-  empty_mix.channels = 1;
-  overtone::analysis::LiveAnalyzerConfig acfg;
-  acfg.track_title = "No track loaded";
-  try {
-    auto next = std::make_shared<overtone::analysis::LiveAnalyzer>(
-        std::move(empty_mix), acfg);
-    ReplaceSession(next);
-    std::uint64_t rev = 0;
-    auto active = GetActiveAnalyzer(&rev);
-    std::string json;
-    {
-      std::lock_guard<std::mutex> alock(analyzer_mutex_);
-      json = BuildStatusJson(rev, *active);
-    }
-    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
-  } catch (const std::exception& e) {
-    SendJsonError(client, 500, "Internal Server Error", e.what());
-  }
+  RemoveActiveTrackAndRespond(client);
 }
 
 void WebServer::HandleNotesEdit(SocketHandle client, const HttpRequest& req) {
@@ -1895,7 +2477,8 @@ void WebServer::FinalizeImportedAudio(SocketHandle client,
                                       const std::string& title,
                                       const std::string& instrument,
                                       const std::string& sep,
-                                      const std::string& tr) {
+                                      const std::string& tr,
+                                      const TrackMeta& meta) {
   UpdateProgress(25, "Decoding audio...");
   overtone::core::AudioBuffer mix;
   try {
@@ -1937,13 +2520,15 @@ void WebServer::FinalizeImportedAudio(SocketHandle client,
                        std::llround(static_cast<double>(pct) * 0.70));
           UpdateProgress(mapped, stage);
         });
-    ReplaceSession(next);
+    AddOrReplaceTrack(next, meta);
     std::uint64_t rev = 0;
-    auto active = GetActiveAnalyzer(&rev);
+    std::string active_id;
+    TrackMeta active_meta;
+    auto active = GetActiveAnalyzer(&rev, &active_id, &active_meta);
     std::string json;
     {
       std::lock_guard<std::mutex> alock(analyzer_mutex_);
-      json = BuildStatusJson(rev, *active);
+      json = BuildStatusJson(rev, *active, active_id, active_meta);
     }
     SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
   } catch (const std::exception& e) {
@@ -2068,8 +2653,13 @@ void WebServer::HandleDirectAudioImport(SocketHandle client,
                   "Downloaded content did not match a supported audio header");
     return;
   }
+  TrackMeta direct_meta;
+  direct_meta.provider = "direct";
+  if (IsSafeSourceUrl(url)) {
+    direct_meta.source_url = url;
+  }
   FinalizeImportedAudio(client, tmp.path.string(), DirectTitleFromUrl(url),
-                        instrument, sep, tr);
+                        instrument, sep, tr, direct_meta);
 }
 
 void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
@@ -2187,9 +2777,17 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
   std::string instrument = NormalizePipelineToken(
       SafeNonEmptyJsonString(&doc, "instrument", "guitar"));
   std::string sep = NormalizePipelineToken(
-      SafeNonEmptyJsonString(&doc, "separator", "hpss"));
+      SafeNonEmptyJsonString(&doc, "separator", {}));
+  if (sep.empty()) {
+    sep = NormalizePipelineToken(SafeNonEmptyJsonString(&doc, "sep", {}));
+  }
+  if (sep.empty()) sep = DefaultSeparatorBackend();
   std::string tr = NormalizePipelineToken(
-      SafeNonEmptyJsonString(&doc, "transcriber", "poly"));
+      SafeNonEmptyJsonString(&doc, "transcriber", {}));
+  if (tr.empty()) {
+    tr = NormalizePipelineToken(SafeNonEmptyJsonString(&doc, "tr", {}));
+  }
+  if (tr.empty()) tr = DefaultTranscriberBackend();
   std::string pipe_err;
   if (!ValidatePipelineSelection(instrument, sep, tr, &pipe_err)) {
     SendJsonError(client, 400, "Bad Request", pipe_err);
@@ -2291,6 +2889,12 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
       "--no-progress",
       "--print",
       "after_move:title",
+      "--print",
+      "after_move:uploader",
+      "--print",
+      "after_move:thumbnail",
+      "--print",
+      "after_move:webpage_url",
       "--socket-timeout",
       "15",
       "--retries",
@@ -2332,11 +2936,41 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
 
   const std::string fallback_title = provider_label + " Import";
   std::string imported_title = fallback_title;
+  TrackMeta imported_meta;
+  imported_meta.provider = info.provider;
+  if (IsSafeSourceUrl(info.canonical_url)) {
+    imported_meta.source_url = info.canonical_url;
+  }
   if (!proc.stdout_bytes.empty()) {
-    std::string raw_title(proc.stdout_bytes.begin(), proc.stdout_bytes.end());
-    const auto nl = raw_title.find_first_of("\r\n");
-    if (nl != std::string::npos) raw_title.resize(nl);
-    imported_title = SanitizeDisplayTitle(raw_title, fallback_title);
+    const std::string stdout_str(proc.stdout_bytes.begin(),
+                                 proc.stdout_bytes.end());
+    const auto lines = SplitLinesAscii(stdout_str);
+    if (!lines.empty()) {
+      const std::string raw_title = CleanPrintedMetadataField(lines[0]);
+      if (!raw_title.empty()) {
+        imported_title = SanitizeDisplayTitle(raw_title, fallback_title);
+      }
+    }
+    if (lines.size() >= 2) {
+      const std::string raw_artist = CleanPrintedMetadataField(lines[1]);
+      if (!raw_artist.empty()) {
+        imported_meta.artist = SanitizeMetadataField(raw_artist);
+      }
+    }
+    if (lines.size() >= 3) {
+      const std::string raw_thumb =
+          SanitizeMetadataField(CleanPrintedMetadataField(lines[2]), 512u);
+      if (IsSafeThumbnailUrl(raw_thumb)) {
+        imported_meta.thumbnail_url = raw_thumb;
+      }
+    }
+    if (lines.size() >= 4) {
+      const std::string raw_page =
+          SanitizeMetadataField(CleanPrintedMetadataField(lines[3]), 1024u);
+      if (IsSafeSourceUrl(raw_page)) {
+        imported_meta.source_url = raw_page;
+      }
+    }
   }
 
   fs::path downloaded;
@@ -2359,7 +2993,7 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
     return;
   }
   FinalizeImportedAudio(client, downloaded.string(), imported_title, instrument,
-                        sep, tr);
+                        sep, tr, imported_meta);
 }
 
 void WebServer::HandleClient(ClientEntry* entry) {
@@ -2462,13 +3096,21 @@ void WebServer::HandleClient(ClientEntry* entry) {
     // Served static asset from configured web_dist_dir.
   } else if (req.method == "GET" && req.path == "/api/status") {
     std::uint64_t rev = 0;
-    auto analyzer = GetActiveAnalyzer(&rev);
+    std::string active_id;
+    TrackMeta meta;
+    auto analyzer = GetActiveAnalyzer(&rev, &active_id, &meta);
     std::string json;
     {
       std::lock_guard<std::mutex> alock(analyzer_mutex_);
-      json = BuildStatusJson(rev, *analyzer);
+      json = BuildStatusJson(rev, *analyzer, active_id, meta);
     }
     SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+  } else if (req.method == "GET" && req.path == "/api/tracks") {
+    HandleTracksGet(client);
+  } else if (req.method == "POST" && req.path == "/api/tracks/select") {
+    HandleTracksSelect(client, req);
+  } else if (req.method == "POST" && req.path == "/api/tracks/delete") {
+    HandleTracksDelete(client, req);
   } else if (req.method == "GET" && req.path == "/api/progress") {
     const std::string json = BuildProgressJson();
     SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);

@@ -284,6 +284,14 @@ OVT_TEST(WebServerServesStaticDistMimeCacheAndTraversalGuards) {
       idx.find("font-src 'self' data:") != std::string::npos);
   OVT_EXPECT_TRUE(
       idx.find("https://i.scdn.co") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      idx.find("https://i.ytimg.com") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      idx.find("https://i1.sndcdn.com") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      idx.find("https://f4.bcbits.com") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      idx.find("https://i.vimeocdn.com") != std::string::npos);
   OVT_EXPECT_TRUE(idx.find("connect-src 'self'") != std::string::npos);
 
   const std::string css = SendGet(port, "/assets/app-abc123.css");
@@ -376,6 +384,27 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(status.find("\"onnx_provider\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"onnx_gpu_available\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"supported_providers\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"active_track_id\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"gpu_device_name\":") != std::string::npos);
+
+  const std::string tracks_init = SendGet(port, "/api/tracks");
+  OVT_EXPECT_TRUE(tracks_init.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(tracks_init.find("\"Loopback Test\"") != std::string::npos);
+  std::string track1_id;
+  {
+    const auto body_pos = tracks_init.find("\r\n\r\n");
+    OVT_EXPECT_TRUE(body_pos != std::string::npos);
+    overtone::web_ui::JsonValue tdoc;
+    std::string terr;
+    OVT_EXPECT_TRUE(overtone::web_ui::ParseJson(
+        tracks_init.substr(body_pos + 4), &tdoc, &terr));
+    const auto* active_v = tdoc.Find("active_id");
+    OVT_EXPECT_TRUE(active_v && active_v->IsString() &&
+                    !active_v->str_val.empty());
+    track1_id = active_v->str_val;
+    const auto* arr_v = tdoc.Find("tracks");
+    OVT_EXPECT_TRUE(arr_v && arr_v->IsArray() && arr_v->arr_val.size() == 1);
+  }
 
   const std::string prog = SendGet(port, "/api/progress");
   OVT_EXPECT_TRUE(prog.find("200 OK") != std::string::npos);
@@ -458,6 +487,24 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(uploaded.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(uploaded.find("\"track_title\":\"my_riff\"") !=
                   std::string::npos);
+  std::string track2_id;
+  {
+    const std::string tracks_after = SendGet(port, "/api/tracks");
+    OVT_EXPECT_TRUE(tracks_after.find("200 OK") != std::string::npos);
+    const auto body_pos = tracks_after.find("\r\n\r\n");
+    OVT_EXPECT_TRUE(body_pos != std::string::npos);
+    overtone::web_ui::JsonValue tdoc;
+    std::string terr;
+    OVT_EXPECT_TRUE(overtone::web_ui::ParseJson(
+        tracks_after.substr(body_pos + 4), &tdoc, &terr));
+    const auto* active_v = tdoc.Find("active_id");
+    OVT_EXPECT_TRUE(active_v && active_v->IsString() &&
+                    !active_v->str_val.empty());
+    track2_id = active_v->str_val;
+    OVT_EXPECT_TRUE(track2_id != track1_id);
+    const auto* arr_v = tdoc.Find("tracks");
+    OVT_EXPECT_TRUE(arr_v && arr_v->IsArray() && arr_v->arr_val.size() >= 2);
+  }
 
   // Edit notes -> updated MusicXML & MIDI.
   const std::string edit_body =
@@ -592,6 +639,40 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
       "{\"instrument\":\"full\",\"separator\":\"hpss\","
       "\"transcriber\":\"poly\"}");
   OVT_EXPECT_TRUE(re_full.find("200 OK") != std::string::npos);
+
+  // Song library select/delete, CSRF enforcement, and 404 on missing id.
+  const std::string sel_no_csrf = SendPost(
+      port, "/api/tracks/select", "{\"id\":\"" + track1_id + "\"}",
+      "application/json", false);
+  OVT_EXPECT_TRUE(sel_no_csrf.find("403 Forbidden") != std::string::npos);
+  const std::string del_no_csrf = SendPost(
+      port, "/api/tracks/delete", "{\"id\":\"" + track2_id + "\"}",
+      "application/json", false);
+  OVT_EXPECT_TRUE(del_no_csrf.find("403 Forbidden") != std::string::npos);
+  const std::string del_missing = SendPost(
+      port, "/api/tracks/delete", "{\"id\":\"does-not-exist\"}");
+  OVT_EXPECT_TRUE(del_missing.find("404 Not Found") != std::string::npos);
+  const std::string sel_missing = SendPost(
+      port, "/api/tracks/select", "{\"id\":\"does-not-exist\"}");
+  OVT_EXPECT_TRUE(sel_missing.find("404 Not Found") != std::string::npos);
+
+  const std::string sel_t1 = SendPost(
+      port, "/api/tracks/select", "{\"id\":\"" + track1_id + "\"}");
+  OVT_EXPECT_TRUE(sel_t1.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(sel_t1.find("\"track_title\":\"Loopback Test\"") !=
+                  std::string::npos);
+  const std::string status_t1 = SendGet(port, "/api/status");
+  OVT_EXPECT_TRUE(status_t1.find("\"track_title\":\"Loopback Test\"") !=
+                  std::string::npos);
+
+  const std::string del_t2 = SendPost(
+      port, "/api/tracks/delete", "{\"id\":\"" + track2_id + "\"}");
+  OVT_EXPECT_TRUE(del_t2.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(del_t2.find("\"track_title\":\"Loopback Test\"") !=
+                  std::string::npos);
+  const std::string tracks_one = SendGet(port, "/api/tracks");
+  OVT_EXPECT_TRUE(tracks_one.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(tracks_one.find("my_riff") == std::string::npos);
 
   // /api/clear resets session cleanly and requires CSRF header.
   const std::string clear_no_csrf =

@@ -37,6 +37,10 @@ namespace {
 constexpr float kDbFloor = -96.0f;
 constexpr float kMinStemRmsRatio = 0.05f;
 constexpr float kMinFlatnessFloor = 1e-12f;
+constexpr double kMinTranscribedNoteSec = 0.035;
+constexpr float kMinTranscribedConfidence = 0.18f;
+constexpr int kVocalsMinMidi = 36;
+constexpr int kVocalsMaxMidi = 96;
 
 double SafeBpm(double bpm) {
   return (std::isfinite(bpm) && bpm > 1e-3) ? bpm : 120.0;
@@ -77,20 +81,35 @@ double SecToBeatImpl(double time_sec, const std::vector<double>& beats_sec,
 
 std::vector<overtone::core::NoteEvent> SanitizeNotes(
     std::vector<overtone::core::NoteEvent> notes,
-    const std::string& default_instrument) {
+    const std::string& default_instrument,
+    bool apply_clarity_filter = false,
+    bool filter_confidence = false,
+    bool filter_vocals_range = false) {
   std::vector<overtone::core::NoteEvent> clean;
   clean.reserve(notes.size());
   for (auto& n : notes) {
     if (!std::isfinite(n.start_sec) || !std::isfinite(n.end_sec)) continue;
     n.start_sec = std::max(0.0, n.start_sec);
     if (n.end_sec <= n.start_sec) continue;
+    if (apply_clarity_filter &&
+        (n.end_sec - n.start_sec) < kMinTranscribedNoteSec) {
+      continue;
+    }
     n.midi_pitch = std::clamp(n.midi_pitch, 0, 127);
+    if (filter_vocals_range &&
+        (n.midi_pitch < kVocalsMinMidi || n.midi_pitch > kVocalsMaxMidi)) {
+      continue;
+    }
     n.velocity = std::isfinite(n.velocity)
                      ? std::clamp(n.velocity, 0.0f, 1.0f)
                      : 0.8f;
     n.confidence = std::isfinite(n.confidence)
                        ? std::clamp(n.confidence, 0.0f, 1.0f)
                        : 1.0f;
+    if (filter_confidence && n.confidence > 0.0f &&
+        n.confidence < kMinTranscribedConfidence) {
+      continue;
+    }
     if (n.instrument.empty()) n.instrument = default_instrument;
 
     std::vector<overtone::core::PitchBendPoint> clean_bends;
@@ -707,8 +726,12 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
         stems_mono_.vocals.Rms() >= kMinStemRmsRatio * mix_rms;
 
     auto merge_notes = [](std::vector<overtone::core::NoteEvent>* dst,
-                          std::vector<overtone::core::NoteEvent> src) {
-      for (auto& ev : src) dst->push_back(std::move(ev));
+                          std::vector<overtone::core::NoteEvent> src,
+                          const std::string& inst_tag) {
+      for (auto& ev : src) {
+        if (!inst_tag.empty()) ev.instrument = inst_tag;
+        dst->push_back(std::move(ev));
+      }
     };
     auto dedup_notes = [](std::vector<overtone::core::NoteEvent>* notes) {
       std::sort(notes->begin(), notes->end(),
@@ -716,7 +739,10 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
                   if (a.start_sec != b.start_sec) {
                     return a.start_sec < b.start_sec;
                   }
-                  return a.midi_pitch < b.midi_pitch;
+                  if (a.midi_pitch != b.midi_pitch) {
+                    return a.midi_pitch < b.midi_pitch;
+                  }
+                  return a.instrument < b.instrument;
                 });
       std::vector<overtone::core::NoteEvent> out;
       out.reserve(notes->size());
@@ -724,7 +750,8 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
         bool dup = false;
         for (auto it = out.rbegin(); it != out.rend(); ++it) {
           if (n.start_sec - it->start_sec > 0.05) break;
-          if (it->midi_pitch == n.midi_pitch) {
+          if (it->midi_pitch == n.midi_pitch &&
+              it->instrument == n.instrument) {
             if (n.velocity > it->velocity) *it = std::move(n);
             dup = true;
             break;
@@ -754,32 +781,33 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
       if (guitar_usable) {
         const auto [lo, hi] = next_range();
         merge_notes(&target_notes_,
-                    run_transcribe(stems_.guitar, "guitar", lo, hi));
+                    run_transcribe(stems_.guitar, "guitar", lo, hi), "guitar");
       }
       if (piano_usable) {
         const auto [lo, hi] = next_range();
         merge_notes(&target_notes_,
-                    run_transcribe(stems_.piano, "piano", lo, hi));
+                    run_transcribe(stems_.piano, "piano", lo, hi), "piano");
       }
       if (!guitar_usable && !piano_usable && other_usable) {
         const auto [lo, hi] = next_range();
         merge_notes(&target_notes_,
-                    run_transcribe(stems_.other, "other", lo, hi));
+                    run_transcribe(stems_.other, "other", lo, hi), "other");
       }
       if (vocals_usable) {
         const auto [lo, hi] = next_range();
         merge_notes(&target_notes_,
-                    run_transcribe(stems_.vocals, "vocals", lo, hi));
+                    run_transcribe(stems_.vocals, "vocals", lo, hi), "vocals");
       }
       if (bass_usable) {
         if (config_.transcriber_backend == "onnx") {
           const auto [lo, hi] = next_range();
           merge_notes(&target_notes_,
-                      run_transcribe(stems_.bass, "bass", lo, hi));
+                      run_transcribe(stems_.bass, "bass", lo, hi), "bass");
         } else {
           merge_notes(&target_notes_,
                       overtone::transcription::YinTranscriber().Transcribe(
-                          stems_.bass, "bass"));
+                          stems_.bass, "bass"),
+                      "bass");
         }
       }
       dedup_notes(&target_notes_);
@@ -827,7 +855,13 @@ void LiveAnalyzer::RebuildNotation(
     const std::vector<overtone::core::TabNote>* explicit_tabs,
     bool resolve_tab, bool audio_fallback,
     const ProgressCallback& on_progress) {
-  target_notes_ = SanitizeNotes(std::move(target_notes_), config_.instrument);
+  const bool filter_conf = audio_fallback &&
+                           (config_.transcriber_backend == "poly" ||
+                            config_.transcriber_backend == "onnx");
+  const bool filter_vocals =
+      audio_fallback && (config_.instrument == "vocals");
+  target_notes_ = SanitizeNotes(std::move(target_notes_), config_.instrument,
+                                audio_fallback, filter_conf, filter_vocals);
 
   if (target_notes_.empty()) {
     key_ = (audio_fallback && !mix_mono_.empty() && mix_mono_.sample_rate > 0)

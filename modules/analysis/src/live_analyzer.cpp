@@ -222,7 +222,8 @@ float LinearToDbFs(float v) {
 }
 
 overtone::notation::Tuning ResolveTuning(const std::string& instrument) {
-  if (instrument == "guitar" || instrument == "vocals") {
+  if (instrument == "guitar" || instrument == "vocals" ||
+      instrument == "piano" || instrument == "full" || instrument == "all") {
     return overtone::notation::GuitarStandardTuning();
   }
   if (instrument == "dropd") return overtone::notation::GuitarDropDTuning();
@@ -230,7 +231,7 @@ overtone::notation::Tuning ResolveTuning(const std::string& instrument) {
   if (instrument == "ukulele") return overtone::notation::UkuleleStandardTuning();
   throw std::invalid_argument(
       "Unknown instrument: " + instrument +
-      " (expected guitar, dropd, bass, ukulele, or vocals)");
+      " (expected guitar, dropd, bass, ukulele, vocals, piano, or full)");
 }
 
 std::unique_ptr<overtone::core::Separator> MakeSeparator(
@@ -464,6 +465,8 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     stems_mono_.bass = EnsureMono(stems_.bass);
     stems_mono_.drums = EnsureMono(stems_.drums);
     stems_mono_.other = EnsureMono(stems_.other);
+    if (!stems_.guitar.empty()) stems_mono_.guitar = EnsureMono(stems_.guitar);
+    if (!stems_.piano.empty()) stems_mono_.piano = EnsureMono(stems_.piano);
 
     beat_grid_ = overtone::notation::TrackBeats(mix_mono_);
     sorted_beats_ = SortedFiniteBeats(beat_grid_.beats_sec);
@@ -474,14 +477,87 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     const float mix_rms = mix_mono_.Rms();
     const bool other_usable =
         stems_mono_.other.Rms() >= kMinStemRmsRatio * mix_rms;
+    const bool guitar_usable =
+        !stems_mono_.guitar.empty() &&
+        stems_mono_.guitar.Rms() >= kMinStemRmsRatio * mix_rms;
+    const bool piano_usable =
+        !stems_mono_.piano.empty() &&
+        stems_mono_.piano.Rms() >= kMinStemRmsRatio * mix_rms;
+    const bool bass_usable =
+        stems_mono_.bass.Rms() >= kMinStemRmsRatio * mix_rms;
+    const bool vocals_usable =
+        stems_mono_.vocals.Rms() >= kMinStemRmsRatio * mix_rms;
 
-    // Transcribe only the active target stem first, falling back lazily.
-    if (config_.instrument == "bass") {
+    auto merge_notes = [](std::vector<overtone::core::NoteEvent>* dst,
+                          std::vector<overtone::core::NoteEvent> src) {
+      for (auto& ev : src) dst->push_back(std::move(ev));
+    };
+    auto dedup_notes = [](std::vector<overtone::core::NoteEvent>* notes) {
+      std::sort(notes->begin(), notes->end(),
+                [](const auto& a, const auto& b) {
+                  if (a.start_sec != b.start_sec) {
+                    return a.start_sec < b.start_sec;
+                  }
+                  return a.midi_pitch < b.midi_pitch;
+                });
+      std::vector<overtone::core::NoteEvent> out;
+      out.reserve(notes->size());
+      for (auto& n : *notes) {
+        bool dup = false;
+        for (auto it = out.rbegin(); it != out.rend(); ++it) {
+          if (n.start_sec - it->start_sec > 0.05) break;
+          if (it->midi_pitch == n.midi_pitch) {
+            if (n.velocity > it->velocity) *it = std::move(n);
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) out.push_back(std::move(n));
+      }
+      *notes = std::move(out);
+    };
+
+    // Transcribe isolated target stem(s) first, falling back lazily.
+    if (config_.instrument == "full" || config_.instrument == "all") {
+      if (guitar_usable) {
+        merge_notes(&target_notes_,
+                    transcriber->Transcribe(stems_.guitar, "guitar"));
+      }
+      if (piano_usable) {
+        merge_notes(&target_notes_,
+                    transcriber->Transcribe(stems_.piano, "piano"));
+      }
+      if (!guitar_usable && !piano_usable && other_usable) {
+        merge_notes(&target_notes_,
+                    transcriber->Transcribe(stems_.other, "other"));
+      }
+      if (vocals_usable) {
+        merge_notes(&target_notes_,
+                    transcriber->Transcribe(stems_.vocals, "vocals"));
+      }
+      if (bass_usable) {
+        auto bn = (config_.transcriber_backend == "onnx")
+                      ? transcriber->Transcribe(stems_.bass, "bass")
+                      : overtone::transcription::YinTranscriber().Transcribe(
+                            stems_.bass, "bass");
+        merge_notes(&target_notes_, std::move(bn));
+      }
+      dedup_notes(&target_notes_);
+    } else if (config_.instrument == "bass") {
       target_notes_ =
-          overtone::transcription::YinTranscriber().Transcribe(stems_.bass,
-                                                               "bass");
+          (config_.transcriber_backend == "onnx")
+              ? transcriber->Transcribe(stems_.bass, "bass")
+              : overtone::transcription::YinTranscriber().Transcribe(
+                    stems_.bass, "bass");
     } else if (config_.instrument == "vocals") {
       target_notes_ = transcriber->Transcribe(stems_.vocals, "vocals");
+    } else if (config_.instrument == "piano" && piano_usable) {
+      target_notes_ = transcriber->Transcribe(stems_.piano, "piano");
+    } else if ((config_.instrument == "guitar" ||
+                config_.instrument == "dropd") &&
+               guitar_usable) {
+      target_notes_ =
+          transcriber->Transcribe(stems_.guitar, config_.instrument);
     }
     if (target_notes_.empty() && other_usable) {
       target_notes_ = transcriber->Transcribe(stems_.other, config_.instrument);
@@ -726,18 +802,24 @@ AnalysisSnapshot LiveAnalyzer::AnalyzeFrame(double cursor_sec,
       snap.spectrum.min_hz, snap.spectrum.max_hz, config_.display_bands,
       &snap.spectrum.freq_hz);
 
-  // Stage 2: live stem energy & spectral decomposition.
-  const std::array<std::pair<const char*, const overtone::core::AudioBuffer*>, 4>
-      stem_list = {{
+  // Stage 2: live stem energy & spectral decomposition (4-stem or 6-stem).
+  std::vector<std::pair<const char*, const overtone::core::AudioBuffer*>>
+      stem_list = {
           {"vocals", &stems_mono_.vocals},
           {"bass", &stems_mono_.bass},
           {"drums", &stems_mono_.drums},
           {"other", &stems_mono_.other},
-      }};
+      };
+  if (!stems_mono_.guitar.empty()) {
+    stem_list.emplace_back("guitar", &stems_mono_.guitar);
+  }
+  if (!stems_mono_.piano.empty()) {
+    stem_list.emplace_back("piano", &stems_mono_.piano);
+  }
   snap.decomposition.backend = config_.separator_backend;
   snap.decomposition.spectral_flatness = ComputeFlatness(mag_mix);
 
-  std::array<float, 4> stem_sq{};
+  std::vector<float> stem_sq(stem_list.size(), 0.0f);
   float total_stem_sq = 0.0f;
   std::vector<float> win_stem;
   std::vector<float> mag_stem;
@@ -756,13 +838,16 @@ AnalysisSnapshot LiveAnalyzer::AnalyzeFrame(double cursor_sec,
     snap.decomposition.stems.push_back(std::move(sm));
   }
   if (total_stem_sq > 1e-12f) {
-    for (std::size_t i = 0; i < 4; ++i) {
+    for (std::size_t i = 0; i < stem_list.size(); ++i) {
       snap.decomposition.stems[i].energy_ratio = stem_sq[i] / total_stem_sq;
     }
   }
 
-  const float raw_harm_rms =
-      std::sqrt(stem_sq[0] + stem_sq[1] + stem_sq[3]);
+  float harm_sq_sum = stem_sq[0] + stem_sq[1] + stem_sq[3];
+  for (std::size_t i = 4; i < stem_sq.size(); ++i) {
+    harm_sq_sum += stem_sq[i];
+  }
+  const float raw_harm_rms = std::sqrt(harm_sq_sum);
   const float raw_perc_rms = std::sqrt(stem_sq[2]);
   const float flatness = snap.decomposition.spectral_flatness;
   const float noise_weight = std::clamp(flatness * 0.75f, 0.0f, 0.75f);

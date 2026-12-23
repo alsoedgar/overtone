@@ -22,7 +22,7 @@ import argparse
 import inspect
 import pathlib
 import random
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -104,20 +104,86 @@ def compute_sdr_db(
     return float(10.0 * np.log10((num + eps) / den))
 
 
+def multi_res_stft_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    fft_sizes: Sequence[int] = (512, 1024, 2048),
+) -> torch.Tensor:
+    """Multi-resolution normalized STFT magnitude L1 loss (training only)."""
+    b, s, c, t = pred.shape
+    pred_flat = pred.reshape(b * s * c, t)
+    tgt_flat = target.reshape(b * s * c, t)
+    losses: List[torch.Tensor] = []
+    for n_fft in fft_sizes:
+        if n_fft <= 0 or n_fft > t:
+            continue
+        hop = max(1, n_fft // 4)
+        win = torch.hann_window(
+            n_fft, periodic=True, device=pred.device, dtype=pred.dtype
+        )
+        sp = torch.stft(
+            pred_flat,
+            n_fft=n_fft,
+            hop_length=hop,
+            win_length=n_fft,
+            window=win,
+            center=True,
+            normalized=True,
+            return_complex=True,
+        )
+        st = torch.stft(
+            tgt_flat,
+            n_fft=n_fft,
+            hop_length=hop,
+            win_length=n_fft,
+            window=win,
+            center=True,
+            normalized=True,
+            return_complex=True,
+        )
+        p_mag = torch.sqrt(sp.real.square() + sp.imag.square() + 1e-8)
+        t_mag = torch.sqrt(st.real.square() + st.imag.square() + 1e-8)
+        losses.append(F.l1_loss(p_mag, t_mag))
+    if not losses:
+        return pred.new_zeros(())
+    return torch.stack(losses).mean()
+
+
+def list_track_dirs(root: pathlib.Path) -> List[pathlib.Path]:
+    return sorted(
+        p for p in root.iterdir() if p.is_dir() and (p / "mixture.wav").exists()
+    )
+
+
+def split_tracks(
+    tracks: Sequence[pathlib.Path], val_split: float, seed: int
+) -> Tuple[List[pathlib.Path], List[pathlib.Path]]:
+    ordered = sorted(tracks)
+    if val_split <= 0.0 or len(ordered) < 2:
+        return ordered, []
+    shuffled = list(ordered)
+    random.Random(seed).shuffle(shuffled)
+    n_val = max(1, min(len(shuffled) - 1, int(round(len(shuffled) * val_split))))
+    val_set = set(shuffled[:n_val])
+    return [t for t in ordered if t not in val_set], [t for t in ordered if t in val_set]
+
+
 class StemFolderDataset(Dataset):
     def __init__(
         self,
-        root: pathlib.Path,
+        root: Optional[pathlib.Path],
         sample_rate: int,
         chunk_samples: int,
         stem_names: Tuple[str, ...],
         augment: bool,
+        tracks: Optional[Sequence[pathlib.Path]] = None,
     ) -> None:
-        self.tracks = sorted(
-            p
-            for p in root.iterdir()
-            if p.is_dir() and (p / "mixture.wav").exists()
-        )
+        if tracks is not None:
+            self.tracks = list(tracks)
+        elif root is not None:
+            self.tracks = list_track_dirs(root)
+        else:
+            self.tracks = []
         self.sample_rate = sample_rate
         self.chunk_samples = chunk_samples
         self.stem_names = stem_names
@@ -493,6 +559,31 @@ def main() -> None:
     parser.add_argument("--chunk-sec", type=float, default=None)
     parser.add_argument("--base-channels", type=int, default=24)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument(
+        "--lambda-spec",
+        type=float,
+        default=0.5,
+        help="Weight on multi-resolution STFT magnitude L1 loss (0 disables).",
+    )
+    parser.add_argument(
+        "--spec-ffts",
+        type=int,
+        nargs="+",
+        default=[512, 1024, 2048],
+        help="FFT sizes for training-only multi-resolution STFT loss.",
+    )
+    parser.add_argument(
+        "--val-split",
+        type=float,
+        default=0.15,
+        help="Deterministic holdout fraction when no explicit val/test folder exists.",
+    )
+    parser.add_argument(
+        "--resume",
+        type=pathlib.Path,
+        default=None,
+        help="Resume from a .last.pt checkpoint dict or legacy .pt state_dict.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--synthetic-smoke",
@@ -503,6 +594,10 @@ def main() -> None:
 
     if not args.synthetic_smoke and args.data_root is None:
         parser.error("--data-root is required unless --synthetic-smoke is set")
+    if args.lambda_spec < 0.0:
+        parser.error("--lambda-spec must be non-negative")
+    if not (0.0 <= args.val_split < 1.0):
+        parser.error("--val-split must be in [0.0, 1.0)")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -536,18 +631,42 @@ def main() -> None:
     else:
         assert args.data_root is not None
         train_dir, val_dir = resolve_splits(args.data_root)
+        if val_dir is not None:
+            train_tracks = list_track_dirs(train_dir)
+            val_tracks = list_track_dirs(val_dir)
+            split_desc = f"explicit ({val_dir.name})"
+        else:
+            all_tracks = list_track_dirs(train_dir)
+            train_tracks, val_tracks = split_tracks(
+                all_tracks, args.val_split, args.seed
+            )
+            split_desc = f"val_split={args.val_split:.2f}"
+        if not train_tracks:
+            raise SystemExit(f"No tracks containing mixture.wav found in {train_dir}")
         train_ds = StemFolderDataset(
-            train_dir, args.sample_rate, chunk_samples, stem_names, augment=True
+            None,
+            args.sample_rate,
+            chunk_samples,
+            stem_names,
+            augment=True,
+            tracks=train_tracks,
         )
         val_ds = (
             StemFolderDataset(
-                val_dir, args.sample_rate, chunk_samples, stem_names, augment=False
+                None,
+                args.sample_rate,
+                chunk_samples,
+                stem_names,
+                augment=False,
+                tracks=val_tracks,
             )
-            if val_dir is not None
+            if val_tracks
             else None
         )
-        if len(train_ds) == 0:
-            raise SystemExit(f"No tracks containing mixture.wav found in {train_dir}")
+        print(
+            f"Loaded {len(train_tracks) + len(val_tracks)} tracks ({split_desc}): "
+            f"train={len(train_tracks)} val={len(val_tracks)}"
+        )
         epochs = args.epochs
         export_samples = chunk_samples
 
@@ -565,26 +684,78 @@ def main() -> None:
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
+    start_epoch = 0
     best_sdr = -1e9
+    if args.resume is not None:
+        if not args.resume.exists():
+            raise SystemExit(f"Resume checkpoint not found: {args.resume}")
+        payload = torch.load(args.resume, map_location=device, weights_only=True)
+        if isinstance(payload, dict) and "model" in payload:
+            ckpt_stems = payload.get("num_stems")
+            ckpt_ch = payload.get("base_channels")
+            if ckpt_stems is not None and int(ckpt_stems) != args.stems:
+                raise SystemExit(
+                    f"Checkpoint stems mismatch: got {ckpt_stems}, expected {args.stems}"
+                )
+            if ckpt_ch is not None and int(ckpt_ch) != args.base_channels:
+                raise SystemExit(
+                    f"Checkpoint base_channels mismatch: got {ckpt_ch}, expected {args.base_channels}"
+                )
+            model.load_state_dict(payload["model"])
+            if "optimizer" in payload:
+                opt.load_state_dict(payload["optimizer"])
+            if "scheduler" in payload:
+                sched.load_state_dict(payload["scheduler"])
+            start_epoch = int(payload.get("epoch", 0))
+            best_sdr = float(payload.get("best_sdr", -1e9))
+            print(
+                f"Resumed checkpoint {args.resume} at epoch {start_epoch} "
+                f"(best_sdr={best_sdr:.2f} dB)"
+            )
+        else:
+            model.load_state_dict(payload)
+            print(f"Loaded model weights from {args.resume} (starting fresh schedule)")
+
     args.out_onnx.parent.mkdir(parents=True, exist_ok=True)
     ckpt = args.out_onnx.with_suffix(".pt")
-    for epoch in range(1, epochs + 1):
+    last_ckpt = args.out_onnx.with_suffix(".last.pt")
+    if start_epoch >= epochs:
+        print(f"Checkpoint already at epoch {start_epoch} >= target {epochs}; exporting.")
+    for epoch in range(start_epoch + 1, epochs + 1):
         model.train()
         total_loss = 0.0
+        total_l1 = 0.0
+        total_spec = 0.0
         for mix, stems in train_loader:
             mix = mix.to(device)
             stems = stems.to(device)
             freq = compute_external_stft(mix, N_FFT, HOP_LENGTH)
             pred = model(mix, freq)
-            loss = F.l1_loss(pred, stems)
+            l1_loss = F.l1_loss(pred, stems)
+            if args.lambda_spec > 0.0:
+                spec_loss = multi_res_stft_loss(pred, stems, args.spec_ffts)
+                loss = l1_loss + args.lambda_spec * spec_loss
+            else:
+                spec_loss = pred.new_zeros(())
+                loss = l1_loss
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             total_loss += float(loss.item())
+            total_l1 += float(l1_loss.item())
+            total_spec += float(spec_loss.item())
         sched.step()
-        avg_loss = total_loss / max(1, len(train_loader))
+        steps = max(1, len(train_loader))
+        avg_loss = total_loss / steps
+        avg_l1 = total_l1 / steps
+        avg_spec = total_spec / steps
 
+        loss_msg = (
+            f"epoch {epoch:03d} loss={avg_loss:.4f} (l1={avg_l1:.4f} spec={avg_spec:.4f})"
+            if args.lambda_spec > 0.0
+            else f"epoch {epoch:03d} loss={avg_loss:.4f}"
+        )
         if val_loader is not None:
             model.eval()
             sdrs: List[float] = []
@@ -599,20 +770,35 @@ def main() -> None:
                             sdrs.append(sdr)
             if sdrs:
                 mean_sdr = float(np.mean(sdrs))
-                print(
-                    f"epoch {epoch:03d} loss={avg_loss:.4f} val_sdr={mean_sdr:.2f} dB"
-                )
+                marker = ""
                 if mean_sdr >= best_sdr:
                     best_sdr = mean_sdr
                     torch.save(model.state_dict(), ckpt)
+                    marker = " *"
+                print(f"{loss_msg} val_sdr={mean_sdr:.2f} dB{marker}")
             else:
-                print(f"epoch {epoch:03d} loss={avg_loss:.4f}")
+                print(loss_msg)
                 torch.save(model.state_dict(), ckpt)
         else:
-            print(f"epoch {epoch:03d} loss={avg_loss:.4f}")
+            print(loss_msg)
             torch.save(model.state_dict(), ckpt)
 
-    if ckpt.exists():
+        torch.save(
+            {
+                "model": model.state_dict(),
+                "optimizer": opt.state_dict(),
+                "scheduler": sched.state_dict(),
+                "epoch": epoch,
+                "best_sdr": best_sdr,
+                "num_stems": args.stems,
+                "base_channels": args.base_channels,
+            },
+            last_ckpt,
+        )
+
+    if ckpt.exists() and start_epoch < epochs:
+        model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
+    elif ckpt.exists() and args.resume is None:
         model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
 
     export_and_verify(model, args.out_onnx, export_samples, args.stems)

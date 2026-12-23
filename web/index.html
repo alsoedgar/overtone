@@ -32,9 +32,11 @@
       <div class="pipe-controls">
         <label class="sr-only" for="selInstrument">Instrument tuning</label>
         <select id="selInstrument" name="instrument" title="Instrument or vocal focus">
+          <option value="full">Full Score (All)</option>
           <option value="vocals">Vocals</option>
           <option value="guitar" selected>Guitar Standard</option>
           <option value="dropd">Guitar Drop D</option>
+          <option value="piano">Piano</option>
           <option value="bass">Bass 4-String</option>
           <option value="ukulele">Ukulele</option>
         </select>
@@ -79,6 +81,7 @@
           <button id="btnMic" type="button">Live Mic</button>
           <button id="btnTabAudio" type="button">Tab Audio</button>
           <button id="btnMonitor" type="button" class="hidden" aria-pressed="false" title="Hear captured audio through speakers">Hear Audio</button>
+          <button id="btnClearTrack" type="button" class="btn-ghost btn-danger" title="Clear current track and discard loaded sample">Clear Track</button>
         </div>
 
         <form id="urlForm" class="url-form" autocomplete="off">
@@ -167,9 +170,17 @@
           <div class="segmented" id="stemSwitcher" role="group" aria-label="Stem audition">
             <button data-stem="mix" class="is-active" type="button">Mix</button>
             <button data-stem="vocals" type="button">Vocals</button>
+            <button data-stem="guitar" type="button" class="hidden">Guitar</button>
+            <button data-stem="piano" type="button" class="hidden">Piano</button>
             <button data-stem="bass" type="button">Bass</button>
             <button data-stem="drums" type="button">Drums</button>
             <button data-stem="other" type="button">Other</button>
+          </div>
+
+          <div class="segmented" id="playbackModeSwitcher" role="group" aria-label="Playback source comparison">
+            <button data-pbmode="original" class="is-active" type="button" title="Play original uploaded or recorded audio">Original</button>
+            <button data-pbmode="simulated" type="button" title="Play simulated instrument demo of tabs and score">Simulated</button>
+            <button data-pbmode="blend" type="button" title="Blend original audio with simulated score for comparison">A/B Blend</button>
           </div>
 
           <div class="loop-controls" role="group" aria-label="A-B loop">
@@ -206,14 +217,7 @@
             <span id="modeBadge" class="meta mono">Track</span>
           </div>
           <div class="canvas-frame wf-frame">
-            <canvas id="waterfall" aria-label="Spectrum waterfall"></canvas>
-            <div class="freq-axis mono" aria-hidden="true">
-              <span>8 kHz</span>
-              <span>2 kHz</span>
-              <span>500 Hz</span>
-              <span>125 Hz</span>
-              <span>40 Hz</span>
-            </div>
+            <canvas id="waterfall" aria-label="Spectrum waterfall and live FFT curve"></canvas>
             <span id="wfEmpty" class="canvas-empty">Press Play or enable Live Mic / Tab Audio</span>
           </div>
 

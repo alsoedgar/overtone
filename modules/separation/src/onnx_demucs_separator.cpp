@@ -431,9 +431,12 @@ overtone::core::StemSet OnnxDemucsSeparator::Separate(
   };
   stems.drums = build_stem({0});
   stems.bass = build_stem({1});
-  stems.other =
-      (num_stems == 6u) ? build_stem({2, 4, 5}) : build_stem({2});
+  stems.other = build_stem({2});
   stems.vocals = build_stem({3});
+  if (num_stems == 6u) {
+    stems.guitar = build_stem({4});
+    stems.piano = build_stem({5});
+  }
   return stems;
 #else
   (void)mix;

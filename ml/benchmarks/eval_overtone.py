@@ -36,6 +36,8 @@ except ImportError:
     _mido = None
 
 STEM_NAMES: Tuple[str, ...] = ("vocals", "bass", "drums", "other")
+OPTIONAL_STEM_NAMES: Tuple[str, ...] = ("guitar", "piano")
+ALL_STEM_NAMES: Tuple[str, ...] = STEM_NAMES + OPTIONAL_STEM_NAMES
 NOTE_TO_PC: Dict[str, int] = {
     "C": 0,
     "B#": 0,
@@ -756,7 +758,7 @@ def evaluate_stems(
     per_stem: Dict[str, Dict[str, Optional[float]]] = {}
     sdrs: List[float] = []
     si_sdrs: List[float] = []
-    for name in STEM_NAMES:
+    for name in ALL_STEM_NAMES:
         rp = ref_stems.get(name)
         pp = pred_stems.get(name)
         if rp is None or pp is None or not rp.exists() or not pp.exists():
@@ -803,7 +805,7 @@ def _run_overtone_cli(
     if subcmd == "pipeline":
         cmd = [str(overtone_bin), "pipeline", str(audio_path), str(clip_out), *extra_args]
         stem_dir = clip_out / "stems"
-        for s in STEM_NAMES:
+        for s in ALL_STEM_NAMES:
             pred_stems[s] = stem_dir / f"{s}.wav"
         midi_stem = item.get("pred_midi_stem", "other")
         if midi_stem == "score":
@@ -812,7 +814,7 @@ def _run_overtone_cli(
             pred_notes_path = clip_out / f"{midi_stem}.mid"
     elif subcmd == "separate":
         cmd = [str(overtone_bin), "separate", str(audio_path), str(clip_out), *extra_args]
-        for s in STEM_NAMES:
+        for s in ALL_STEM_NAMES:
             pred_stems[s] = clip_out / f"{s}.wav"
     elif subcmd == "transcribe":
         pred_notes_path = clip_out / "pred.mid"
@@ -984,8 +986,8 @@ def evaluate_manifest(
 
 
 def _aggregate_results(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    stem_sdr: Dict[str, List[float]] = {s: [] for s in STEM_NAMES}
-    stem_si_sdr: Dict[str, List[float]] = {s: [] for s in STEM_NAMES}
+    stem_sdr: Dict[str, List[float]] = {s: [] for s in ALL_STEM_NAMES}
+    stem_si_sdr: Dict[str, List[float]] = {s: [] for s in ALL_STEM_NAMES}
     clip_mean_sdr: List[float] = []
     clip_mean_si_sdr: List[float] = []
 
@@ -1039,11 +1041,20 @@ def _aggregate_results(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 
     summary: Dict[str, Any] = {"num_clips": len(results)}
     if clip_mean_sdr or clip_mean_si_sdr:
+        active_stems = list(STEM_NAMES) + [
+            s for s in OPTIONAL_STEM_NAMES if stem_sdr[s] or stem_si_sdr[s]
+        ]
         summary["separation"] = {
             "mean_sdr_db": float(np.mean(clip_mean_sdr)) if clip_mean_sdr else None,
             "mean_si_sdr_db": float(np.mean(clip_mean_si_sdr)) if clip_mean_si_sdr else None,
-            "per_stem_sdr_db": {s: (float(np.mean(v)) if v else None) for s, v in stem_sdr.items()},
-            "per_stem_si_sdr_db": {s: (float(np.mean(v)) if v else None) for s, v in stem_si_sdr.items()},
+            "per_stem_sdr_db": {
+                s: (float(np.mean(stem_sdr[s])) if stem_sdr[s] else None)
+                for s in active_stems
+            },
+            "per_stem_si_sdr_db": {
+                s: (float(np.mean(stem_si_sdr[s])) if stem_si_sdr[s] else None)
+                for s in active_stems
+            },
         }
     if has_transcription:
         summary["transcription"] = {
@@ -1094,7 +1105,12 @@ def render_markdown(report: Dict[str, Any]) -> str:
             "| Stem | SDR (dB) | SI-SDR (dB) |",
             "| --- | ---: | ---: |",
         ])
-        for s in STEM_NAMES:
+        reported_stems = list(STEM_NAMES) + [
+            s
+            for s in OPTIONAL_STEM_NAMES
+            if s in sep["per_stem_sdr_db"] or s in sep["per_stem_si_sdr_db"]
+        ]
+        for s in reported_stems:
             lines.append(
                 f"| {s} | {_fmt(sep['per_stem_sdr_db'].get(s))} | {_fmt(sep['per_stem_si_sdr_db'].get(s))} |"
             )
@@ -1235,6 +1251,43 @@ def run_self_test() -> Dict[str, Any]:
         harmony = clip["harmony"]
         assert not harmony["exact_match"] and harmony["relative_match"], f"Unexpected key result: {harmony}"
         assert abs(clip["performance"]["rtf"] - 0.2) < 1e-6, f"Unexpected RTF: {clip['performance']}"
+
+        # Verify optional 6-stem (guitar/piano) evaluation and aggregation.
+        guitar = _synth_tone(196.0, sr, dur, 0.25)
+        piano = _synth_tone(523.25, sr, dur, 0.22)
+        ref6_dir = root / "ref6"
+        pred6_dir = root / "pred6"
+        for name, sig in (
+            ("vocals", vocals),
+            ("bass", bass),
+            ("drums", drums),
+            ("other", other),
+            ("guitar", guitar),
+            ("piano", piano),
+        ):
+            write_wav_pcm16(ref6_dir / f"{name}.wav", sig, sr)
+            pred_sig = sig + rng.normal(0.0, 0.005, sig.shape) if name in OPTIONAL_STEM_NAMES else sig
+            write_wav_pcm16(pred6_dir / f"{name}.wav", pred_sig, sr)
+        manifest6 = {
+            "clips": [
+                {
+                    "id": "synth_selftest_6s",
+                    "audio": "mix.wav",
+                    "ref_stems": {s: f"ref6/{s}.wav" for s in ALL_STEM_NAMES},
+                    "pred_stems": {s: f"pred6/{s}.wav" for s in ALL_STEM_NAMES},
+                }
+            ]
+        }
+        mpath6 = root / "manifest6.json"
+        mpath6.write_text(json.dumps(manifest6, indent=2), encoding="utf-8")
+        report6 = evaluate_manifest(mpath6)
+        sep6 = report6["summary"]["separation"]
+        assert "guitar" in sep6["per_stem_sdr_db"] and "piano" in sep6["per_stem_sdr_db"], (
+            f"Expected optional 6-stem keys in summary: {sep6}"
+        )
+        assert sep6["per_stem_sdr_db"]["guitar"] > 20.0 and sep6["per_stem_sdr_db"]["piano"] > 20.0
+        md6 = render_markdown(report6)
+        assert "| guitar |" in md6 and "| piano |" in md6, f"Missing 6-stem rows in markdown:\n{md6}"
 
         # Verify MusicXML parsing with <chord/> and <tie>.
         xml_path = root / "sample.musicxml"

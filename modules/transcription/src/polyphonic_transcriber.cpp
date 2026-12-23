@@ -417,11 +417,35 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   }
 
   std::sort(notes.begin(), notes.end(),
-            [](const overtone::core::NoteEvent& a, const overtone::core::NoteEvent& b) {
+            [](const overtone::core::NoteEvent& a,
+               const overtone::core::NoteEvent& b) {
               if (a.start_sec != b.start_sec) return a.start_sec < b.start_sec;
               return a.midi_pitch < b.midi_pitch;
             });
-  return notes;
+
+  // Suppress weak harmonic ghost overtones (+12/+19/+24/+28/+31 semitones)
+  // triggered concurrently by distorted guitar or saturated timbres.
+  std::vector<uint8_t> keep(notes.size(), 1);
+  for (std::size_t i = 0; i < notes.size(); ++i) {
+    if (!keep[i]) continue;
+    for (std::size_t j = 0; j < notes.size(); ++j) {
+      if (i == j || !keep[j]) continue;
+      if (std::abs(notes[i].start_sec - notes[j].start_sec) > 0.06) continue;
+      const int diff = notes[i].midi_pitch - notes[j].midi_pitch;
+      const bool is_harmonic =
+          (diff == 12 || diff == 19 || diff == 24 || diff == 28 || diff == 31);
+      if (is_harmonic && notes[i].velocity < 0.55f * notes[j].velocity) {
+        keep[i] = 0;
+        break;
+      }
+    }
+  }
+  std::vector<overtone::core::NoteEvent> filtered;
+  filtered.reserve(notes.size());
+  for (std::size_t i = 0; i < notes.size(); ++i) {
+    if (keep[i]) filtered.push_back(std::move(notes[i]));
+  }
+  return filtered;
 }
 
 }  // namespace overtone::transcription

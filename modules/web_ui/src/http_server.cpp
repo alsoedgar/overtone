@@ -432,12 +432,13 @@ bool ReadExactBodyToString(SocketHandle sock, std::uint64_t content_len,
 
 bool IsValidStemName(const std::string& stem) {
   return stem == "mix" || stem == "vocals" || stem == "bass" ||
-         stem == "drums" || stem == "other";
+         stem == "drums" || stem == "other" || stem == "guitar" ||
+         stem == "piano";
 }
 
 bool IsValidInstrument(const std::string& s) {
   return s == "guitar" || s == "dropd" || s == "bass" || s == "ukulele" ||
-         s == "vocals";
+         s == "vocals" || s == "piano" || s == "full" || s == "all";
 }
 
 bool IsValidSeparator(const std::string& s) {
@@ -975,7 +976,14 @@ WebServer::WavBytesPtr WebServer::GetOrEncodeStemWav(const std::string& stem) {
       bytes = overtone::core::EncodeWavPcm16(analyzer->stems().drums);
     } else if (stem == "other") {
       bytes = overtone::core::EncodeWavPcm16(analyzer->stems().other);
+    } else if (stem == "guitar" && !analyzer->stems().guitar.empty()) {
+      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().guitar);
+    } else if (stem == "piano" && !analyzer->stems().piano.empty()) {
+      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().piano);
     }
+  }
+  if (bytes.empty() && stem != "mix") {
+    return nullptr;
   }
   auto ptr = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
   {
@@ -1005,6 +1013,12 @@ std::uint64_t WebServer::EstimateStemWavBytes(const std::string& stem,
     n_samples = active_analyzer_->stems().drums.samples.size();
   } else if (stem == "other") {
     n_samples = active_analyzer_->stems().other.samples.size();
+  } else if (stem == "guitar") {
+    n_samples = active_analyzer_->stems().guitar.samples.size();
+    if (n_samples == 0) return 0;
+  } else if (stem == "piano") {
+    n_samples = active_analyzer_->stems().piano.samples.size();
+    if (n_samples == 0) return 0;
   }
   return 44ULL + static_cast<std::uint64_t>(n_samples) * 2ULL;
 }
@@ -1054,7 +1068,10 @@ std::string WebServer::BuildStatusJson(
       << ",\"onnx_transcribe_available\":" << (onnx_tr_ok ? "true" : "false")
       << ",\"supported_providers\":[\"youtube\",\"spotify\",\"soundcloud\","
          "\"bandcamp\",\"vimeo\",\"direct\"]"
-      << ",\"stems\":[\"mix\",\"vocals\",\"bass\",\"drums\",\"other\"]}";
+      << ",\"stems\":[\"mix\",\"vocals\",\"bass\",\"drums\",\"other\"";
+  if (!analyzer.stems().guitar.empty()) out << ",\"guitar\"";
+  if (!analyzer.stems().piano.empty()) out << ",\"piano\"";
+  out << "]}";
   return out.str();
 }
 
@@ -1506,6 +1523,34 @@ void WebServer::HandleReanalyze(SocketHandle client, const HttpRequest& req) {
     SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
   } catch (const std::exception& e) {
     SendJsonError(client, 422, "Unprocessable Entity", e.what());
+  }
+}
+
+void WebServer::HandleClear(SocketHandle client, const HttpRequest& req) {
+  std::string csrf_err;
+  if (!CheckCsrfAndHost(req, &csrf_err)) {
+    SendJsonError(client, 403, "Forbidden", csrf_err);
+    return;
+  }
+  overtone::core::AudioBuffer empty_mix;
+  empty_mix.sample_rate = 16000;
+  empty_mix.channels = 1;
+  overtone::analysis::LiveAnalyzerConfig acfg;
+  acfg.track_title = "No track loaded";
+  try {
+    auto next = std::make_shared<overtone::analysis::LiveAnalyzer>(
+        std::move(empty_mix), acfg);
+    ReplaceSession(next);
+    std::uint64_t rev = 0;
+    auto active = GetActiveAnalyzer(&rev);
+    std::string json;
+    {
+      std::lock_guard<std::mutex> alock(analyzer_mutex_);
+      json = BuildStatusJson(rev, *active);
+    }
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+  } catch (const std::exception& e) {
+    SendJsonError(client, 500, "Internal Server Error", e.what());
   }
 }
 
@@ -2182,6 +2227,8 @@ void WebServer::HandleClient(ClientEntry* entry) {
     }
   } else if (req.method == "POST" && req.path == "/api/notes") {
     HandleNotesEdit(client, req);
+  } else if (req.method == "POST" && req.path == "/api/clear") {
+    HandleClear(client, req);
   } else if (req.method == "POST" && req.path == "/api/reanalyze") {
     HandleReanalyze(client, req);
   } else if (req.method == "POST" && req.path == "/api/import-url") {

@@ -23,6 +23,8 @@ import {
   tickToSec,
   type RenderedScoreMetrics,
 } from './score';
+import { ScoreSynthEngine, type PlaybackSourceMode } from './synth';
+import { StudioVisualizer } from './viz';
 import type {
   AnalysisSnapshot,
   DominantFreq,
@@ -34,9 +36,11 @@ import type {
   TabNote,
 } from './types';
 
-const STEMS = ['vocals', 'bass', 'drums', 'other'] as const;
+const ALL_STEM_NAMES = ['vocals', 'guitar', 'piano', 'bass', 'drums', 'other'] as const;
 const STEM_COLORS: Record<string, string> = {
   vocals: '#e5a93c',
+  guitar: '#e08d4f',
+  piano: '#82b6e6',
   bass: '#c9814c',
   drums: '#d65e53',
   other: '#4cc38a',
@@ -49,6 +53,8 @@ const state = {
   bpm: 120,
   refA4: 440,
   stem: 'mix',
+  availableStems: ['mix', 'vocals', 'bass', 'drums', 'other'] as string[],
+  playbackMode: 'original' as PlaybackSourceMode,
   scoreView: 'both' as ScoreViewMode,
   capo: 0,
   score: null as ScoreData | null,
@@ -121,6 +127,7 @@ const state = {
 
 const yinDetector = new YinPitchDetector();
 const liveTracker = new LiveTranscriptTracker(40);
+const synthEngine = new ScoreSynthEngine();
 
 function el<K extends HTMLElement>(id: string): K {
   return document.getElementById(id) as K;
@@ -130,9 +137,7 @@ const audioEl = el<HTMLAudioElement>('audioEl');
 const recPreviewAudio = el<HTMLAudioElement>('recPreviewAudio');
 const wfCanvas = el<HTMLCanvasElement>('waterfall');
 const oscCanvas = el<HTMLCanvasElement>('waveform');
-const wfBackCanvas = document.createElement('canvas');
-wfBackCanvas.width = 760;
-wfBackCanvas.height = 224;
+const visualizer = new StudioVisualizer(wfCanvas, oscCanvas);
 
 function makeSvgIcon(pathData: string, viewBox: string, fillMode: 'fill' | 'stroke'): SVGSVGElement {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -421,11 +426,13 @@ function cloneTabs(arr: TabNote[]): TabNote[] {
 function buildStemList(): void {
   const host = el('stemsList');
   clearEl(host);
-  for (const name of STEMS) {
+  const shown = ALL_STEM_NAMES.filter((s) => state.availableStems.includes(s));
+  for (const name of shown) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'stem-btn';
     btn.id = `stBtn-${name}`;
+    btn.classList.toggle('is-active', name === state.stem);
     btn.setAttribute('aria-label', `Audition ${name} stem`);
     btn.addEventListener('click', () => switchStem(name));
 
@@ -455,99 +462,35 @@ function buildStemList(): void {
     btn.append(top, meter);
     host.appendChild(btn);
   }
+  document.querySelectorAll('#stemSwitcher button').forEach((b) => {
+    const stemName = (b as HTMLButtonElement).dataset.stem || '';
+    const ok = stemName === 'mix' || state.availableStems.includes(stemName);
+    b.classList.toggle('hidden', !ok);
+    b.classList.toggle('is-active', stemName === state.stem);
+  });
 }
 
 function cacheMeterWidths(): void {
-  for (const name of STEMS) {
+  for (const name of ALL_STEM_NAMES) {
     const m = document.getElementById(`stMeter-${name}`);
     if (m) state.meterWidths.set(name, m.clientWidth);
   }
 }
 
-function sizeCanvasToParent(canvas: HTMLCanvasElement): {
-  ctx: CanvasRenderingContext2D;
-  w: number;
-  h: number;
-} | null {
-  const rect = canvas.getBoundingClientRect();
-  const cssW = Math.max(1, Math.round(rect.width));
-  const cssH = Math.max(1, Math.round(rect.height));
-  if (cssW < 2 || cssH < 2) return null;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const targetW = Math.round(cssW * dpr);
-  const targetH = Math.round(cssH * dpr);
-  if (canvas.width !== targetW || canvas.height !== targetH) {
-    canvas.width = targetW;
-    canvas.height = targetH;
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w: cssW, h: cssH };
-}
-
 function clearWaterfall(): void {
-  const bCtx = wfBackCanvas.getContext('2d');
-  if (bCtx) {
-    bCtx.fillStyle = '#101012';
-    bCtx.fillRect(0, 0, wfBackCanvas.width, wfBackCanvas.height);
-  }
-  paintWaterfallToDisplay();
+  state.lastPeaks = undefined;
+  state.wfHasData = false;
+  state.oscHasData = false;
+  visualizer.clear();
 }
 
-function paintWaterfallToDisplay(): void {
-  const sized = sizeCanvasToParent(wfCanvas);
-  if (!sized) return;
-  const { ctx, w, h } = sized;
-  ctx.fillStyle = '#101012';
-  ctx.fillRect(0, 0, w, h);
-  if (state.wfHasData) {
-    ctx.drawImage(wfBackCanvas, 0, 0, wfBackCanvas.width, wfBackCanvas.height, 0, 0, w, h);
-  }
-  // Subtle frequency reference grid lines.
-  ctx.strokeStyle = 'rgba(237, 237, 240, 0.06)';
-  ctx.lineWidth = 1;
-  for (let i = 1; i < 4; i++) {
-    const y = Math.round((h * i) / 4) + 0.5;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(w, y);
-    ctx.stroke();
-  }
-}
-
-function drawThermal(norm: number): string {
-  const v = clamp(norm, 0, 1);
-  if (v < 0.35) {
-    const k = v / 0.35;
-    return `rgb(${(16 + k * 66) | 0},${(16 + k * 32) | 0},${(18 + k * 14) | 0})`;
-  }
-  if (v < 0.7) {
-    const k = (v - 0.35) / 0.35;
-    return `rgb(${(82 + k * 147) | 0},${(48 + k * 121) | 0},${(32 + k * 28) | 0})`;
-  }
-  const k = (v - 0.7) / 0.3;
-  return `rgb(${(229 + k * 22) | 0},${(169 + k * 66) | 0},${(60 + k * 165) | 0})`;
-}
-
-function drawWaterfall(fftDb: number[] | undefined): void {
+function drawWaterfall(fftDb: number[] | undefined, freqs?: DominantFreq[]): void {
   if (!fftDb?.length) return;
-  const bCtx = wfBackCanvas.getContext('2d');
-  if (!bCtx) return;
-  const bw = wfBackCanvas.width;
-  const bh = wfBackCanvas.height;
-  bCtx.drawImage(wfBackCanvas, 2, 0, bw - 2, bh, 0, 0, bw - 2, bh);
-  const n = fftDb.length;
-  for (let y = 0; y < bh; y += 2) {
-    const idx = Math.min(n - 1, Math.floor(((bh - 1 - y) / bh) * n));
-    bCtx.fillStyle = drawThermal((fftDb[idx] + 78) / 72);
-    bCtx.fillRect(bw - 2, y, 2, 2);
-  }
   if (!state.wfHasData) {
     state.wfHasData = true;
     el('wfEmpty').classList.add('hidden');
   }
-  paintWaterfallToDisplay();
+  visualizer.pushSpectrum(fftDb, freqs);
 }
 
 function drawWaveform(peaks: number[] | undefined): void {
@@ -558,50 +501,14 @@ function drawWaveform(peaks: number[] | undefined): void {
       el('oscEmpty').classList.add('hidden');
     }
   }
-  const sized = sizeCanvasToParent(oscCanvas);
-  if (!sized) return;
-  const { ctx, w, h } = sized;
-  ctx.fillStyle = '#101012';
-  ctx.fillRect(0, 0, w, h);
-
-  // Reference lines (-0.5, 0, +0.5).
-  ctx.lineWidth = 1;
-  ctx.strokeStyle = 'rgba(237, 237, 240, 0.045)';
-  for (const frac of [0.25, 0.75]) {
-    const gy = Math.round(h * frac) + 0.5;
-    ctx.beginPath();
-    ctx.moveTo(0, gy);
-    ctx.lineTo(w, gy);
-    ctx.stroke();
-  }
-  ctx.strokeStyle = 'rgba(237, 237, 240, 0.1)';
-  const midY = Math.round(h / 2) + 0.5;
-  ctx.beginPath();
-  ctx.moveTo(0, midY);
-  ctx.lineTo(w, midY);
-  ctx.stroke();
-
-  const src = peaks?.length ? peaks : state.lastPeaks;
-  if (!src?.length) return;
-  ctx.strokeStyle = '#e5a93c';
-  ctx.lineWidth = 1.5;
-  ctx.lineJoin = 'round';
-  ctx.beginPath();
-  const denom = Math.max(1, src.length - 1);
-  for (let i = 0; i < src.length; i++) {
-    const x = (i / denom) * w;
-    const y = h / 2 - clamp(src[i], -1, 1) * (h * 0.42);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
+  visualizer.pushWaveform(peaks);
 }
 
 function setupResizeObservers(): void {
   if (typeof ResizeObserver === 'undefined') return;
   const canvasObs = new ResizeObserver(() => {
-    paintWaterfallToDisplay();
-    drawWaveform(undefined);
+    visualizer.paintWaterfall();
+    visualizer.paintWaveform();
   });
   canvasObs.observe(wfCanvas);
   canvasObs.observe(oscCanvas);
@@ -665,7 +572,7 @@ function applySnapshot(s: AnalysisSnapshot): void {
   const db = s.db_fs ?? -96;
   el('lvlDb').textContent = `${db.toFixed(1)} dB`;
   el('lvlBar').style.transform = `scaleX(${clamp((db + 60) / 60, 0, 1).toFixed(3)})`;
-  drawWaterfall(s.spectrum?.fft_db);
+  drawWaterfall(s.spectrum?.fft_db, s.dominant_freqs);
   drawWaveform(s.waveform_peaks);
   if (s.decomposition) {
     const d = s.decomposition;
@@ -991,7 +898,7 @@ function switchStem(stem: string): void {
   document.querySelectorAll('#stemSwitcher button').forEach((b) => {
     b.classList.toggle('is-active', (b as HTMLButtonElement).dataset.stem === stem);
   });
-  for (const name of STEMS) {
+  for (const name of ALL_STEM_NAMES) {
     document.getElementById(`stBtn-${name}`)?.classList.toggle('is-active', name === stem);
   }
   const prevTime = Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : 0;
@@ -1071,12 +978,32 @@ async function applyStatus(st: ServerStatus): Promise<void> {
   renderLiveTranscriptStrip();
   el('statusFoot').textContent = `${st.sample_rate} Hz · rev ${st.session_rev}`;
   if (changed) {
-    state.wfHasData = false;
-    state.oscHasData = false;
+    // Purge all prior track/demo playback, visuals, loops, and live logs.
+    synthEngine.stop();
+    stopEdited();
+    audioEl.pause();
+    state.loopA = null;
+    state.loopB = null;
+    state.loopOn = false;
+    state.undoStack = [];
+    state.redoStack = [];
+    state.selIdx = -1;
+    state.peakHold.clear();
+    updateLoop();
+    state.availableStems = st.stems?.length
+      ? st.stems.slice()
+      : ['mix', 'vocals', 'bass', 'drums', 'other'];
+    if (!state.availableStems.includes(state.stem)) state.stem = 'mix';
+    buildStemList();
+    cacheMeterWidths();
     el('wfEmpty').classList.remove('hidden');
     el('oscEmpty').classList.remove('hidden');
     clearWaterfall();
-    audioEl.src = `/api/audio?stem=${encodeURIComponent(state.stem)}&g=${state.sessionRev}`;
+    if (st.duration_sec > 0) {
+      audioEl.src = `/api/audio?stem=${encodeURIComponent(state.stem)}&g=${state.sessionRev}`;
+    } else {
+      audioEl.removeAttribute('src');
+    }
     audioEl.load();
     await Promise.all([fetchScore(), fetchSnapshot(0)]);
   }
@@ -1625,8 +1552,11 @@ async function uploadBlob(blob: Blob, filename: string): Promise<void> {
     return;
   }
   clearSourceCard();
+  revokeRecBlob();
+  liveTracker.reset();
+  renderLiveTranscriptStrip();
   await applyStatus(res.data);
-  setNotice(`Loaded ${filename}.`, 'ok');
+  setNotice(`Loaded ${filename}. Previous sample replaced.`, 'ok');
 }
 
 function setRecPreviewState(playing: boolean): void {
@@ -1960,6 +1890,7 @@ async function analyzeRecordedClip(): Promise<void> {
 function stopEdited(): void {
   for (const id of state.synthTimers) clearTimeout(id);
   state.synthTimers = [];
+  synthEngine.stop();
   state.editedPlaying = false;
   el('edPlayEdited').textContent = 'Play Edited';
   el('edPlayEdited').classList.remove('is-active');
@@ -1973,39 +1904,26 @@ function playEdited(): void {
   if (!state.score?.tab_notes.length) return;
   audioEl.pause();
   if (!recPreviewAudio.paused) recPreviewAudio.pause();
-  const ctx = new AudioContext();
-  const base = ctx.currentTime + 0.05;
-  const startSec = audioEl.currentTime || 0;
+  const speed = parseFloat(el<HTMLSelectElement>('selSpeed').value) || 1;
   state.editedPlaying = true;
   el('edPlayEdited').textContent = 'Stop Edited';
   el('edPlayEdited').classList.add('is-active');
-  const sorted = state.score.tab_notes.slice().sort((a, b) => a.tick - b.tick);
-  let maxEnd = 0;
-  for (const n of sorted) {
-    const t0 = tickToSec(state.score, n.tick);
-    const dur = Math.max(0.15, tickToSec(state.score, n.tick + n.duration_ticks) - t0);
-    if (t0 + dur < startSec) continue;
-    const rel = Math.max(0, t0 - startSec);
-    maxEnd = Math.max(maxEnd, rel + dur);
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.value = midiToHz(n.midi_pitch, state.refA4);
-    g.gain.setValueAtTime(0.0001, base + rel);
-    g.gain.linearRampToValueAtTime(clamp(n.velocity * 0.25, 0.05, 0.28), base + rel + 0.01);
-    g.gain.exponentialRampToValueAtTime(0.0001, base + rel + dur);
-    osc.connect(g);
-    g.connect(ctx.destination);
-    osc.start(base + rel);
-    osc.stop(base + rel + dur + 0.02);
-    state.synthTimers.push(window.setTimeout(() => updatePlayhead(t0), Math.round(rel * 1000)));
-  }
-  state.synthTimers.push(
-    window.setTimeout(() => {
-      stopEdited();
-      void ctx.close();
-    }, Math.round((maxEnd + 0.2) * 1000)),
-  );
+  synthEngine.start({
+    score: state.score,
+    instrument: el<HTMLSelectElement>('selInstrument').value,
+    refA4: state.refA4,
+    startSec: audioEl.currentTime || 0,
+    speed,
+    volume: 0.9,
+    loopA: state.loopA,
+    loopB: state.loopB,
+    loopOn: state.loopOn,
+    onTick: (sec) => {
+      updatePlayhead(sec);
+      el('timeCur').textContent = formatTime(sec);
+    },
+    onEnd: () => stopEdited(),
+  });
 }
 
 function startTransport(): void {
@@ -2218,7 +2136,7 @@ function bindEvents(): void {
       const rawMsg = d?.message || d?.error || res.error || 'Source unavailable.';
       const msg =
         d?.code === 'ytdlp_disabled' || rawMsg.includes('--allow-ytdlp')
-          ? 'Direct URL import is unavailable on this server. Click Tab Audio to capture playback directly, or load a local audio file you own.'
+          ? 'Direct URL import is disabled on this running server (older binary or --no-ytdlp). Launch the updated overtone.exe serve, upload a file, or click Tab Audio.'
           : rawMsg;
       const captureAction =
         d?.supports_live_tab_capture || d?.code === 'ytdlp_disabled' || d?.code === 'ytdlp_missing'
@@ -2231,18 +2149,102 @@ function bindEvents(): void {
     }
   });
 
+  el('btnClearTrack').addEventListener('click', async () => {
+    stopLive();
+    stopEdited();
+    revokeRecBlob();
+    liveTracker.reset();
+    renderLiveTranscriptStrip();
+    audioEl.pause();
+    const res = await apiFetch<ServerStatus>('/api/clear', { method: 'POST' });
+    if (res.ok && res.data) {
+      clearSourceCard();
+      await applyStatus(res.data);
+      setNotice('Track cleared. Load audio, record, or import a link.', 'info');
+    } else {
+      setNotice(res.error || 'Could not clear track on server.', 'warn');
+    }
+  });
+
+  document.querySelectorAll('#playbackModeSwitcher button').forEach((b) => {
+    b.addEventListener('click', () => {
+      const mode = ((b as HTMLButtonElement).dataset.pbmode ||
+        'original') as PlaybackSourceMode;
+      state.playbackMode = mode;
+      document
+        .querySelectorAll('#playbackModeSwitcher button')
+        .forEach((x) => x.classList.toggle('is-active', x === b));
+      audioEl.volume = mode === 'simulated' ? 0 : mode === 'blend' ? 0.6 : 1;
+      synthEngine.setVolume(mode === 'simulated' ? 0.95 : mode === 'blend' ? 0.55 : 0);
+      if (mode === 'original') synthEngine.stop();
+    });
+  });
+
   el('btnPlay').addEventListener('click', () => {
-    if (audioEl.paused) {
+    const isPlaying = !audioEl.paused || synthEngine.isPlaying;
+    if (!isPlaying) {
       if (!recPreviewAudio.paused) recPreviewAudio.pause();
       stopEdited();
+      const speed = parseFloat(el<HTMLSelectElement>('selSpeed').value) || 1;
+      const mode = state.playbackMode;
+      const startSec = audioEl.currentTime || 0;
+      if (mode === 'simulated' && state.score?.tab_notes.length) {
+        audioEl.volume = 0;
+        setPlayButtonState(true);
+        synthEngine.start({
+          score: state.score,
+          instrument: el<HTMLSelectElement>('selInstrument').value,
+          refA4: state.refA4,
+          startSec,
+          speed,
+          volume: 0.95,
+          loopA: state.loopA,
+          loopB: state.loopB,
+          loopOn: state.loopOn,
+          onTick: (sec) => {
+            el('timeCur').textContent = formatTime(sec);
+            if (state.durationSec > 0 && !state.isScrubbing) {
+              const frac = clamp(sec / state.durationSec, 0, 1);
+              el<HTMLInputElement>('scrubber').value = String(Math.round(frac * 1000));
+              el('scrubFill').style.transform = `scaleX(${frac.toFixed(4)})`;
+            }
+            updatePlayhead(sec);
+            void fetchSnapshot(sec);
+          },
+          onEnd: () => setPlayButtonState(false),
+        });
+        return;
+      }
+      audioEl.volume = mode === 'blend' ? 0.6 : 1;
+      audioEl.playbackRate = speed;
       void audioEl.play();
+      if (mode === 'blend' && state.score?.tab_notes.length) {
+        synthEngine.start({
+          score: state.score,
+          instrument: el<HTMLSelectElement>('selInstrument').value,
+          refA4: state.refA4,
+          startSec,
+          speed,
+          volume: 0.55,
+          loopA: state.loopA,
+          loopB: state.loopB,
+          loopOn: state.loopOn,
+        });
+      }
     } else {
       audioEl.pause();
+      synthEngine.stop();
+      setPlayButtonState(false);
     }
   });
   audioEl.addEventListener('play', () => setPlayButtonState(true));
-  audioEl.addEventListener('pause', () => setPlayButtonState(false));
-  audioEl.addEventListener('ended', () => setPlayButtonState(false));
+  audioEl.addEventListener('pause', () => {
+    if (!synthEngine.isPlaying) setPlayButtonState(false);
+  });
+  audioEl.addEventListener('ended', () => {
+    synthEngine.stop();
+    setPlayButtonState(false);
+  });
 
   el('btnRestart').addEventListener('click', () => {
     seekTo(state.loopOn && state.loopA !== null ? state.loopA : 0);

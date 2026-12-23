@@ -90,6 +90,9 @@ struct StemSet {
   AudioBuffer bass;
   AudioBuffer drums;
   AudioBuffer other;
+  // Populated by 6-stem separators (e.g., htdemucs_6s); empty for 4-stem.
+  AudioBuffer guitar;
+  AudioBuffer piano;
 };
 
 struct PitchBendPoint {

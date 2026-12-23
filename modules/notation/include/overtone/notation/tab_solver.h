@@ -23,13 +23,13 @@ Tuning BassStandardTuning();
 Tuning UkuleleStandardTuning();
 
 struct TabSolverConfig {
-  double fret_span_weight = 4.0;
+  double fret_span_weight = 4.2;
   double comfort_span = 4.0;
   double stretch_penalty = 15.0;
-  double shift_weight = 2.2;
+  double shift_weight = 2.4;
   double string_skip_weight = 1.0;
-  double high_fret_weight = 0.25;
-  double open_string_bonus = -0.8;
+  double high_fret_weight = 0.55;
+  double open_string_bonus = -1.2;
   std::size_t max_states_per_step = 128;
 };
 

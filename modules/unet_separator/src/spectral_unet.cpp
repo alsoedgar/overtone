@@ -678,7 +678,13 @@ StemSet UNetSeparator::Separate(const AudioBuffer& mix) const {
   stems.vocals = reconstruct_stem(kStemVocals);
   stems.bass = reconstruct_stem(kStemBass);
   stems.drums = reconstruct_stem(kStemDrums);
-  stems.other = reconstruct_stem(kStemOther);
+  // A downsampled network cannot recover the full input bandwidth. Keep
+  // those frequencies and any overlap-add error in the backing track.
+  stems.other = mix;
+  for (std::size_t i = 0; i < mix.samples.size(); ++i) {
+    stems.other.samples[i] -= stems.vocals.samples[i] + stems.bass.samples[i] +
+                              stems.drums.samples[i];
+  }
   return stems;
 }
 

@@ -23,6 +23,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
+if __package__:
+    from .training_audio import crop_start, note_intervals, output_frames, read_crop, resolve_splits
+else:
+    from training_audio import crop_start, note_intervals, output_frames, read_crop, resolve_splits
+
 try:
     import mido
 except ImportError:
@@ -46,23 +51,7 @@ def parse_midi_notes(mid_path: pathlib.Path) -> List[Tuple[float, float, int]]:
     """Parse SMF note intervals (start_sec, end_sec, midi_pitch)."""
     if mido is None:
         raise ImportError("mido is required to parse MIDI datasets")
-    mid = mido.MidiFile(str(mid_path))
-    active: Dict[int, List[float]] = defaultdict(list)
-    events: List[Tuple[float, float, int]] = []
-    t_sec = 0.0
-    for msg in mid:
-        t_sec += float(msg.time)
-        if msg.type == "note_on" and msg.velocity > 0:
-            active[msg.note].append(t_sec)
-        elif msg.type in ("note_off", "note_on") and active.get(msg.note):
-            start = active[msg.note].pop(0)
-            if t_sec > start:
-                events.append((start, t_sec, int(msg.note)))
-    for note, starts in active.items():
-        for start in starts:
-            if t_sec > start:
-                events.append((start, t_sec, int(note)))
-    return events
+    return note_intervals(mido.MidiFile(str(mid_path)))
 
 
 def events_to_targets(
@@ -297,6 +286,7 @@ class AudioMidiDataset(Dataset):
         augment: bool = True,
         random_crop: bool = True,
         pairs: Optional[Sequence[Tuple[pathlib.Path, pathlib.Path]]] = None,
+        crops_per_track: int = 1,
     ) -> None:
         if pairs is not None:
             self.pairs = list(pairs)
@@ -312,9 +302,18 @@ class AudioMidiDataset(Dataset):
         self.augment = augment
         self.random_crop = random_crop
         self._event_cache: Dict[pathlib.Path, List[Tuple[float, float, int]]] = {}
+        self.examples = []
+        for wav, mid in self.pairs:
+            count = crops_per_track
+            if not random_crop:
+                if sf is None:
+                    raise ImportError("soundfile is required to load WAV datasets")
+                n = output_frames(sf.info(wav), sample_rate)
+                count = min(count, max(1, n // BASIC_PITCH_WINDOW_SAMPLES))
+            self.examples.extend((wav, mid, i, count) for i in range(count))
 
     def __len__(self) -> int:
-        return len(self.pairs)
+        return len(self.examples)
 
     def _get_events(self, mid_path: pathlib.Path) -> List[Tuple[float, float, int]]:
         cached = self._event_cache.get(mid_path)
@@ -326,27 +325,18 @@ class AudioMidiDataset(Dataset):
     def __getitem__(
         self, index: int
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        wav_path, mid_path = self.pairs[index]
+        wav_path, mid_path, segment, count = self.examples[index]
         if sf is None:
             raise ImportError("soundfile is required to load WAV datasets")
-        audio, sr = sf.read(wav_path, dtype="float32", always_2d=True)
-        mono = audio.mean(axis=1).astype(np.float32)
-        if sr != self.sample_rate:
-            new_len = max(1, int(round(len(mono) * self.sample_rate / float(sr))))
-            mono = np.interp(
-                np.linspace(0, len(mono) - 1, new_len),
-                np.arange(len(mono)),
-                mono,
-            ).astype(np.float32)
-
-        if len(mono) < BASIC_PITCH_WINDOW_SAMPLES:
-            crop = np.pad(mono, (0, BASIC_PITCH_WINDOW_SAMPLES - len(mono)))
-            start_sec = 0.0
-        else:
-            max_start = len(mono) - BASIC_PITCH_WINDOW_SAMPLES
-            start = random.randint(0, max_start) if self.random_crop else max_start // 2
-            crop = mono[start : start + BASIC_PITCH_WINDOW_SAMPLES].copy()
-            start_sec = start / float(self.sample_rate)
+        with sf.SoundFile(wav_path) as audio:
+            length = output_frames(audio, self.sample_rate)
+            start = crop_start(
+                length, BASIC_PITCH_WINDOW_SAMPLES, segment, count, training=self.random_crop
+            )
+            crop = read_crop(
+                audio, self.sample_rate, start, BASIC_PITCH_WINDOW_SAMPLES, mono=True
+            )[0]
+        start_sec = start / float(self.sample_rate)
 
         if self.augment:
             crop *= random.uniform(0.7, 1.25)
@@ -386,7 +376,9 @@ class SyntheticAudioMidiDataset(Dataset):
         midi_offset: int,
         num_pitches: int,
         contour_bins: int,
+        transpose: int = 0,
     ) -> None:
+        self.transpose = transpose
         self.num_items = num_items
         self.sample_rate = sample_rate
         self.hop_length = hop_length
@@ -413,7 +405,7 @@ class SyntheticAudioMidiDataset(Dataset):
         chord = self._chords[index % len(self._chords)]
         events: List[Tuple[float, float, int]] = []
         for idx_n, raw_pitch in enumerate(chord):
-            pitch = int(np.clip(raw_pitch, self.midi_offset, midi_max))
+            pitch = int(np.clip(raw_pitch + self.transpose, self.midi_offset, midi_max))
             start = 0.1 + 0.25 * idx_n
             end = min(1.85, start + 0.9)
             events.append((start, end, pitch))
@@ -710,6 +702,8 @@ def main() -> None:
     parser.add_argument("--out-onnx", type=pathlib.Path, required=True)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--crops-per-track", type=int, default=4)
+    parser.add_argument("--val-crops", type=int, default=3)
     parser.add_argument("--sample-rate", type=int, default=DEFAULT_SAMPLE_RATE)
     parser.add_argument("--hop-length", type=int, default=DEFAULT_HOP_LENGTH)
     parser.add_argument("--n-fft", type=int, default=DEFAULT_N_FFT)
@@ -752,6 +746,10 @@ def main() -> None:
         parser.error("--augment-fx and --no-augment are mutually exclusive")
     if not (0.0 <= args.val_split < 1.0):
         parser.error("--val-split must be in [0.0, 1.0)")
+    if args.sample_rate < 1 or args.hop_length < 1:
+        parser.error("Sample rate and hop length must be positive")
+    if min(args.crops_per_track, args.val_crops, args.epochs, args.batch_size) < 1:
+        parser.error("Crop counts, epochs and batch size must be positive")
     if args.num_threads < 0:
         parser.error("--num-threads must be non-negative")
     if args.num_pitches <= 0 or args.contour_bins <= 0:
@@ -778,6 +776,7 @@ def main() -> None:
         val_ds: Optional[Dataset] = (
             SyntheticAudioMidiDataset(
                 num_items=2,
+                transpose=1,
                 sample_rate=args.sample_rate,
                 hop_length=args.hop_length,
                 midi_offset=args.midi_offset,
@@ -790,11 +789,19 @@ def main() -> None:
         epochs = min(args.epochs, 2)
     else:
         assert args.data_root is not None
-        all_pairs = collect_audio_midi_pairs(args.data_root)
+        splits = [resolve_splits(root) for root in args.data_root]
+        all_pairs = collect_audio_midi_pairs([train for train, _ in splits])
+        explicit_val = collect_audio_midi_pairs([val for _, val in splits if val])
         if not all_pairs:
             roots_str = ", ".join(str(r) for r in args.data_root)
             raise SystemExit(f"No wav+mid pairs found under {roots_str}")
-        train_pairs, val_pairs = split_pairs(all_pairs, args.val_split, args.seed)
+        if explicit_val:
+            train_pairs, val_pairs = all_pairs, explicit_val
+            train_ids = {track_group_key(wav) for wav, _ in train_pairs}
+            if any(track_group_key(wav) in train_ids for wav, _ in val_pairs):
+                raise SystemExit("Overlapping recording groups in train and validation folders")
+        else:
+            train_pairs, val_pairs = split_pairs(all_pairs, args.val_split, args.seed)
         ds = AudioMidiDataset(
             None,
             args.sample_rate,
@@ -805,6 +812,7 @@ def main() -> None:
             augment=(not args.no_augment and not args.augment_fx),
             random_crop=True,
             pairs=train_pairs,
+            crops_per_track=args.crops_per_track,
         )
         val_ds = (
             AudioMidiDataset(
@@ -817,12 +825,13 @@ def main() -> None:
                 augment=False,
                 random_crop=False,
                 pairs=val_pairs,
+                crops_per_track=args.val_crops,
             )
             if val_pairs
             else None
         )
         print(
-            f"Loaded {len(all_pairs)} pairs from {len(args.data_root)} root(s): "
+            f"Loaded {len(train_pairs) + len(val_pairs)} pairs from {len(args.data_root)} root(s): "
             f"train={len(train_pairs)} val={len(val_pairs)}"
         )
         epochs = args.epochs
@@ -875,7 +884,7 @@ def main() -> None:
             )
             opt.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             opt.step()
             total += float(loss.item())
         sched.step()
@@ -906,13 +915,13 @@ def main() -> None:
                             l_c, contours_d, pos_weight=pw_contour
                         )
                     )
-                    val_total += float(v_loss.item())
+                    val_total += float(v_loss.item()) * audio.shape[0]
                     pred_n = torch.sigmoid(l_n) >= 0.5
                     true_n = notes_d >= 0.5
                     tp += int((pred_n & true_n).sum().item())
                     fp += int((pred_n & ~true_n).sum().item())
                     fn += int((~pred_n & true_n).sum().item())
-            val_loss = val_total / max(1, len(val_loader))
+            val_loss = val_total / max(1, len(val_loader.dataset))
             denom = 2 * tp + fp + fn
             frame_f1 = (2.0 * tp / float(denom)) if denom > 0 else 0.0
             marker = ""

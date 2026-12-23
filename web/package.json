@@ -9,6 +9,7 @@
     "build:compact": "tsc -p tsconfig.compact.json && vite build --mode compact",
     "typecheck": "tsc --noEmit",
     "test": "node --test livePitch.test.mjs studio.test.mjs",
+    "test:e2e": "node --test e2e/studio.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

@@ -755,6 +755,13 @@ def evaluate_stems(
     ref_stems: Dict[str, pathlib.Path],
     pred_stems: Dict[str, pathlib.Path],
 ) -> Dict[str, Any]:
+    # MUSDB's "other" includes guitar and piano. When comparing a six-output
+    # separator with four references, count those outputs in the backing.
+    fold_extras = set(STEM_NAMES) == set(ref_stems)
+    backing_ref = backing_pred = None
+    voice_ref = voice_pred = None
+    rate = None
+    comparable = set(STEM_NAMES).issubset(ref_stems)
     per_stem: Dict[str, Dict[str, Optional[float]]] = {}
     sdrs: List[float] = []
     si_sdrs: List[float] = []
@@ -765,7 +772,30 @@ def evaluate_stems(
             continue
         r_wav, r_sr = read_wav(rp)
         p_wav, p_sr = read_wav(pp)
+        if name == "other" and fold_extras:
+            for key in OPTIONAL_STEM_NAMES:
+                extra = pred_stems.get(key)
+                if extra is not None and extra.exists():
+                    part, sr = read_wav(extra)
+                    if sr != p_sr or part.shape != p_wav.shape:
+                        raise ValueError(f"Unaligned prediction: {extra}")
+                    p_wav += part
         r_al, p_al = _align_audio_pair(r_wav, r_sr, p_wav, p_sr)
+        # Only compare remixes when all tracks share the original timeline.
+        # Keep individual metrics available for partial or resampled sets.
+        if rate is None:
+            rate = r_sr
+        comparable &= rate == r_sr == p_sr and r_wav.shape == p_wav.shape
+        if voice_ref is not None:
+            comparable &= voice_ref.shape == r_wav.shape
+        if comparable and name == "vocals":
+            voice_ref, voice_pred = r_al, p_al
+        elif comparable and voice_ref is not None:
+            if backing_ref is None:
+                backing_ref, backing_pred = r_al.copy(), p_al.copy()
+            else:
+                backing_ref += r_al
+                backing_pred += p_al
         sdr = compute_sdr_db(r_al, p_al)
         si_sdr = compute_si_sdr_db(r_al, p_al)
         per_stem[name] = {"sdr_db": sdr, "si_sdr_db": si_sdr}
@@ -775,8 +805,14 @@ def evaluate_stems(
             si_sdrs.append(si_sdr)
     if not per_stem:
         return {}
+    remix = {}
+    if comparable and set(per_stem) == set(ref_stems) and backing_ref is not None:
+        for label, gain in (("mute_vocals", 0.0), ("half_vocals", 0.5), ("full_mix", 1.0)):
+            remix[label] = compute_sdr_db(backing_ref + gain * voice_ref,
+                                          backing_pred + gain * voice_pred)
     return {
         "stems": per_stem,
+        "remix_sdr_db": remix,
         "mean_sdr_db": float(np.mean(sdrs)) if sdrs else None,
         "mean_si_sdr_db": float(np.mean(si_sdrs)) if si_sdrs else None,
     }
@@ -796,8 +832,11 @@ def _run_overtone_cli(
 
     subcmd = item.get("subcommand", default_subcommand)
     extra_args = list(default_extra_args) + [str(x) for x in item.get("extra_args", [])]
-    clip_out = work_dir / re.sub(r"[^A-Za-z0-9._-]+", "_", str(item.get("id", audio_path.stem)))
-    clip_out.mkdir(parents=True, exist_ok=True)
+    # An earlier six-stem run may have left piano/guitar files behind.
+    # Never count them as predictions of a later four-stem run.
+    prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", str(item.get("id", audio_path.stem)))
+    work_dir.mkdir(parents=True, exist_ok=True)
+    clip_out = pathlib.Path(tempfile.mkdtemp(prefix=prefix + "-", dir=work_dir))
 
     pred_stems: Dict[str, pathlib.Path] = {}
     pred_notes_path: Optional[pathlib.Path] = None
@@ -987,6 +1026,7 @@ def evaluate_manifest(
 
 def _aggregate_results(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     stem_sdr: Dict[str, List[float]] = {s: [] for s in ALL_STEM_NAMES}
+    remix_sdr: Dict[str, List[float]] = {}
     stem_si_sdr: Dict[str, List[float]] = {s: [] for s in ALL_STEM_NAMES}
     clip_mean_sdr: List[float] = []
     clip_mean_si_sdr: List[float] = []
@@ -1006,6 +1046,9 @@ def _aggregate_results(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     for r in results:
         sep = r.get("separation")
         if sep:
+            for label, score in sep.get("remix_sdr_db", {}).items():
+                if score is not None:
+                    remix_sdr.setdefault(label, []).append(score)
             if sep.get("mean_sdr_db") is not None:
                 clip_mean_sdr.append(sep["mean_sdr_db"])
             if sep.get("mean_si_sdr_db") is not None:
@@ -1045,6 +1088,7 @@ def _aggregate_results(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             s for s in OPTIONAL_STEM_NAMES if stem_sdr[s] or stem_si_sdr[s]
         ]
         summary["separation"] = {
+            "remix_sdr_db": {k: float(np.mean(v)) for k, v in remix_sdr.items()},
             "mean_sdr_db": float(np.mean(clip_mean_sdr)) if clip_mean_sdr else None,
             "mean_si_sdr_db": float(np.mean(clip_mean_si_sdr)) if clip_mean_si_sdr else None,
             "per_stem_sdr_db": {
@@ -1117,6 +1161,10 @@ def render_markdown(report: Dict[str, Any]) -> str:
         lines.append(
             f"| **Mean** | **{_fmt(sep.get('mean_sdr_db'))}** | **{_fmt(sep.get('mean_si_sdr_db'))}** |"
         )
+        lines.append("")
+
+        for label, score in sep.get("remix_sdr_db", {}).items():
+            lines.append(f"- {label.replace('_', ' ').capitalize()} SDR {_fmt(score)} dB")
         lines.append("")
 
     if "transcription" in summ:
@@ -1286,6 +1334,13 @@ def run_self_test() -> Dict[str, Any]:
             f"Expected optional 6-stem keys in summary: {sep6}"
         )
         assert sep6["per_stem_sdr_db"]["guitar"] > 20.0 and sep6["per_stem_sdr_db"]["piano"] > 20.0
+        assert set(sep6["remix_sdr_db"]) == {"mute_vocals", "half_vocals", "full_mix"}
+        write_wav_pcm16(ref_dir / "combined.wav", other + guitar + piano, sr)
+        refs = {s: ref6_dir / f"{s}.wav" for s in STEM_NAMES}
+        refs["other"] = ref_dir / "combined.wav"
+        folded = evaluate_stems(refs, {s: ref6_dir / f"{s}.wav" for s in ALL_STEM_NAMES})
+        assert folded["stems"]["other"]["sdr_db"] > 60
+        assert folded["remix_sdr_db"]["mute_vocals"] > 60
         md6 = render_markdown(report6)
         assert "| guitar |" in md6 and "| piano |" in md6, f"Missing 6-stem rows in markdown:\n{md6}"
 

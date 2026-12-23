@@ -50,6 +50,7 @@ struct TrainArgs {
   double clip_duration_sec = 1.6;
   float mag_weight = 0.0f;
   int stride_frames = 0;  // 0 uses config.patch_frames.
+  bool augment = false;
   std::string output = "modules/unet_separator/models/unet_synth.ovtmlw";
 };
 
@@ -102,6 +103,8 @@ ParseStatus ParseArgs(int argc, char** argv, TrainArgs& args) {
       const char* v = need_value("--stride");
       if (!v) return ParseStatus::kError;
       args.stride_frames = std::atoi(v);
+    } else if (flag == "--augment") {
+      args.augment = true;
     } else if (flag == "--output") {
       const char* v = need_value("--output");
       if (!v) return ParseStatus::kError;
@@ -109,7 +112,8 @@ ParseStatus ParseArgs(int argc, char** argv, TrainArgs& args) {
     } else if (flag == "--help" || flag == "-h") {
       std::cout << "Usage: train_unet [--epochs N] [--train-clips N] "
                    "[--val-clips N] [--lr F] [--seed U] [--duration SEC] "
-                   "[--mag-weight F] [--stride N] [--output PATH]\n";
+                   "[--mag-weight F] [--stride N] [--augment] "
+                   "[--output PATH]\n";
       return ParseStatus::kHelp;
     } else {
       std::cerr << "Unknown argument: " << flag << "\n";
@@ -362,7 +366,7 @@ int main(int argc, char** argv) {
   for (int i = 0; i < args.train_clips; ++i) {
     train_clips.push_back(GenerateSyntheticClip(
         args.seed + 1000u + static_cast<std::uint32_t>(i),
-        config.sample_rate, args.clip_duration_sec));
+        config.sample_rate, args.clip_duration_sec, args.augment));
   }
 
   std::vector<SyntheticClip> val_clips;
@@ -380,6 +384,10 @@ int main(int argc, char** argv) {
   const std::vector<SpectralPatchSample> val_patches =
       ExtractPatchesFromClips(val_clips, config, mapping, config.patch_frames);
 
+  if (train_patches.empty() || val_patches.empty()) {
+    std::cerr << "No complete patches. Increase --duration.\n";
+    return 1;
+  }
   SpectralUNet model(args.seed, config.leaky_alpha);
   std::size_t param_count = 0;
   for (const auto* p : model.Parameters()) {

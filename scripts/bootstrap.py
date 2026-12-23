@@ -470,6 +470,8 @@ def main() -> int:
         description="Bootstrap portable tools and launch Overtone Studio UI."
     )
     parser.add_argument("--port", type=int, default=0, help="Port for overtone serve")
+    parser.add_argument("--inference-device", choices=("auto", "cpu"),
+                        help="Try available accelerators or force CPU inference")
     parser.add_argument("--no-open", action="store_true", help="Do not open a browser")
     parser.add_argument("--skip-tools", action="store_true", help="Skip downloading yt-dlp/ffmpeg")
     parser.add_argument("--offline", action="store_true", help="Do not perform network downloads")
@@ -486,9 +488,10 @@ def main() -> int:
 
     os.chdir(REPO_ROOT)
 
-    need_rebuild = args.build_from_source or ensure_onnx(
+    installed_sdk = ensure_onnx(
         args.with_onnx, args.offline, skip_build=args.build_from_source
     )
+    need_rebuild = args.build_from_source or installed_sdk
 
     exe = build_from_source() if need_rebuild else find_newest_overtone()
     if exe is None and not args.offline:
@@ -518,6 +521,8 @@ def main() -> int:
         cmd.extend(["--ffmpeg-path", ffmpeg])
     cmd.extend(extra)
 
+    if args.inference_device:
+        os.environ["OVERTONE_ONNX_DEVICE"] = args.inference_device
     log("Launching " + " ".join(cmd))
     if not is_windows():
         os.execv(str(exe), cmd)

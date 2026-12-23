@@ -74,6 +74,17 @@ class LiveAnalyzer {
   const std::string& musicxml() const { return musicxml_; }
   const std::string& separator_name() const { return separator_name_; }
   const std::string& transcriber_name() const { return transcriber_name_; }
+  const std::string& separator_provider() const { return separator_provider_; }
+  const std::string& transcriber_provider() const {
+    return transcriber_provider_;
+  }
+  const std::string& separator_fallback_from() const {
+    return separator_fallback_from_;
+  }
+  const std::string& transcriber_fallback_from() const {
+    return transcriber_fallback_from_;
+  }
+  // Reports only ONNX sessions, excluding built-in CPU algorithms.
   const std::string& active_onnx_provider() const {
     return active_onnx_provider_;
   }
@@ -128,7 +139,11 @@ class LiveAnalyzer {
   double tuning_cents_offset_ = 0.0;
   std::string separator_name_;
   std::string transcriber_name_;
-  std::string active_onnx_provider_;
+  std::string separator_provider_ = "none";
+  std::string transcriber_provider_ = "none";
+  std::string separator_fallback_from_ = "none";
+  std::string transcriber_fallback_from_ = "none";
+  std::string active_onnx_provider_ = "none";
   std::string fallback_note_;
   overtone::core::BeatGrid beat_grid_;
   std::vector<double> sorted_beats_;

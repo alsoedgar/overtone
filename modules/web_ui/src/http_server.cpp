@@ -69,7 +69,8 @@ constexpr char kIndexCspHeader[] =  // NOLINT(whitespace/indent_namespace)
     "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "  // NOLINT
     "font-src 'self' data:; "                                      // NOLINT
     "media-src 'self' blob:; worker-src 'self' blob:; "            // NOLINT
-    "connect-src 'self'; img-src 'self' data: blob: "              // NOLINT
+    "connect-src 'self' https://lrclib.net; "                      // NOLINT
+    "img-src 'self' data: blob: "                                  // NOLINT
     "https://i.scdn.co https://mosaic.scdn.co "                    // NOLINT
     "https://image-cdn-ak.spotifycdn.com "                         // NOLINT
     "https://image-cdn-fa.spotifycdn.com "                         // NOLINT
@@ -789,11 +790,11 @@ const std::string& DetectHardwareGpuName() {
   return kCached;
 }
 
-std::shared_ptr<overtone::analysis::LiveAnalyzer> MakeEmptyAnalyzer() {
+std::shared_ptr<overtone::analysis::LiveAnalyzer> MakeEmptyAnalyzer(
+    overtone::analysis::LiveAnalyzerConfig acfg) {
   overtone::core::AudioBuffer empty_mix;
   empty_mix.sample_rate = 16000;
   empty_mix.channels = 1;
-  overtone::analysis::LiveAnalyzerConfig acfg;
   acfg.track_title = "No track loaded";
   return std::make_shared<overtone::analysis::LiveAnalyzer>(
       std::move(empty_mix), acfg);
@@ -1608,20 +1609,18 @@ std::string WebServer::url() const {
   return "http://" + host + ":" + std::to_string(bound_port_) + "/";
 }
 
-std::string WebServer::DefaultSeparatorBackend() const {
-  if (overtone::separation::OnnxDemucsSeparator::IsAvailable() &&
-      HasExistingFile(config_.default_onnx_sep_model)) {
-    return "onnx";
+void WebServer::ApplyPipelineDefaults(std::string* separator,
+                                      std::string* transcriber) {
+  if (!separator->empty() && !transcriber->empty()) return;
+  // Inherit user choices and startup recovery together. Merely finding
+  // model files on disk does not prove that either model can load.
+  const auto active = GetActiveAnalyzer();
+  if (separator->empty()) {
+    *separator = active ? active->config().separator_backend : "hpss";
   }
-  return "hpss";
-}
-
-std::string WebServer::DefaultTranscriberBackend() const {
-  if (overtone::transcription::OnnxBasicPitchTranscriber::IsAvailable() &&
-      HasExistingFile(config_.default_onnx_transcribe_model)) {
-    return "onnx";
+  if (transcriber->empty()) {
+    *transcriber = active ? active->config().transcriber_backend : "poly";
   }
-  return "poly";
 }
 
 std::string WebServer::ResolveModelPath(const std::string& backend,
@@ -2388,6 +2387,8 @@ std::string WebServer::BuildTracksJson() {
         << overtone::analysis::EscapeJsonString(entry.meta.album)
         << "\",\"thumbnail_url\":\""
         << overtone::analysis::EscapeJsonString(entry.meta.thumbnail_url)
+          << "\",\"spotify_url\":\""
+          << overtone::analysis::EscapeJsonString(entry.meta.spotify_url)
         << "\",\"source_url\":\""
         << overtone::analysis::EscapeJsonString(entry.meta.source_url)
         << "\",\"provider\":\""
@@ -2512,7 +2513,7 @@ void WebServer::RemoveActiveTrackAndRespond(SocketHandle client) {
   }
   if (need_placeholder) {
     try {
-      next_analyzer = MakeEmptyAnalyzer();
+      next_analyzer = MakeEmptyAnalyzer(GetActiveAnalyzer()->config());
     } catch (const std::exception& e) {
       SendJsonError(client, 500, "Internal Server Error", e.what());
       return;
@@ -2643,7 +2644,7 @@ void WebServer::HandleTracksDelete(SocketHandle client,
   }
   if (need_placeholder) {
     try {
-      next_analyzer = MakeEmptyAnalyzer();
+      next_analyzer = MakeEmptyAnalyzer(GetActiveAnalyzer()->config());
     } catch (const std::exception& e) {
       SendJsonError(client, 500, "Internal Server Error", e.what());
       return;
@@ -2704,79 +2705,6 @@ std::string WebServer::CurrentSnapshotJson() {
   return latest_snapshot_json_;
 }
 
-WebServer::WavBytesPtr WebServer::GetOrEncodeStemWav(const std::string& stem) {
-  std::uint64_t rev = 0;
-  std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer;
-  {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    rev = session_rev_;
-    analyzer = active_analyzer_;
-    auto it = stem_wav_cache_.find(stem);
-    if (it != stem_wav_cache_.end()) return it->second;
-  }
-  if (!analyzer) return nullptr;
-
-  std::vector<std::uint8_t> bytes;
-  {
-    std::lock_guard<std::mutex> alock(analyzer_mutex_);
-    if (stem == "mix") {
-      bytes = overtone::core::EncodeWavPcm16(analyzer->mix());
-    } else if (stem == "vocals") {
-      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().vocals);
-    } else if (stem == "bass") {
-      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().bass);
-    } else if (stem == "drums") {
-      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().drums);
-    } else if (stem == "other") {
-      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().other);
-    } else if (stem == "guitar" && !analyzer->stems().guitar.empty()) {
-      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().guitar);
-    } else if (stem == "piano" && !analyzer->stems().piano.empty()) {
-      bytes = overtone::core::EncodeWavPcm16(analyzer->stems().piano);
-    }
-  }
-  if (bytes.empty() && stem != "mix") {
-    return nullptr;
-  }
-  auto ptr =
-      std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
-  {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (session_rev_ == rev) {
-      stem_wav_cache_[stem] = ptr;
-    }
-  }
-  return ptr;
-}
-
-std::uint64_t WebServer::EstimateStemWavBytes(const std::string& stem,
-                                              std::uint64_t* out_rev) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  if (out_rev) *out_rev = session_rev_;
-  auto it = stem_wav_cache_.find(stem);
-  if (it != stem_wav_cache_.end()) return it->second->size();
-  if (!active_analyzer_) return 0;
-  std::size_t n_samples = 0;
-  if (stem == "mix") {
-    n_samples = active_analyzer_->mix().samples.size();
-  } else if (stem == "vocals") {
-    n_samples = active_analyzer_->stems().vocals.samples.size();
-  } else if (stem == "bass") {
-    n_samples = active_analyzer_->stems().bass.samples.size();
-  } else if (stem == "drums") {
-    n_samples = active_analyzer_->stems().drums.samples.size();
-  } else if (stem == "other") {
-    n_samples = active_analyzer_->stems().other.samples.size();
-  } else if (stem == "guitar") {
-    n_samples = active_analyzer_->stems().guitar.samples.size();
-    if (n_samples == 0) return 0;
-  } else if (stem == "piano") {
-    n_samples = active_analyzer_->stems().piano.samples.size();
-    if (n_samples == 0) return 0;
-  }
-  return 44ULL + static_cast<std::uint64_t>(n_samples) * 2ULL;
-}
-
 std::string WebServer::BuildStatusJson(
     std::uint64_t rev,
     const overtone::analysis::LiveAnalyzer& analyzer,
@@ -2805,21 +2733,9 @@ std::string WebServer::BuildStatusJson(
   const std::vector<std::string> onnx_providers =
       onnx_compiled ? overtone::core::GetOnnxAvailableProviders()
                     : std::vector<std::string>{};
-  std::string onnx_provider = "none";
-  bool onnx_gpu_available = false;
-  if (overtone::separation::OnnxDemucsSeparator::IsAvailable()) {
-    onnx_provider =
-        overtone::separation::OnnxDemucsSeparator::DetectExecutionProvider();
-    onnx_gpu_available =
-        overtone::separation::OnnxDemucsSeparator::IsGpuAvailable();
-  } else if (overtone::transcription::OnnxBasicPitchTranscriber::
-                 IsAvailable()) {
-    onnx_provider =
-        overtone::transcription::OnnxBasicPitchTranscriber::
-            DetectExecutionProvider();
-    onnx_gpu_available =
-        overtone::transcription::OnnxBasicPitchTranscriber::IsGpuAvailable();
-  }
+  const std::string candidate = overtone::core::DetectOnnxExecutionProvider();
+  const bool onnx_gpu_available =
+      overtone::core::IsOnnxGpuProviderName(candidate);
   std::string gpu_name;
   {
     std::lock_guard<std::mutex> lock(gpu_mutex_);
@@ -2886,7 +2802,11 @@ std::string WebServer::BuildStatusJson(
       << ",\"onnx_sep_available\":" << (onnx_sep_ok ? "true" : "false")
       << ",\"onnx_transcribe_available\":" << (onnx_tr_ok ? "true" : "false")
       << ",\"onnx_provider\":\""
-      << overtone::analysis::EscapeJsonString(onnx_provider)
+      << overtone::analysis::EscapeJsonString(analyzer.active_onnx_provider())
+      << "\",\"onnx_cpu_forced\":"
+      << (overtone::core::IsOnnxCpuForced() ? "true" : "false")
+      << ",\"onnx_candidate_provider\":\""
+      << overtone::analysis::EscapeJsonString(candidate)
       << "\",\"onnx_gpu_available\":" << (onnx_gpu_available ? "true" : "false")
       << ",\"gpu_device_name\":\""
       << overtone::analysis::EscapeJsonString(gpu_name)
@@ -2921,9 +2841,9 @@ std::string WebServer::BuildStatusJson(
       << overtone::analysis::EscapeJsonString(analyzer.separator_name())
       << "\",\"transcriber_name\":\""
       << overtone::analysis::EscapeJsonString(analyzer.transcriber_name())
-      << "\",\"provider\":\""
-      << overtone::analysis::EscapeJsonString(analyzer.active_onnx_provider())
-      << "\",\"gpu_device_name\":\""
+      << "\",";
+  overtone::analysis::AppendPipelineProviders(out, analyzer);
+  out << ",\"gpu_device_name\":\""
       << overtone::analysis::EscapeJsonString(gpu_name)
       << "\",\"note_count\":" << analyzer.target_notes().size()
       << ",\"active_stems_count\":" << detected_stems.size() << "}}";
@@ -3100,87 +3020,100 @@ void WebServer::HandleAudioRequest(SocketHandle client, const HttpRequest& req,
     return;
   }
 
+  // Pin the analyzer, ETag revision and optional full-file cache together.
+  // Track changes swap analyzers, leaving the old audio immutable and alive
+  // through the last byte of any in-flight response.
   std::uint64_t rev = 0;
-  const std::uint64_t est_total = EstimateStemWavBytes(stem, &rev);
-  const std::string etag = "\"" + std::to_string(rev) + "-" + stem + "\"";
-  const std::string base_headers =
-      "Accept-Ranges: bytes\r\nETag: " + etag + "\r\n";
-  constexpr char kAudioCacheControl[] = "private, max-age=0, must-revalidate";
-
-  if (req.Header("if-none-match") == etag) {
-    SendHttpRaw(client, 304, "Not Modified", "audio/wav", nullptr, 0,
-                base_headers, false, kAudioCacheControl);
+  std::shared_ptr<const overtone::analysis::LiveAnalyzer> analyzer;
+  WavBytesPtr wav;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    rev = session_rev_;
+    analyzer = active_analyzer_;
+    const auto it = stem_wav_cache_.find(stem);
+    if (it != stem_wav_cache_.end()) wav = it->second;
+  }
+  const std::string requested = req.QueryParam("g");
+  if (!requested.empty() && requested != std::to_string(rev)) {
+    SendHttpRaw(client, 409, "Conflict", "audio/wav", nullptr, 0);
     return;
   }
-
-  if (head_only) {
-    if (est_total == 0) {
-      SendJsonError(client, 404, "Not Found", "No audio loaded");
-      return;
-    }
-    const std::string if_range = req.Header("if-range");
-    std::string range_hdr = req.Header("range");
-    if (!if_range.empty() && if_range != etag) range_hdr.clear();
-    const ByteRange br = ParseHttpByteRange(range_hdr, est_total);
-    if (br.has_range && !br.satisfiable) {
-      SendHttpRaw(client, 416, "Range Not Satisfiable", "audio/wav", nullptr, 0,
-                  base_headers + "Content-Range: bytes */" +
-                      std::to_string(est_total) + "\r\n",
-                  false, kAudioCacheControl);
-      return;
-    }
-    if (br.has_range && br.satisfiable) {
-      const std::uint64_t len = br.end - br.start + 1;
-      const std::string extra =
-          base_headers + "Content-Range: bytes " + std::to_string(br.start) +
-          "-" + std::to_string(br.end) + "/" + std::to_string(est_total) +
-          "\r\n";
-      SendHttpRaw(client, 206, "Partial Content", "audio/wav", nullptr,
-                  static_cast<std::size_t>(len), extra, false,
-                  kAudioCacheControl);
-      return;
-    }
-    SendHttpRaw(client, 200, "OK", "audio/wav", nullptr,
-                static_cast<std::size_t>(est_total), base_headers, false,
-                kAudioCacheControl);
+  if (!analyzer) {
+    SendJsonError(client, 404, "Not Found", "No audio loaded");
     return;
   }
-
-  WavBytesPtr wav = GetOrEncodeStemWav(stem);
-  if (!wav) {
+  const auto& stems = analyzer->stems();
+  const auto* audio = &analyzer->mix();
+  if (stem == "vocals") audio = &stems.vocals;
+  if (stem == "bass") audio = &stems.bass;
+  if (stem == "drums") audio = &stems.drums;
+  if (stem == "other") audio = &stems.other;
+  if (stem == "guitar") audio = &stems.guitar;
+  if (stem == "piano") audio = &stems.piano;
+  if (audio->empty()) {
     SendJsonError(client, 404, "Not Found", "No audio loaded");
     return;
   }
 
+  const std::string etag = "\"" + std::to_string(rev) + "-" + stem + "\"";
+  std::string headers = "Accept-Ranges: bytes\r\nETag: " + etag + "\r\n";
+  constexpr char kAudioCacheControl[] = "private, max-age=0, must-revalidate";
+  if (req.Header("if-none-match") == etag) {
+    SendHttpRaw(client, 304, "Not Modified", "audio/wav", nullptr, 0,
+                headers, false, kAudioCacheControl);
+    return;
+  }
   const std::string if_range = req.Header("if-range");
   std::string range_hdr = req.Header("range");
-  if (!if_range.empty() && if_range != etag) {
-    range_hdr.clear();
-  }
-
-  const std::uint64_t total = static_cast<std::uint64_t>(wav->size());
+  if (!if_range.empty() && if_range != etag) range_hdr.clear();
+  const auto total = wav ? wav->size() : overtone::core::WavPcm16Size(*audio);
   const ByteRange br = ParseHttpByteRange(range_hdr, total);
-
   if (br.has_range && !br.satisfiable) {
     SendHttpRaw(client, 416, "Range Not Satisfiable", "audio/wav", nullptr, 0,
-                base_headers + "Content-Range: bytes */" +
+                headers + "Content-Range: bytes */" +
                     std::to_string(total) + "\r\n",
                 false, kAudioCacheControl);
     return;
   }
-  if (br.has_range && br.satisfiable) {
-    const std::uint64_t len = br.end - br.start + 1;
-    const std::string extra =
-        base_headers + "Content-Range: bytes " + std::to_string(br.start) +
-        "-" + std::to_string(br.end) + "/" + std::to_string(total) + "\r\n";
-    SendHttpRaw(client, 206, "Partial Content", "audio/wav",
-                wav->data() + br.start, static_cast<std::size_t>(len), extra,
-                true, kAudioCacheControl);
+  if (br.has_range) {
+    const auto len = static_cast<std::size_t>(br.end - br.start + 1);
+    headers += "Content-Range: bytes " + std::to_string(br.start) + "-" +
+               std::to_string(br.end) + "/" + std::to_string(total) + "\r\n";
+    if (!SendHttpRaw(client, 206, "Partial Content", "audio/wav", nullptr,
+                     len, headers, false, kAudioCacheControl) ||
+        head_only) {
+      return;
+    }
+    auto offset = static_cast<std::size_t>(br.start);
+    if (wav) {
+      SendAll(client, reinterpret_cast<const char*>(wav->data() + offset),
+              len);
+      return;
+    }
+    // Even an open-ended range uses bounded scratch space. No lock is held
+    // while writing a large response to a slow playback client.
+    constexpr std::size_t kChunkBytes = 1024 * 1024;
+    for (std::size_t remaining = len; remaining > 0;) {
+      const auto count = std::min(remaining, kChunkBytes);
+      const auto bytes =
+          overtone::core::EncodeWavPcm16Range(*audio, offset, count);
+      if (!SendAll(client, reinterpret_cast<const char*>(bytes.data()),
+                   count)) {
+        return;
+      }
+      remaining -= count;
+      offset += count;
+    }
     return;
   }
-  SendHttpRaw(client, 200, "OK", "audio/wav", wav->data(),
-              static_cast<std::size_t>(total), base_headers, true,
-              kAudioCacheControl);
+  if (!head_only && !wav) {
+    wav = std::make_shared<const std::vector<std::uint8_t>>(
+        overtone::core::EncodeWavPcm16(*audio));
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (session_rev_ == rev) stem_wav_cache_[stem] = wav;
+  }
+  SendHttpRaw(client, 200, "OK", "audio/wav", wav ? wav->data() : nullptr,
+              total, headers, !head_only, kAudioCacheControl);
 }
 
 void WebServer::HandleUpload(SocketHandle client, const HttpRequest& req,
@@ -3220,11 +3153,10 @@ void WebServer::HandleUpload(SocketHandle client, const HttpRequest& req,
   if (instrument.empty()) instrument = "full";
   std::string sep = NormalizePipelineToken(req.QueryParam("sep"));
   if (sep.empty()) sep = NormalizePipelineToken(req.QueryParam("separator"));
-  if (sep.empty()) sep = DefaultSeparatorBackend();
   std::string tr = NormalizePipelineToken(req.QueryParam("transcribe"));
   if (tr.empty()) tr = NormalizePipelineToken(req.QueryParam("tr"));
   if (tr.empty()) tr = NormalizePipelineToken(req.QueryParam("transcriber"));
-  if (tr.empty()) tr = DefaultTranscriberBackend();
+  ApplyPipelineDefaults(&sep, &tr);
   std::string pipe_err;
   if (!ValidatePipelineSelection(instrument, sep, tr, &pipe_err)) {
     SendJsonError(client, 400, "Bad Request", pipe_err);
@@ -3774,13 +3706,12 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
   if (sep.empty()) {
     sep = NormalizePipelineToken(SafeNonEmptyJsonString(&doc, "sep", {}));
   }
-  if (sep.empty()) sep = DefaultSeparatorBackend();
   std::string tr = NormalizePipelineToken(
       SafeNonEmptyJsonString(&doc, "transcriber", {}));
   if (tr.empty()) {
     tr = NormalizePipelineToken(SafeNonEmptyJsonString(&doc, "tr", {}));
   }
-  if (tr.empty()) tr = DefaultTranscriberBackend();
+  ApplyPipelineDefaults(&sep, &tr);
   std::string pipe_err;
   if (!ValidatePipelineSelection(instrument, sep, tr, &pipe_err)) {
     SendJsonError(client, 400, "Bad Request", pipe_err);

@@ -1,0 +1,89 @@
+.singing #stemSwitcher, .singing #playbackModeSwitcher, .singing #syncedLyricBar {
+  display: none;
+}
+
+.karaoke {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(310px, 28%);
+  gap: 18px;
+}
+
+.karaoke .sing-stage {
+  grid-template-rows: auto 1fr auto;
+  align-content: stretch;
+}
+
+.sing-scroll {
+  position: relative;
+  overflow-y: auto;
+  height: clamp(290px, 49vh, 640px);
+  align-self: center;
+  padding: 0 5%;
+  text-align: center;
+  background: linear-gradient(var(--surface-subtle), var(--surface), var(--surface-subtle));
+  border-radius: var(--r-md);
+  scroll-behavior: smooth;
+  overscroll-behavior: contain;
+  font: 700 clamp(23px, 2.65vw, 46px)/1.22 var(--display);
+}
+
+.sing-scroll::before, .sing-scroll::after {
+  content: '';
+  display: block;
+  height: 43%;
+}
+
+.sing-scroll button {
+  display: block;
+  height: auto;
+  width: 100%;
+  padding: 12px 8px;
+  border: 0;
+  color: var(--ink-muted);
+  font: inherit;
+  background: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transform: scale(.86);
+  transition: transform .2s var(--ease), color .2s;
+}
+
+.sing-scroll button[aria-current="true"] {
+  color: var(--accent);
+  transform: scale(1);
+  background: var(--accent-tint);
+}
+
+.karaoke p { color: var(--ink-muted); margin: 0; line-height: 1.5; }
+.karaoke .sing-hint { text-align: center; }
+.karaoke .sing-message { font-weight: 600; color: var(--accent); }
+.sing-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.sing-actions button { padding-inline: 9px; }
+.sing-actions button[aria-pressed="true"] { background: var(--tool-1); }
+.sing-parts > div {
+  display: grid;
+  grid-template-columns: 74px minmax(48px, 1fr) 36px 42px;
+  gap: 7px;
+  align-items: center;
+  padding-block: 9px;
+  border-bottom: 1px solid var(--hairline);
+}
+.sing-parts button { padding-inline: 5px; }
+.sing-parts button:first-child[aria-pressed="false"] {
+  color: var(--ink-muted);
+  text-decoration: line-through;
+  background: var(--surface-subtle);
+}
+.sing-parts button[aria-pressed="true"] { background: var(--accent-tint); }
+.sing-parts button:last-child[aria-pressed="true"] { background: var(--tool-1); }
+.sing-parts input { min-width: 0; width: 100%; cursor: pointer; }
+.sing-parts output { font: 13px var(--font-mono); text-align: right; }
+
+@media (max-width: 860px) {
+  .karaoke { grid-template-columns: minmax(0, 1fr); }
+  .sing-scroll { height: 37vh; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sing-scroll { scroll-behavior: auto; }
+  .sing-scroll button { transition: none; }
+}

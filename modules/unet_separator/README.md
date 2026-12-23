@@ -44,45 +44,34 @@ During inference (`UNetSeparator::Separate`), sliding-window patches (50% overla
 
 ## Training Benchmark (Synthetic Multitrack Stems)
 
-Training uses `train_unet` with AdamW (`overtone::ml::AdamOptimizer`, `grad_clip_norm = 5.0`) minimizing MSE against power-domain ideal ratio masks (`M_s = |S_s|^2 / (sum_k |S_k|^2 + eps)`).
-
-Command used to produce `models/unet_synth.ovtmlw` (Release build, GCC 14.2.0, `-O3`, single-threaded CPU):
+The bundled weights come from this Release build run on Windows with MSVC.
 
 ```text
-train_unet --epochs 20 --train-clips 20 --val-clips 6 --lr 0.004 --mag-weight 0.0 --seed 42 \
-  --output modules/unet_separator/models/unet_synth.ovtmlw
+train_unet --epochs 28 --train-clips 80 --val-clips 12 --lr 0.0025 --mag-weight 0.45 --seed 161 --augment --output modules/unet_separator/models/unet_synth.ovtmlw
 ```
 
-- Train patches: `260` (20 clips × 1.6 s, non-overlapping 16-frame patches, seeds `1042..1061`)
-- Held-out validation patches: `78` (6 clips × 1.6 s, seeds `100042..100047`)
-- Runtime: **35.79 s**
-- Checkpoint selected by lowest validation mask MSE (epoch 15): **`0.19915` → `0.04070`** (**4.89× reduction**)
-- Loss trajectory (selected epochs):
-  - Epoch 1: `train_loss=0.09881`, `val_mse=0.06800`
-  - Epoch 5: `train_loss=0.05024`, `val_mse=0.04746`
-  - Epoch 10: `train_loss=0.04233`, `val_mse=0.04308`
-  - Epoch 15 (best): `train_loss=0.03799`, `val_mse=0.04070`
-  - Epoch 20: `train_loss=0.03556`, `val_mse=0.04136`
+`--augment` expands the tempo range to 68–178 BPM, varies each part by
+−6 to +4 dB and sometimes removes a part before mixing. Validation uses
+unchanged synthetic clips. Training emphasizes active frequency bins.
+Validation mask MSE fell from 0.21525 to 0.03910 at epoch 26.
 
-### Held-Out Validation SDR (dB, `UNetSeparator` end-to-end)
+| Validation SDR (dB) | Vocals | Bass | Drums | Other | Mean |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial weights | 1.14 | 1.87 | −2.50 | 0.57 | 0.27 |
+| Selected weights | 7.59 | 14.12 | 7.17 | 5.42 | 8.57 |
 
-| Model | vocals | bass | drums | other | mean |
-|---|---:|---:|---:|---:|---:|
-| Untrained (`seed=42`) | 1.06 | 1.63 | 0.11 | -0.97 | 0.46 |
-| Trained (`unet_synth.ovtmlw`) | **7.80** | **11.22** | **6.52** | **4.83** | **7.59** |
-| Gain vs. untrained | +6.74 | +9.59 | +6.41 | +5.80 | **+7.13** |
-| 64-band Oracle IRM upper bound | 10.62 | 14.81 | 8.96 | 8.29 | 10.67 |
-
-Per-stem validation mask MSE (`target_mean -> pred_mean`): `vocals=0.0504 (0.24->0.24)`, `bass=0.0203 (0.15->0.15)`, `drums=0.0344 (0.28->0.30)`, `other=0.0577 (0.33->0.29)`.
-
-> **Scope & Limitations:** The committed `models/unet_synth.ovtmlw` checkpoint is trained solely on the deterministic synthetic 4-stem generator (vibrato mid-band harmonic melody, low-register harmonic bassline, kick/snare/hi-hat hits, and upper-mid polyphonic chord pads). It serves as a reproducible, ground-up C++20 training and inference benchmark; separating real-world commercial recordings requires training on real multitrack datasets such as MUSDB18 (with substantially larger capacity and GPU/SIMD acceleration).
+These are synthetic model-selection results. See the
+[separate remix evaluation](../../ml/benchmarks/README.md) for a comparison
+with the previous weights. At inference the separator subtracts the three
+named parts from the full-rate input to obtain Other, preserving high
+frequencies above the network's 8 kHz limit.
 
 ## CLI Usage
 
 ```text
 train_unet [--epochs N] [--train-clips N] [--val-clips N] [--lr F]
            [--seed U] [--duration SEC] [--mag-weight F] [--stride N]
-           [--output PATH]
+           [--augment] [--output PATH]
 ```
 
 ## Tests

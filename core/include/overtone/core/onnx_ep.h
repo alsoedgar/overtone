@@ -4,17 +4,32 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <exception>
+#include <iostream>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #ifdef OVT_USE_ONNXRUNTIME
 #include <onnxruntime_cxx_api.h>
-
-#include <thread>
-#include <unordered_map>
 #endif
 
 namespace overtone::core {
+
+// Exposed in CPU-only builds as well. Callers can recover just the failed
+// stage after ONNX has exhausted its execution providers.
+class OnnxModelError : public std::runtime_error {
+ public:
+  OnnxModelError(bool is_separator, const std::string& message)
+      : std::runtime_error(message), is_separator_(is_separator) {}
+
+  bool is_separator() const { return is_separator_; }
+
+ private:
+  bool is_separator_;
+};
+
 namespace onnx_ep_detail {
 
 inline std::string ToLowerAscii(std::string s) {
@@ -24,19 +39,142 @@ inline std::string ToLowerAscii(std::string s) {
   return s;
 }
 
-inline bool EnvForcesCpu() {
-  const char* val = std::getenv("OVERTONE_ONNX_DEVICE");
-  if (val == nullptr || val[0] == '\0') return false;
-  return ToLowerAscii(val) == "cpu";
+struct Provider {
+  const char* runtime_name;
+  const char* label;
+};
+
+inline constexpr Provider kAccelerators[] = {
+    {"CUDAExecutionProvider", "CUDA"},
+    {"DmlExecutionProvider", "DML"},
+    {"ROCMExecutionProvider", "ROCM"},
+    {"CoreMLExecutionProvider", "CoreML"},
+};
+
+// Runtime registration does not guarantee a usable device or driver. Once
+// a provider fails, do not keep triggering it in other models or windows.
+class ProviderFailures {
+ public:
+  bool Contains(const std::string& provider) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::find(failed_.begin(), failed_.end(), provider) != failed_.end();
+  }
+
+  void Record(const std::string& provider) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (std::find(failed_.begin(), failed_.end(), provider) == failed_.end()) {
+      failed_.push_back(provider);
+    }
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<std::string> failed_;
+};
+
+inline ProviderFailures& FailedProviders() {
+  static ProviderFailures failures;
+  return failures;
 }
 
+inline std::vector<std::string> ProviderOrder(
+    const std::vector<std::string>& registered, bool cpu_only) {
+  std::vector<std::string> order;
+  if (!cpu_only) {
+    for (const auto& ep : kAccelerators) {
+      if (std::find(registered.begin(), registered.end(), ep.runtime_name) !=
+          registered.end()) {
+        order.emplace_back(ep.label);
+      }
+    }
+  }
+  order.emplace_back("CPU");
+  return order;
+}
+
+// The caller serializes access to one session. Injecting open/run operations
+// makes provider failures reproducible on CPU-only test machines.
+class ProviderSelection {
+ public:
+  explicit ProviderSelection(ProviderFailures& failures)
+      : failures_(failures) {}
+
+  template <class Open>
+  void Initialize(const std::vector<std::string>& registered, bool cpu_only,
+                  Open open) {
+    std::vector<std::string> failed;
+    for (const auto& provider : ProviderOrder(registered, cpu_only)) {
+      if (failures_.Contains(provider)) {
+        fallback_ = provider;
+        continue;
+      }
+      try {
+        open(provider);
+      } catch (const std::exception& error) {
+        if (provider == "CPU") throw;
+        std::cerr << "ONNX " << provider << " setup failed: " << error.what()
+                  << '\n';
+        failed.push_back(provider);
+        fallback_ = provider;
+        continue;
+      }
+      // A missing or invalid model fails on every provider. Never mark a
+      // device unusable unless another provider could open that same model.
+      for (const auto& ep : failed) failures_.Record(ep);
+      active_ = provider;
+      return;
+    }
+  }
+
+  template <class Open, class Run>
+  auto Execute(Open open, Run run) {
+    if (active_ == "CPU") return run();
+    if (!failures_.Contains(active_)) {
+      try {
+        return run();
+      } catch (const std::exception& error) {
+        std::cerr << "ONNX " << active_
+                  << " inference failed, retrying on CPU: " << error.what()
+                  << '\n';
+      }
+    }
+    fallback_ = active_;
+    open("CPU");
+    active_ = "CPU";
+    auto result = run();
+    failures_.Record(fallback_);
+    return result;
+  }
+
+  const std::string& active() const { return active_; }
+  const std::string& fallback() const { return fallback_; }
+
+ private:
+  ProviderFailures& failures_;
+  std::string active_ = "none";
+  std::string fallback_ = "none";
+};
+
 }  // namespace onnx_ep_detail
+
+inline bool IsOnnxCpuForced() {
+#ifdef _MSC_VER
+  char* value = nullptr;
+  if (_dupenv_s(&value, nullptr, "OVERTONE_ONNX_DEVICE") != 0) return false;
+  const std::string device = value ? value : "";
+  std::free(value);
+#else
+  const char* value = std::getenv("OVERTONE_ONNX_DEVICE");
+  const std::string device = value ? value : "";
+#endif
+  return onnx_ep_detail::ToLowerAscii(device) == "cpu";
+}
 
 inline std::vector<std::string> GetOnnxAvailableProviders() {
 #ifdef OVT_USE_ONNXRUNTIME
   try {
     return Ort::GetAvailableProviders();
-  } catch (...) {
+  } catch (const Ort::Exception&) {
     return {};
   }
 #else
@@ -46,26 +184,23 @@ inline std::vector<std::string> GetOnnxAvailableProviders() {
 
 inline bool IsOnnxGpuProviderName(const std::string& p) {
   const std::string low = onnx_ep_detail::ToLowerAscii(p);
-  return low.find("cuda") != std::string::npos ||
-         low.find("dml") != std::string::npos ||
-         low.find("tensorrt") != std::string::npos ||
-         low.find("rocm") != std::string::npos ||
-         low.find("coreml") != std::string::npos ||
-         low.find("openvino") != std::string::npos;
+  for (const auto& ep : onnx_ep_detail::kAccelerators) {
+    if (low == onnx_ep_detail::ToLowerAscii(ep.label) ||
+        low == onnx_ep_detail::ToLowerAscii(ep.runtime_name)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 inline std::string DetectOnnxExecutionProvider() {
 #ifdef OVT_USE_ONNXRUNTIME
-  if (onnx_ep_detail::EnvForcesCpu()) return "CPU";
-  const std::vector<std::string> providers = GetOnnxAvailableProviders();
-  const auto has_ep = [&](const std::string& name) {
-    return std::find(providers.begin(), providers.end(), name) !=
-           providers.end();
-  };
-  if (has_ep("CUDAExecutionProvider")) return "CUDA";
-  if (has_ep("DmlExecutionProvider")) return "DML";
-  if (has_ep("ROCMExecutionProvider")) return "ROCM";
-  if (has_ep("CoreMLExecutionProvider")) return "CoreML";
+  if (IsOnnxCpuForced()) return "CPU";
+  const auto order =
+      onnx_ep_detail::ProviderOrder(GetOnnxAvailableProviders(), false);
+  for (const auto& ep : order) {
+    if (!onnx_ep_detail::FailedProviders().Contains(ep)) return ep;
+  }
   return "CPU";
 #else
   return "none";
@@ -73,74 +208,8 @@ inline std::string DetectOnnxExecutionProvider() {
 }
 
 inline bool IsOnnxGpuAvailable() {
-  const std::string ep = DetectOnnxExecutionProvider();
-  return ep != "CPU" && ep != "none";
+  return IsOnnxGpuProviderName(DetectOnnxExecutionProvider());
 }
-
-#ifdef OVT_USE_ONNXRUNTIME
-inline void ConfigureOnnxSessionOptions(Ort::SessionOptions* opts,
-                                        bool force_cpu,
-                                        std::string* out_provider) {
-  if (opts == nullptr) return;
-  opts->SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-  opts->EnableCpuMemArena();
-
-  const unsigned int hw = std::thread::hardware_concurrency();
-  const int threads =
-      (hw == 0u) ? 4 : std::clamp<int>(static_cast<int>(hw), 1, 16);
-  opts->SetIntraOpNumThreads(threads);
-  opts->SetInterOpNumThreads(1);
-
-  std::string selected = "CPU";
-  if (!force_cpu && !onnx_ep_detail::EnvForcesCpu()) {
-    const std::vector<std::string> providers = GetOnnxAvailableProviders();
-    const auto has_ep = [&](const std::string& name) {
-      return std::find(providers.begin(), providers.end(), name) !=
-             providers.end();
-    };
-    if (has_ep("CUDAExecutionProvider")) {
-      try {
-        opts->AppendExecutionProvider("CUDA", {{"device_id", "0"}});
-        selected = "CUDA";
-      } catch (...) {
-        selected = "CPU";
-      }
-    }
-    if (selected == "CPU" && has_ep("DmlExecutionProvider")) {
-      try {
-        opts->DisableMemPattern();
-        opts->SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-        opts->AppendExecutionProvider("DML", {});
-        selected = "DML";
-      } catch (...) {
-        selected = "CPU";
-      }
-    }
-    if (selected == "CPU" && has_ep("ROCMExecutionProvider")) {
-      try {
-        opts->AppendExecutionProvider("ROCM", {{"device_id", "0"}});
-        selected = "ROCM";
-      } catch (...) {
-        selected = "CPU";
-      }
-    }
-    if (selected == "CPU" && has_ep("CoreMLExecutionProvider")) {
-      try {
-        opts->AppendExecutionProvider("CoreML", {});
-        selected = "CoreML";
-      } catch (...) {
-        selected = "CPU";
-      }
-    }
-  }
-  if (selected != "DML") {
-    opts->EnableMemPattern();
-  }
-  if (out_provider != nullptr) {
-    *out_provider = selected;
-  }
-}
-#endif
 
 }  // namespace overtone::core
 

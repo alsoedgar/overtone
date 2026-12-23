@@ -1,0 +1,83 @@
+.learn {
+  width: min(100%, 1100px);
+  margin-inline: auto;
+}
+.learn h2, .learn h3 {
+  font: 700 clamp(24px, 3vw, 36px)/1.12 var(--display);
+  margin: 0 0 16px;
+}
+.learn-index, .learn-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.learn button {
+  min-height: 38px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.learn button[aria-pressed="true"] {
+  background: var(--tool-1);
+  color: var(--ink);
+  border-color: var(--border);
+  box-shadow: var(--shadow-btn);
+}
+.learn article {
+  margin-block: 18px;
+  padding: clamp(16px, 3.2vw, 38px);
+  border: var(--bw) solid var(--border);
+  border-radius: var(--r-hero);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr);
+  align-items: center;
+  gap: clamp(18px, 3vw, 38px);
+  font-size: 16px;
+  line-height: 1.55;
+}
+.learn p, .learn figure { margin: 0; }
+.learn aside {
+  background: var(--tool-3);
+  border-radius: var(--r-md);
+  padding: 14px 18px;
+  margin-block: 20px;
+  font-size: 15px;
+}
+.learn aside p { margin-top: 5px; }
+.learn svg {
+  width: 100%;
+  display: block;
+  background: #292332;
+  border-radius: var(--r-lg);
+}
+.learn svg text { font: 600 16px var(--font-sans); fill: #fff5df; }
+.learn .guide { stroke: #b0a4bc; stroke-dasharray: 4 5; }
+.learn .wave { fill: none; stroke: #a3eacd; stroke-linecap: round; stroke-width: 3; }
+.learn .mint { fill: #a3eacd; }
+.learn .melon { fill: #ffab87; }
+.learn .track { fill: #52495d; }
+.learn .dust { fill: #b0a4bc; }
+.learn-actions { justify-content: center; margin-block: 16px 12px; }
+.learn .hear-tone { display: flex; margin: 0 auto 12px; background: var(--tool-3); }
+.learn figcaption { text-align: center; min-height: 3.1em; font-size: 15px; }
+@media (prefers-reduced-motion: no-preference) {
+  .learn-drawing { animation: learn-reveal .65s var(--ease); }
+  .learn-drawing rect {
+    transform-origin: center bottom;
+    transform-box: fill-box;
+    animation: learn-grow .65s var(--ease);
+  }
+  .learn-drawing .wave { animation: learn-trace 1.25s var(--ease); }
+}
+@keyframes learn-reveal { from { opacity: .45; } }
+@keyframes learn-grow { from { transform: scaleY(.04); } }
+@keyframes learn-trace {
+  from { stroke-dasharray: 1300; stroke-dashoffset: 1300; }
+  to { stroke-dasharray: 1300; stroke-dashoffset: 0; }
+}
+@media (max-width: 800px) {
+  .learn article { grid-template-columns: minmax(0, 1fr); }
+  .learn button { padding-inline: 8px; font-size: 13px; }
+  .learn figure { max-width: 510px; width: 100%; margin-inline: auto; }
+}

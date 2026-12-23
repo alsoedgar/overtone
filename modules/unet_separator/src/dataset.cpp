@@ -234,11 +234,12 @@ AudioBuffer SynthChordPad(std::mt19937& rng, int sample_rate,
 }  // namespace
 
 SyntheticClip GenerateSyntheticClip(std::uint32_t seed, int sample_rate,
-                                    double duration_sec) {
+                                    double duration_sec, bool augment) {
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> root_dist(0, 11);
   std::uniform_int_distribution<int> minor_dist(0, 1);
-  std::uniform_real_distribution<double> bpm_dist(92.0, 142.0);
+  std::uniform_real_distribution<double> bpm_dist(augment ? 68.0 : 92.0,
+                                                  augment ? 178.0 : 142.0);
   std::uniform_real_distribution<float> vocal_gain(0.24f, 0.48f);
   std::uniform_real_distribution<float> bass_gain(0.26f, 0.52f);
   std::uniform_real_distribution<float> drum_gain(0.32f, 0.62f);
@@ -260,6 +261,20 @@ SyntheticClip GenerateSyntheticClip(std::uint32_t seed, int sample_rate,
   clip.stems.other =
       SynthChordPad(rng, sample_rate, duration_sec, root_pc, scale,
                     other_gain(rng));
+
+  if (augment) {
+    // Vary instrument balance and include instrumental breaks. Drop at
+    // most one source, before summing, so every target stays consistent.
+    std::uniform_real_distribution<float> gain_db(-6.0f, 4.0f);
+    const int mute = std::uniform_int_distribution<int>(0, 15)(rng);
+    int index = 0;
+    for (auto* stem : {&clip.stems.vocals, &clip.stems.bass,
+                       &clip.stems.drums, &clip.stems.other}) {
+      const float gain = std::pow(10.0f, gain_db(rng) / 20.0f);
+      ScaleBuffer(*stem, mute == index ? 0.0f : gain);
+      ++index;
+    }
+  }
 
   const std::size_t frames = clip.stems.vocals.num_frames();
   clip.mix = MakeSilent(sample_rate, frames);

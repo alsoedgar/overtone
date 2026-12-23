@@ -34,15 +34,23 @@ Both heads are trained with positive-weighted binary cross-entropy built on `ove
 
 Synthetic dataset: deterministic mix of monophonic melodies, random polyphonic notes (1–3 concurrent voices), and harmonic intervals/triads across MIDI `48..83`, with varied harmonic counts (`1..6`), power-law and exponential harmonic decay, ADSR envelopes, `±10` cents detuning, random/zero phases, and additive white noise (`20–42 dB` SNR).
 
-Training run: `train_cqt_cnn --epochs 12 --train-clips 64 --val-clips 24 --lr 0.003 --seed 42 --output modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw` (`6,016` training frames, `88.82s` single-threaded CPU).
+The selected model trained on 160 clips, or 15,040 frames. Run this command
+in a Release build to reproduce the settings.
 
-| Stage | Train Loss (f / o) | Val Loss (f / o) | Frame P / R / F1 | Onset Frame P / R / F1 | Note Onset (±50 ms) P / R / F1 |
-| --- | --- | --- | --- | --- | --- |
-| Baseline (untrained) | — | 0.4136 / 0.1019 | — / — / 0.0000 | — / — / 0.0000 | — / — / 0.0000 |
-| Epoch 1 | 0.0498 / 0.0272 | 0.0359 / 0.0129 | 0.9473 / 0.9237 / 0.9354 | 0.5157 / 0.8394 / 0.6389 | 0.9593 / 0.8613 / 0.9077 |
-| Epoch 4 | 0.0056 / 0.0060 | 0.0376 / 0.0126 | 0.9507 / 0.9315 / 0.9410 | 0.6829 / 0.8175 / 0.7442 | 0.9746 / 0.8394 / 0.9020 |
-| **Epoch 9 (best)** | **0.0021 / 0.0029** | **0.0551 / 0.0155** | **0.9533 / 0.9268 / 0.9399** | **0.6988 / 0.8467 / 0.7657** | **0.9835 / 0.8686 / 0.9225** |
-| Epoch 12 | 0.0018 / 0.0026 | 0.0632 / 0.0164 | 0.9587 / 0.9240 / 0.9410 | 0.7778 / 0.8175 / 0.7972 | 0.9667 / 0.8467 / 0.9027 |
+```text
+train_cqt_cnn --epochs 16 --train-clips 160 --val-clips 36 --lr 0.002 --seed 42 --output modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw
+```
+
+The trainer selected epoch 4 on the 36 synthetic validation clips.
+
+| Metric | Precision | Recall | F1 |
+| --- | ---: | ---: | ---: |
+| Pitch frames | 0.9698 | 0.9597 | 0.9647 |
+| Onset frames | 0.6013 | 0.9444 | 0.7348 |
+| Note starts | 0.9843 | 0.9495 | 0.9666 |
+
+See the [independent pitch fixtures](../../ml/benchmarks/README.md) for a
+comparison on different audio. The model still covers MIDI 48–83.
 
 ### Architecture Ablation: Why Cross-Pitch Heads Matter
 

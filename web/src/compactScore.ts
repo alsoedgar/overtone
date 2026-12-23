@@ -39,19 +39,38 @@ export function renderScoreView(
   const ns = 'http://www.w3.org/2000/svg';
   const cs = typeof getComputedStyle === 'function' ? getComputedStyle(container) : null;
   const monoFont = cs?.getPropertyValue('--font-mono').trim() || 'ui-monospace, Consolas, monospace';
-  const ink = cs?.getPropertyValue('--ink').trim() || '#1a1816';
+  const ink = cs?.getPropertyValue('--paper-ink').trim() || '#1a1816';
   const paper = cs?.getPropertyValue('--paper').trim() || '#f4eee1';
-  const accent = cs?.getPropertyValue('--warn').trim() || '#85560c';
+  const accent = '#85560c';
 
-  const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('width', String(width + 24));
-  svg.setAttribute('height', String(height));
-  svg.setAttribute('font-family', monoFont);
-  svg.setAttribute('font-size', '13');
-  svg.setAttribute('text-anchor', 'middle');
-  container.replaceChildren(svg);
+  const strip = document.createElement('div');
+  strip.className = 'score-strip';
+  container.replaceChildren(strip);
+  const chunkSize = 4;
+  const chunks = Array.from({ length: Math.ceil(totalMeasures / chunkSize) }, (_, i) => {
+    const svg = document.createElementNS(ns, 'svg');
+    const left = i ? startX + i * chunkSize * measureWidth : 0;
+    const right = (i + 1) * chunkSize >= totalMeasures
+      ? width + 24 : startX + (i + 1) * chunkSize * measureWidth;
+    const section = document.createElement('div');
+    const span = right - left;
+    svg.setAttribute('width', String(span));
+    svg.setAttribute('height', String(height));
+    svg.setAttribute('viewBox', `${left} 0 ${span} ${height}`);
+    svg.setAttribute('font-family', monoFont);
+    svg.setAttribute('font-size', '13');
+    svg.setAttribute('text-anchor', 'middle');
+    section.append(svg);
+    strip.append(section);
+    return svg;
+  });
 
-  function draw(tag: string, attrs: Record<string, string | number>, parent: SVGElement = svg) {
+  function chunk(tick: number) {
+    const i = Math.floor(tick / ticksPerMeasure / chunkSize);
+    return chunks[Math.max(0, Math.min(chunks.length - 1, i))];
+  }
+
+  function draw(tag: string, attrs: Record<string, string | number>, parent: SVGElement = chunks[0]) {
     const shape = document.createElementNS(ns, tag);
     for (const [key, value] of Object.entries(attrs)) shape.setAttribute(key, String(value));
     parent.append(shape);
@@ -68,13 +87,16 @@ export function renderScoreView(
   function staff(top: number, lines: number, spacing: number): void {
     for (let i = 0; i < lines; i++) {
       const y = top + i * spacing;
-      draw('path', { d: `M58 ${y}H${width}`, stroke: '#8c857a' });
+      for (const svg of chunks) {
+        draw('path', { d: `M58 ${y}H${width}`, stroke: '#8c857a' }, svg);
+      }
     }
     for (let m = 0; m <= totalMeasures; m++) {
       const x = m ? startX + m * measureWidth : 58;
-      draw('path', { d: `M${x} ${top}v${(lines - 1) * spacing}`, stroke: '#4e4941' });
+      const svg = chunk(m * ticksPerMeasure);
+      draw('path', { d: `M${x} ${top}v${(lines - 1) * spacing}`, stroke: '#4e4941' }, svg);
       if (m < totalMeasures) {
-        draw('text', { x: x + 12, y: top - 16, 'font-size': 10, fill: '#6b6152' }).textContent =
+        draw('text', { x: x + 12, y: top - 16, 'font-size': 10, fill: '#6b6152' }, svg).textContent =
           String(m + 1);
       }
     }
@@ -129,7 +151,7 @@ export function renderScoreView(
         'font-size': 11,
         'font-weight': 700,
         fill: accent,
-      }).textContent = ch.symbol;
+      }, chunk(tick)).textContent = ch.symbol;
     }
   }
 
@@ -144,10 +166,11 @@ export function renderScoreView(
     const writtenSp = spellMidiPitch(note.midi_pitch + trans.octaveShift, useFlats);
     const group = draw('g', {
       class: i === selectedIdx ? 'vf-note-hit is-sel' : 'vf-note-hit',
+      'data-notes': i,
       role: 'button',
       tabindex: 0,
       'aria-label': `${sp.display}, string ${note.string_number}, fret ${fret}`,
-    });
+    }, chunk(note.tick));
     group.addEventListener('click', () => onSelect(i));
     group.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' || event.key === ' ') {
@@ -216,7 +239,7 @@ export function renderScoreView(
     ticksPerMeasure,
     totalMeasures,
     outOfRangeCount,
-    tickAnchors,
+    tickAnchors: tickAnchors.sort((a, b) => a.tick - b.tick),
     keySpec,
     capo: safeCapo,
   };

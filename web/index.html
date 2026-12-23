@@ -63,6 +63,12 @@
             <path d="M3 4h7v6H3zM14 14h7v6h-7zM6 10v5q0 2 2 2h6M10 7h6q2 0 2 2v5" />
           </svg>Pipeline
         </button>
+        <button type="button" id="view-karaoke" data-view="karaoke" aria-pressed="false">
+          <svg class="icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="16" cy="8" r="6"/><path d="m10 8-8 12 2 2 12-8M12 4l8 8"/></svg>Karaoke
+        </button>
+        <button type="button" id="view-learn" data-view="learn" aria-pressed="false">
+          <svg class="icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 5q5-2 10 1 5-3 10-1v15q-5-2-10 1-5-3-10-1zM12 6v15"/></svg>How it works
+        </button>
       </nav>
       <div class="header-actions">
         <button type="button" data-drawer="library" aria-controls="library" aria-expanded="false" aria-label="Session library" title="Session library">
@@ -119,6 +125,12 @@
             <option value="onnx">ONNX (Basic Pitch)</option>
           </select>
           <button id="btnReanalyze" class="btn-primary" type="button">Analyze</button>
+        </div>
+        <p id="inferenceDetails" class="meta" role="status"></p>
+        <div class="import-preferences">
+          <label><input type="checkbox" id="autoLyrics" checked /> Automatically caption imported songs</label>
+          <label><input type="checkbox" id="onlineLyrics" checked /> Look up synced lyrics for music links on LRCLIB</label>
+          <p>Lookup sends the song title, artist, album and duration. Local uploads and recordings stay local unless you search by name.</p>
         </div>
         <div id="toolStatus" class="tool-status mono" aria-label="Import tool availability">
           <span class="tool-item" id="stFfmpeg" title="ffmpeg decoding status">
@@ -181,7 +193,7 @@
               <button id="btnUrlGo" type="submit">Open</button>
             </form>
           </div>
-          <p class="rights-note">Spotify links open a player with cover &amp; track info (link to a local file to analyze). YouTube, SoundCloud, Bandcamp &amp; Vimeo import via <code>yt-dlp</code> + <code>ffmpeg</code>. Direct audio URLs and song title searches are also supported.</p>
+          <p class="rights-note">Spotify links go to your Library. Pair a recording for analysis or karaoke. You can also import a supported audio link or search by title.</p>
         </div>
         <button class="home-only mascot" id="mascot" type="button" aria-label="Pet the studio cat" title="Pet the studio cat"></button>
       </section>
@@ -210,6 +222,7 @@
         </section>
         <span id="emptyLibrary">Your analyzed tracks will appear here.</span>
         <button id="btnClearTrack" type="button" class="btn-ghost btn-danger">Clear track</button>
+        <div id="spotifyLibrary"></div>
       </section>
       <div id="recBar" class="rec-bar hidden" role="region" aria-label="Recorded clip">
         <audio id="recPreviewAudio" preload="metadata" class="hidden"></audio>
@@ -279,7 +292,7 @@
           <div class="readout-cell readout-chord"><dt>Chord</dt><dd id="chordName">--</dd></div>
           <div class="readout-cell"><dt>Tuning</dt><dd><span id="refA4">440.0</span> <small>Hz</small></dd></div>
         </dl>
-        <span id="engineBadge" class="engine-badge mono" title="Active separation engine and compute backend. Run .\scripts\setup-onnx.ps1 for 6-stem piano &amp; GPU">HPSS · CPU</span>
+        <span id="engineBadge" class="engine-badge mono" title="Separation engine and device">Idle</span>
         <button class="home-only" type="button" data-view="analysis">
           <span>Open track</span>
           <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -354,6 +367,7 @@
               <span><i class="swatch swatch-n"></i>Noise</span>
             </div>
             <div id="stemsList" class="stems-list"></div>
+            <button type="button" class="btn-ghost" data-view="karaoke">Mix or mute parts</button>
             <span id="hpnText" class="meta mono"></span>
           </section>
           <section class="panel frequencies" aria-label="Detected frequencies">
@@ -470,13 +484,14 @@
                 <button data-score-view="both" class="is-active" aria-pressed="true" type="button">Both</button>
                 <button data-score-view="sheet" aria-pressed="false" type="button">Sheet</button>
                 <button data-score-view="tab" aria-pressed="false" type="button">Tab</button>
-                <button data-score-view="hidden" aria-pressed="false" type="button">Hide</button>
               </div>
               <a class="btn-link" href="/api/score.musicxml" download="overtone_score.musicxml">MusicXML</a>
               <a class="btn-link" href="/api/score.mid" download="overtone_score.mid">MIDI</a>
             </div>
           </div>
 
+          <details id="noteTools" class="studio-details">
+            <summary>Edit notes</summary>
           <div class="editor-bar" id="editorBar">
             <div id="selInfo" class="sel-info mono" aria-live="polite">Select a note</div>
 
@@ -537,6 +552,7 @@
             </div>
           </div>
 
+          </details>
           <div id="chordStripWrap" class="chord-strip-wrap hidden" aria-label="Chord progression">
             <span class="chord-strip-label">Chords</span>
             <div id="chordStrip" class="chord-strip mono" role="group" aria-label="Detected chords synced to playback"></div>
@@ -563,20 +579,31 @@
           <div class="lyrics-head">
             <div class="lyrics-title-wrap">
               <h2>Captions</h2>
-              <span id="capStatus" class="meta-badge mono">Idle</span>
-              <span id="vocalPhraseCount" class="meta mono">0 vocal phrases</span>
+              <span id="capStatus" role="status" class="meta-badge">Ready</span>
+              <span id="vocalPhraseCount" class="meta"></span>
             </div>
             <div class="lyrics-controls">
 
               <button id="btnLyricsEdit" type="button" aria-expanded="false">Edit / Align</button>
               <input id="lrcFileInput" type="file" class="sr-only" accept=".lrc,.txt" />
               <button id="btnLyricsImport" type="button">Import lyrics</button>
+              <button type="button" id="retryLyrics" class="btn-primary">Find lyrics</button>
+            </div>
+          </div>
+          <details class="studio-details" id="lyricTools">
+            <summary>Lyrics sources, timing &amp; export</summary>
+            <form id="songSearch" class="lyrics-controls">
+              <input type="text" id="lookupArtist" placeholder="Artist" aria-label="Artist" required />
+              <input type="text" id="lookupTitle" placeholder="Song title" aria-label="Song title" required />
+              <button type="submit" id="lookupSong">Search LRCLIB</button>
+              <span class="meta">Search by artist, title and track length. Audio stays local.</span>
+            </form>
+            <div class="lyrics-controls">
               <button id="btnLyricsExportLrc" type="button">Export .lrc</button>
               <button id="btnLyricsExportTxt" type="button">Export .txt</button>
               <button id="btnLyricsCopy" type="button">Copy</button>
               <button id="btnLyricsClear" type="button" class="btn-ghost btn-danger">Clear</button>
             </div>
-          </div>
 
           <div class="caption-source">
             <div>
@@ -616,6 +643,7 @@
             <button id="btnLyricStamp" type="button" class="btn-primary">Stamp Line</button>
           </div>
 
+          </details>
           <div id="capInterim" class="cap-interim hidden" role="status" aria-live="polite"></div>
 
           <div id="lyricsEditor" class="lyrics-editor hidden" role="region" aria-label="Lyrics editor and alignment">
@@ -640,6 +668,8 @@
           </div>
         </section>
       </div>
+      <section id="karaoke" data-screen="karaoke" aria-labelledby="view-karaoke" hidden></section>
+      <section id="learn" data-screen="learn" aria-labelledby="view-learn" hidden></section>
       <div data-screen="pipeline" hidden>
         <section id="pipelineVizPanel" class="panel pipeline-viz-panel" aria-label="FFT and model pipeline visualizer">
           <div class="panel-head pipeline-viz-head">
@@ -684,6 +714,10 @@
           <button data-pbmode="blend" type="button" title="Blend original audio with simulated score for comparison">A/B Blend</button>
         </div>
 
+        <div class="expression-controls">
+          <label>Piano tone <select id="pianoTone"><option value="grand">Grand</option><option value="felt">Felt</option><option value="electric">Electric</option></select></label>
+          <label>Articulation <select id="noteStyle"><option value="auto">Auto</option><option value="staccato">Staccato</option><option value="sustained">Sustained</option></select></label>
+        </div>
         <div class="loop-controls" role="group" aria-label="A-B loop">
           <button id="btnLoopA" type="button">Set A</button>
           <button id="btnLoopB" type="button">Set B</button>

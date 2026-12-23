@@ -712,7 +712,11 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
       stems_ = separator->Separate(mix_);
     }
     if (onnx_sep != nullptr) {
-      active_onnx_provider_ = onnx_sep->ActiveProvider();
+      separator_provider_ = onnx_sep->ActiveProvider();
+      separator_fallback_from_ = onnx_sep->FallbackProvider();
+      active_onnx_provider_ = separator_provider_;
+    } else {
+      separator_provider_ = "CPU";
     }
 
     if (run_parallel) {
@@ -978,9 +982,19 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
         fallback_note_ = "mix";
       }
     }
-    if (onnx_tr != nullptr &&
-      (active_onnx_provider_.empty() || active_onnx_provider_ == "none")) {
-      active_onnx_provider_ = onnx_tr->ActiveProvider();
+    // Read the final session after all stems. A device can fail partway
+    // through a track, and the two models may end up on different devices.
+    if (onnx_tr != nullptr) {
+      transcriber_provider_ = onnx_tr->ActiveProvider();
+      transcriber_fallback_from_ = onnx_tr->FallbackProvider();
+      if (active_onnx_provider_ == "none") {
+        active_onnx_provider_ = transcriber_provider_;
+      } else if (transcriber_provider_ != "none" &&
+                 transcriber_provider_ != active_onnx_provider_) {
+        active_onnx_provider_ = "mixed";
+      }
+    } else {
+      transcriber_provider_ = "CPU";
     }
 
     EmitProgress(on_progress, &progress_mu, 92,
@@ -1184,6 +1198,7 @@ void LiveAnalyzer::ApplyEditedNotes(
 std::vector<std::uint8_t> LiveAnalyzer::RenderMidiBytes() const {
   overtone::transcription::MidiWriteOptions opts;
   opts.bpm = SafeBpm(beat_grid_.bpm);
+  opts.use_instrument_programs = true;
   return overtone::transcription::RenderMidiBytes(target_notes_, opts);
 }
 

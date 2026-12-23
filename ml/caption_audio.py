@@ -1,5 +1,6 @@
 """Read an Overtone WAV on stdin and emit a timed caption draft on stdout."""
 
+import ctypes
 import io
 import json
 import os
@@ -9,6 +10,11 @@ import sys
 def caption_lines(segments):
     """Break on pauses, punctuation and reading length, keeping word timing."""
     for segment in segments:
+        # The permissive retry may otherwise invent words over an instrumental
+        # passage. Require agreement between silence and decoding confidence.
+        if (getattr(segment, "no_speech_prob", 0.0) >= 0.8
+                and getattr(segment, "avg_logprob", 0.0) < -1.0):
+            continue
         line = ""
         start = end = 0.0
         for word in segment.words or ():
@@ -31,13 +37,22 @@ def caption_lines(segments):
 
 def transcribe_audio(model, audio, language):
     """Transcribe audio tuned for singing over music, with a permissive retry."""
-    segments, _ = model.transcribe(
-        audio,
+    # Preserve quiet singing and repeated choruses. Avoid speech VAD and
+    # n-gram bans. Limit high-temperature guesses and let the first detected
+    # word follow a long instrumental intro within Whisper's 30-second window.
+    options = dict(
         language=language,
         word_timestamps=True,
         beam_size=5,
+        temperature=(0.0, 0.2, 0.4),
+        max_initial_timestamp=29.0,
+        hallucination_silence_threshold=2.0,
         condition_on_previous_text=False,
         vad_filter=False,
+    )
+    segments, _ = model.transcribe(
+        audio,
+        **options,
         no_speech_threshold=0.9,
         log_prob_threshold=-1.5,
     )
@@ -49,11 +64,7 @@ def transcribe_audio(model, audio, language):
         audio.seek(0)
     segments, _ = model.transcribe(
         audio,
-        language=language,
-        word_timestamps=True,
-        beam_size=5,
-        condition_on_previous_text=False,
-        vad_filter=False,
+        **options,
         no_speech_threshold=None,
         log_prob_threshold=None,
     )
@@ -62,19 +73,56 @@ def transcribe_audio(model, audio, language):
     return cues
 
 
+def cuda_ready(runtime, load=ctypes.CDLL):
+    """DirectML availability alone does not mean Whisper can run on CUDA."""
+    if os.getenv("OVERTONE_ONNX_DEVICE", "").strip().lower() == "cpu":
+        return False
+    try:
+        if runtime.get_cuda_device_count() < 1:
+            return False
+        if "float16" not in runtime.get_supported_compute_types("cuda"):
+            return False
+        # Some CTranslate2 builds abort instead of raising a Python error
+        # when cuDNN or cuBLAS is missing at the first convolution.
+        libraries = (("cublas64_12.dll", "cudnn64_9.dll") if os.name == "nt"
+                     else ("libcublas.so.12", "libcudnn.so.9"))
+        for library in libraries:
+            load(library)
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def run_caption_model(factory, model_name, audio, language, use_cuda):
+    """Retry the entire recording, including failures in the lazy decoder."""
+    for device in (("cuda", "cpu") if use_cuda else ("cpu",)):
+        try:
+            audio.seek(0)
+            model = factory(model_name, device=device,
+                            compute_type="float16" if device == "cuda" else "int8",
+                            local_files_only=True)
+            if not model.model.is_multilingual and language != "en":
+                sys.exit(2)
+            cues = transcribe_audio(model, audio, language)
+            print(f"caption_device={device}", file=sys.stderr)
+            return cues
+        except (RuntimeError, OSError, ValueError, MemoryError):
+            if device == "cpu":
+                raise
+            print("Caption GPU failed. Retrying on CPU.", file=sys.stderr)
+
+
 def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    import ctranslate2
     from faster_whisper import WhisperModel
 
     model_name, language = sys.argv[1:]
     audio = io.BytesIO(sys.stdin.buffer.read())
-    model = WhisperModel(model_name, device="cpu", compute_type="int8",
-                         local_files_only=True)
-    if not model.model.is_multilingual and language != "en":
-        sys.exit(2)
-    print(json.dumps(transcribe_audio(model, audio, language),
-                     allow_nan=False))
+    cues = run_caption_model(WhisperModel, model_name, audio, language,
+                             cuda_ready(ctranslate2))
+    print(json.dumps(cues, allow_nan=False))
 
 
 if __name__ == "__main__":

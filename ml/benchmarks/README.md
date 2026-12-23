@@ -22,6 +22,67 @@ MIDI fallbacks are used.
 - **Performance**:
   - Wall-clock elapsed seconds and RTF (`elapsed_sec / audio_duration_sec`).
 
+## Remix accuracy
+
+The report compares aligned stems at three vocal levels. Higher SDR means
+a closer waveform match. Full volume measures reconstruction. It cannot
+tell you whether individual parts sound clean. With four references and
+six predictions, guitar and piano count toward Other.
+
+These Windows Release runs use identical inputs before and after the changes.
+Seven clips use harmonic melodies with vibrato as vocal proxies. The eighth
+uses independent Microsoft Zira speech. There is no recorded singing.
+Each entry is the mean of eight clip scores in dB. ONNX ran on CPU.
+
+| Separator | Muted vocals, before → after | Half vocals, before → after | Mean stem SDR, before → after |
+| --- | ---: | ---: | ---: |
+| HPSS | 1.88 → 2.46 | 8.86 → 9.62 | 0.62 → 1.73 |
+| U-Net | 3.02 → 3.95 | 9.94 → 11.11 | 1.74 → 2.66 |
+| HTDemucs six-stem | 2.29 → 0.72 | 7.27 → 7.88 | 5.54 → 5.08 |
+
+The six-stem path keeps unassigned sound in Other. It preserves the full
+mix more closely (15.05 → 76.22 dB), but retains more synthetic lead when
+HTDemucs misses it. Muted-vocal SDR improved for speech over accompaniment
+(12.11 → 13.85 dB), including a second speech clip checked separately
+(10.24 → 14.76 dB). The HTDemucs weights are unchanged. Test with actual
+vocal multitracks before drawing conclusions about singing.
+
+The compact CNN was evaluated on 12 independently rendered clips with 192
+notes. Frame F1 went from 0.925 to 0.967. Note-start F1 went from 0.951
+to 0.995 (192 matches, two extra detections). Basic Pitch scored 0.877
+note-start F1 on the same short synthetic lines, intervals and triads
+within the compact model's range.
+
+### Run the comparison
+
+Use Python with NumPy and set the executable path for your build. Omit
+`--voice` for eight synthetic clips, or provide a clean PCM WAV to replace
+only the final lead. Reuse the same manifest for both builds and keep a
+separate copy of the old weights.
+
+```powershell
+$exe = ".\build-msvc\cli\Release\overtone.exe"
+python ml/benchmarks/stereo_mask.py --test-dir out/remix --voice voice.wav
+python ml/benchmarks/eval_overtone.py --manifest out/remix/manifest.json --overtone-bin $exe --subcommand separate --out-json out/unet.json -- --backend unet --model modules/unet_separator/models/unet_synth.ovtmlw
+python ml/benchmarks/pitch_fixtures.py out/phrases
+python ml/benchmarks/eval_overtone.py --manifest out/phrases/manifest.json --overtone-bin $exe --subcommand transcribe --out-json out/pitch.json -- --backend cnn --model modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw
+```
+
+The stereo calibration fits one mask coefficient on 64 generated pairs and
+validates on 16 separate clips. It prints the result without editing source.
+Use `--data-root PATH` to fit on aligned stereo files under `train/` instead.
+The test set is separate from training and coefficient selection.
+
+For an independent music benchmark, review the
+[MUSDB18 terms](https://sigsep.github.io/datasets/musdb.html) before
+downloading the noncommercial seven-second excerpts. Keep the official
+test split out of model selection.
+
+```powershell
+python ml/training/download_musdb_7s.py --raw-dir out/musdb --download --extract --split test --write-manifest out/musdb/test.json
+python ml/benchmarks/eval_overtone.py --manifest out/musdb/test.json --overtone-bin $exe --subcommand separate --out-json out/musdb/results.json -- --backend onnx --model models/onnx/htdemucs_6s_fp16weights.onnx
+```
+
 ## Quick Self-Test
 
 Synthesizes a deterministic temporary fixture and verifies all metric paths

@@ -794,6 +794,32 @@ OVT_TEST(spectral_flux_detects_onset) {
   OVT_EXPECT_NEAR(spec.FrameToSec(peak_frame), 0.3, 0.06);
 }
 
+OVT_TEST(wav_byte_ranges_match_full_encoding_including_odd_boundaries) {
+  AudioBuffer audio;
+  audio.sample_rate = 44100;
+  audio.channels = 2;
+  audio.samples = {0.25f, -0.75f, 1.5f, -1.5f,
+                   std::numeric_limits<float>::quiet_NaN(), 0.1f, 0.8f};
+  const auto file = EncodeWavPcm16(audio);
+  OVT_EXPECT_EQ(overtone::core::WavPcm16Size(audio), file.size());
+  for (std::size_t start = 0; start <= file.size(); ++start) {
+    for (std::size_t end = start; end <= file.size(); ++end) {
+      const auto bytes = overtone::core::EncodeWavPcm16Range(
+          audio, start, end - start);
+      OVT_EXPECT_EQ(bytes.size(), end - start);
+      OVT_EXPECT_TRUE(std::equal(bytes.begin(), bytes.end(),
+                                 file.data() + start));
+    }
+  }
+  OVT_EXPECT_TRUE(ExpectThrows([&]() {
+    overtone::core::EncodeWavPcm16Range(audio, file.size(), 1);
+  }));
+  OVT_EXPECT_TRUE(ExpectThrows([&]() {
+    overtone::core::EncodeWavPcm16Range(
+        audio, 1, std::numeric_limits<std::size_t>::max());
+  }));
+}
+
 OVT_TEST(encode_wav_pcm16_empty_roundtrip_nonfinite_and_unaligned) {
   auto bytes_to_string = [](const std::vector<std::uint8_t>& bytes) {
     return std::string(reinterpret_cast<const char*>(bytes.data()),

@@ -2,9 +2,12 @@
 
 A modular, zero-dependency **C++20** audio analysis, recognition, separation, transcription, and live sheet-music/tablature engine built from first principles—including cached FFT/real-FFT and octave-decimated CQT transforms, pure C++20 backpropagation/Adam training, trained compact neural checkpoints, optional terminal and local loopback browser visualizers, and optional ONNX Runtime hooks for larger pretrained models.
 
-## Quick Start (Zero Manual Tool Installs)
+## Run the studio
 
-Right after cloning or downloading, launch Overtone with a single command — no admin rights or manual `PATH` edits required:
+Run from the project root. Use Node.js with npm for the full studio. If no
+binary is available, install CMake and a C++20 compiler (on Windows, Visual
+Studio Build Tools with Desktop development with C++). The Unix launcher uses
+Python 3. Captions also need Python. Allow internet access for initial downloads.
 
 - **Windows:** double-click `start-overtone.bat` (or run `.\start-overtone.bat` in a terminal)
 - **macOS / Linux:** run `./start-overtone.sh`
@@ -15,6 +18,66 @@ On first run, the launcher finds the newest `overtone` binary (or builds it if C
 - Pass `-WithCaptions` / `--with-captions` to also set up `.venv` with `faster-whisper==1.2.1` and cache `tiny.en`.
 - Pass `-WithOnnx` / `--with-onnx` to also download ONNX Runtime (DirectML GPU on Windows), pretrained 6-stem `htdemucs_6s_fp16weights.onnx`, and `basic_pitch_nmp.onnx`.
 
+### Choose a launch profile
+
+Pick **one** command. Keep the terminal open while you use the studio. Stop
+with Ctrl+C before restarting on the same port. These examples use
+[127.0.0.1:8766](http://127.0.0.1:8766/) so saved songs stay on one origin.
+
+| Goal | Windows PowerShell / VS Code terminal | macOS or Linux |
+| --- | --- | --- |
+| Regular studio | `.\start-overtone.bat -Port 8766` | `./start-overtone.sh --port 8766` |
+| Offline with existing build and models | `.\start-overtone.bat -Offline -Port 8766` | `./start-overtone.sh --offline --port 8766` |
+| English transcription | `.\start-overtone.bat -WithCaptions -Port 8766` | `./start-overtone.sh --with-captions --port 8766` |
+| Karaoke with pretrained separation and English lyrics | `.\start-overtone.bat -WithOnnx -WithCaptions -Port 8766` | `./start-overtone.sh --with-onnx --with-captions --port 8766` |
+| Recompile native changes | `.\start-overtone.bat -BuildFromSource -Port 8766` | `./start-overtone.sh --build-from-source --port 8766` |
+
+**After updating the repo**, rebuild the web app too. The launchers reuse
+an existing `web/dist`. Run `npm --prefix web ci` if dependencies are missing or
+the lockfile changed, then `npm --prefix web run build`. Restart and refresh.
+If the new tabs are missing, check that you opened the server URL printed
+by the terminal and that `web/dist/index.html` exists.
+
+**Choose audio settings** in the sliders menu before uploading, or select
+**Analyze** to process the current track again. Export lyrics and edits first.
+
+| Use | Separator | Note transcriber |
+| --- | --- | --- |
+| Start quickly without model downloads | HPSS | Polyphonic for chords or YIN for one melody |
+| Practice vocals, piano or guitar | ONNX (HTDemucs) | ONNX (Basic Pitch) or Polyphonic |
+| Use the retrained compact models offline | U-Net | CQT CNN |
+
+If the ONNX choices are unavailable, check the engine badge and the ONNX
+setup section below. The six-part model adds separate guitar and piano when
+available. A four-part result groups other instruments into **Other**.
+Whisper turns words into captions. The note transcriber estimates pitches.
+
+Try HTDemucs for six parts. Piano and guitar can bleed into Other,
+especially in dense mixes. For the retrained models, choose **U-Net** and
+**CQT CNN** in Settings and run **Analyze**. The CNN covers MIDI 48–83.
+For low bass or high piano, try Basic Pitch or Polyphonic. See the
+[benchmark results and commands](ml/benchmarks/README.md) for comparisons.
+
+If DirectML reports a device error, start the existing build on CPU in
+PowerShell. This keeps the ONNX weights and avoids GPU retries.
+
+```powershell
+$env:OVERTONE_ONNX_DEVICE = "cpu"
+.\start-overtone.bat -Offline -Port 8766
+```
+
+After stopping the server, use `Remove-Item Env:OVERTONE_ONNX_DEVICE` in
+that shell to restore automatic selection.
+
+For direct server control on a Windows Visual Studio build, substitute your
+binary path if needed. The first example starts with a file. The second uses
+the multilingual model after you cache it as described in [Local track captions](#local-track-captions).
+
+```powershell
+.\build-studio\cli\Release\overtone.exe serve "C:\Music\song.wav" --port 8766 --sep hpss --transcribe poly --no-ytdlp
+.\build-studio\cli\Release\overtone.exe serve --port 8766 --caption-python .\.venv\Scripts\python.exe --caption-model small --sep onnx --transcribe onnx
+```
+
 ## Module Overview
 
 | Module | Library Target | What Is Built |
@@ -24,9 +87,9 @@ On first run, the launcher finds the newest `overtone` binary (or builds it if C
 | `modules/ml/` | `ovt_ml` | Contiguous NCHW `Tensor`, `Linear`, `Conv2d` (vectorized interior SAXPY), `MaxPool2d2x2`, `Upsample2dNearest` (exact 2× fast path), inference-only `ForwardInference`/`ForwardInPlace`, losses, AdamW optimizer, and `OVTMLW01` checkpoint I/O. |
 | `modules/recognition/` | `ovt_recognition` | Avery Wang (2003) constellation peak picking with DC removal, log-band selection, adaptive local thresholding, spread target-zone pairing, `dt±1` neighbor matching, IDF weighting, smoothed centroid offset voting, and `OVTFPDB1` v1/v2 binary persistence. |
 | `modules/separation/` | `ovt_separation` | Two-pass sliding-window median HPSS with Wiener soft masks (low-RAM single-stem-at-a-time synthesis), stereo mid/side vocal weighting, configurable `mono_vocal_weight`, `SeparateWithDiagnostics`, plus optional ONNX Runtime overlap-add stereo separator (`-DOVERTONE_USE_ONNXRUNTIME=ON`). |
-| `modules/unet_separator/` | `ovt_unet_separator` | Compact 7,220-parameter pure C++20 2D spectral U-Net (`models/unet_synth.ovtmlw`, 29.3 KB; held-out mean SDR `0.46 -> 7.59 dB`). |
+| `modules/unet_separator/` | `ovt_unet_separator` | Compact 7,220-parameter pure C++20 2D spectral U-Net (`models/unet_synth.ovtmlw`, 29.3 KB; synthetic validation mean SDR `8.57 dB`). |
 | `modules/transcription/` | `ovt_transcription` | Spectral-flux onset detector (robust upper-percentile normalization), FFT-accelerated YIN pitch tracker (running median, bend pruning), cached-template harmonic-salience polyphonic transcriber, Basic Pitch 3-head C++ decoder (1-frame dropout bridging, sliding 43,844-sample ONNX windows), and atomic SMF Format 0 MIDI writer with refcounted pitch bends. |
-| `modules/cnn_transcriber/` | `ovt_cnn_transcriber` | Compact 13,390-parameter pure C++20 3-channel CQT pitch & onset CNN (`models/cqt_cnn_synth.ovtmlw`, 54.0 KB; frame F1 `0.940`, note-onset F1 `0.923`). |
+| `modules/cnn_transcriber/` | `ovt_cnn_transcriber` | Compact 13,390-parameter pure C++20 3-channel CQT pitch & onset CNN (`models/cqt_cnn_synth.ovtmlw`, 54.0 KB; synthetic validation frame F1 `0.965`, note-onset F1 `0.967`). |
 | `modules/notation/` | `ovt_notation` | Ellis (2007) DP beat tracker, peak-picked `ComputeChromaProfile`, Krumhansl-Schmuckler 24-key estimator, Viterbi chord estimator, dynamic rhythmic quantizer with barline tie splitting, Viterbi fretboard optimizer (`guitar`/`dropd`/`bass`/`ukulele`), MusicXML 4.0 exporter (with optional `<harmony>` chords), and wrapped + scrolling ASCII tab renderers. |
 | `modules/analysis/` | `ovt_analysis` | Shared `AnalysisSnapshot` data contract, RFC 8259 JSON serializer, and `LiveAnalyzer` exposing live waveform, FFT spectrum, H/P/N + 4-stem breakdown, dominant Hz/note/cents peaks, active notes, chord estimate, and scrolling tab/score window. |
 | `modules/terminal_viz/` | `ovt_terminal_viz` | Zero-dependency ANSI/UTF-8 and plain-ASCII live terminal visualizer with Windows VT/UTF-8 handling, `NO_COLOR`/TTY fallback, and toggleable scrolling guitar tab. |
@@ -130,7 +193,7 @@ overtone transcribe song.wav out.mid --backend yin|poly|cnn [--model path]
 overtone score song.wav score.musicxml --instrument guitar|dropd|bass|ukulele --backend yin|poly|cnn [--chords]
 overtone pipeline mix.wav out\ --instrument guitar --sep hpss|unet --transcribe yin|poly|cnn [--sep-model path] [--transcribe-model path] [--chords]
 overtone live song.wav [--viz ansi|plain] [--no-color] [--no-tab] [--fps 12] [--loop] [--json-out stream.ndjson|-]
-overtone serve [song.wav] [--host 127.0.0.1] [--port 8765] [--no-open] [--no-ytdlp] [--caption-python path] [--caption-model tiny.en|small|path] [--sep hpss|unet] [--transcribe yin|poly|cnn]
+overtone serve [song.wav] [--host 127.0.0.1] [--port 8765] [--no-open] [--no-ytdlp] [--caption-python path] [--caption-model tiny.en|small|path] [--sep hpss|unet|onnx] [--transcribe yin|poly|cnn|onnx]
 overtone demo out\demo
 ```
 
@@ -153,6 +216,10 @@ before running `npm --prefix web run dev` if using another port.
 - **Captions** lets you transcribe the current track, use the microphone,
   import LRC timestamps or align pasted lyrics to vocal phrases.
 - **Pipeline** shows the processing stages and their output.
+- **How it works** has five animated lessons. Step through the buttons below
+  each picture to explore frequencies (FFT), instrument separation, training,
+  note detection and Shazam-style matching against a local index.
+- **Karaoke** scrolls timed lyrics while you adjust the backing parts.
 
 Use the player in any view to seek on the waveform, adjust speed, loop a
 section or toggle **CC**. The analysis, edits and captions follow local playback.
@@ -160,22 +227,69 @@ section or toggle **CC**. The analysis, edits and captions follow local playback
 ### Spotify links
 
 1. On Home or under **Add audio**, paste an `open.spotify.com` track, album,
-   playlist or episode link or a `spotify:track:...` URI and select **Open**.
+   playlist or episode link or a `spotify:track:...` URI and select **Add to library**.
    The studio opens shared links directly in the browser without waiting for
    the local import server. It removes sharing parameters before opening.
 2. Use the [official Spotify player](https://developer.spotify.com/documentation/embeds)
    or **Open in Spotify** to listen. Availability and preview length depend on
    Spotify. An internet connection is required for the player.
-3. Choose **Analyze my file** to load an audio file you have permission to use,
-   or **Link to current track** to associate the player with an existing track.
-   Reopen or unlink the player from the track header.
+3. Choose **Load matching audio** and select your recording, or **Pair with
+   current track** if you already analyzed that recording. **Pair from library**
+   lets you choose another unpaired track in this session. A playlist link
+   opens the collection in Spotify and does not import every song.
+4. To reuse a file across restarts, check **Keep a copy** before choosing it.
+   In **Library**, reopen the link and choose **Open analyzed track** during
+   the session or **Analyze saved audio** after restarting. Saved copies use
+   browser storage and may be evicted. Use **Forget saved audio** to keep just
+   the link, or **Remove** to delete both. Neither changes the original file.
 
 Spotify controls its own playback. Overtone does not download, analyze,
 transcribe or synchronize with the Spotify stream. Use the local player for
-visualizations and timed lyrics. Links and captions stay with each track in
-the running server's memory. Export lyrics before stopping the server.
+visualizations and timed lyrics. Links are saved in the current browser profile
+for the same host and port. Analysis and captions live in server memory.
+Export lyrics before stopping the server.
+
+### Score and playback
+
+Open **Score & tab** and select a note to reveal the editor. Long arrangements
+render in groups of four measures. If engraving fails, a compact view keeps
+the notes visible. When practicing, open **Playback** and try **Felt** for
+softer piano attacks, **Grand** for clearer attacks or **Electric** for a
+different tone. Compare **Staccato** with **Sustained** on the same passage.
+**Auto** uses estimated note timing and dynamics. These synthesized previews
+approximate articulation and do not identify a recording's exact instrument
+or pedal movements. MIDI files use instrument programs where available.
+The receiving player's sound bank determines how they sound.
+
+### Sing along
+
+1. Load audio, then open **Karaoke → Add lyrics**. In Captions, use **Import
+   lyrics** for timed LRC, **Edit / Align** for pasted lyrics, or **Transcribe
+   track** for local Whisper. Plain lyrics need timing. Review automatic
+   alignment before singing. Export an LRC file to reuse the timings.
+2. Return to **Karaoke**, press **Play**, and select any line to jump there.
+   Try **No vocals**, **Vocals only**, or **Original**. Tap a part to mute or
+   restore it. **Solo** isolates one part. Drag the sliders to set the mix.
+3. The player streams eight-second windows for audible parts. It pauses if
+   a part fails to load. Check the connection to the local server and retry.
+   Separation is approximate. Use 1× speed to preserve pitch in a custom mix.
+   Leaving Karaoke returns playback to the original mix.
 
 ### Local track captions
+
+New imports start captioning automatically by default. In Settings you can
+turn off automatic captions or just disable automatic LRCLIB searches.
+For public music links and paired Spotify tracks, Overtone looks for timed
+lyrics using song metadata and track length. If no close match is available,
+it tries YouTube subtitles for YouTube imports, then local Whisper when
+configured. With **Vocals only** selected it can retry with the full mix.
+Ordinary local uploads skip automatic online lookup. No audio goes to LRCLIB.
+
+For a local recording, open **Captions → Lyrics sources, timing & export**
+and enter the artist and song title to search [LRCLIB](https://lrclib.net/)
+manually. This sends the search metadata online. Check alternate versions
+and repeated choruses before exporting. If the timing differs, import a
+matching LRC or edit the lines. Export before restarting the server.
 
 To set up the optional English model, run these commands once from the project
 root with internet access. Reuse an existing Python environment if available.
@@ -192,7 +306,7 @@ Korean or another supported language, cache `small` in place of `tiny.en`
 in the last command and start the server with `--caption-model small`.
 The model option can also point to a local faster-whisper model directory.
 
-In **Captions**, choose the mix or vocals and language, then
+In **Captions → Lyrics sources, timing & export**, choose the mix or vocals and language, then
 **Transcribe track**. This works with loaded files and analyzed recordings. The server
 passes audio to local Whisper through a pipe. Inference runs offline on the
 CPU and requires a cached model. Check the words and timing, especially for
@@ -205,7 +319,7 @@ instead and may send audio to its speech service.
 - Upload or drop up to 64 MiB and ten minutes of audio. WAV (PCM 8/16/24/32 or
   IEEE float32) decodes natively. For MP3, FLAC, OGG, Opus, M4A and WebM the
   server can use `ffmpeg` on `PATH`. Without it, the studio converts supported
-  local files to mono WAV using browser codecs.
+  local files to WAV with browser codecs, preserving stereo when available.
 - **Live input** supports microphone and tab audio through Web Audio. Enable
   `OVERTONE_USE_MINIAUDIO` for native microphone and Windows WASAPI loopback.
 - Song names return search links. Importing supported videos requires

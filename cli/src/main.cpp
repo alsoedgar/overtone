@@ -3,6 +3,7 @@
 #include "overtone/cnn_transcriber/cqt_cnn.h"
 #include "overtone/core/audio_io.h"
 #include "overtone/core/dsp.h"
+#include "overtone/core/onnx_ep.h"
 #include "overtone/core/process.h"
 #include "overtone/core/synth.h"
 #include "overtone/core/tool_discovery.h"
@@ -568,6 +569,10 @@ int CmdTranscribe(int argc, char** argv, const std::string& studio_root) {
   const auto transcriber = MakeTranscriber(backend, model);
   const auto grid = TrackBeats(audio);
   const auto notes = transcriber->Transcribe(audio, "other");
+  if (auto* onnx = dynamic_cast<OnnxBasicPitchTranscriber*>(
+          transcriber.get())) {
+    std::cout << "ONNX session provider: " << onnx->ActiveProvider() << "\n";
+  }
   MidiWriteOptions opts;
   opts.bpm = grid.bpm;
   WriteMidiFile(argv[3], notes, opts);
@@ -594,6 +599,10 @@ int CmdScore(int argc, char** argv, const std::string& studio_root) {
 
   const auto grid = TrackBeats(audio);
   const auto notes = transcriber->Transcribe(audio, instrument);
+  if (auto* onnx = dynamic_cast<OnnxBasicPitchTranscriber*>(
+          transcriber.get())) {
+    std::cout << "ONNX session provider: " << onnx->ActiveProvider() << "\n";
+  }
   const auto key = EstimateKey(notes);
   const auto score = QuantizeNotes(notes, grid, key);
   const auto tab_notes = SolveTablature(score, tuning);
@@ -753,6 +762,12 @@ int CmdPipeline(int argc, char** argv, const std::string& studio_root) {
 
   std::cout << "Pipeline finished via " << separator->Name() << " + "
             << transcriber->Name() << "\n";
+  const auto* sep = dynamic_cast<OnnxDemucsSeparator*>(separator.get());
+  const auto* tr =
+      dynamic_cast<OnnxBasicPitchTranscriber*>(transcriber.get());
+  std::cout << "Separator provider: " << (sep ? sep->ActiveProvider() : "CPU")
+            << " | Transcriber provider: "
+            << (tr ? tr->ActiveProvider() : "CPU") << "\n";
   std::cout << "Tempo: " << std::fixed << std::setprecision(1) << grid.bpm
             << " BPM | Key: " << key.Name()
             << " | Source: " << target_source
@@ -1141,7 +1156,35 @@ int CmdServe(int argc, char** argv, const fs::path& exe_dir,
             << " (provider_candidate=" << startup_provider
             << ", gpu_provider_listed=" << (startup_gpu ? "yes" : "no")
             << ")...\n";
-  auto analyzer = std::make_shared<LiveAnalyzer>(mix, cfg);
+  // Only automatically discovered models are optional. If a downloaded
+  // file is corrupt, keep the other stage and don't offer the broken file
+  // again for every import. An explicit model selection must report errors.
+  bool skip_sep_model = false;
+  bool skip_tr_model = false;
+  std::shared_ptr<LiveAnalyzer> analyzer;
+  while (!analyzer) {
+    try {
+      analyzer = std::make_shared<LiveAnalyzer>(mix, cfg);
+    } catch (const overtone::core::OnnxModelError& error) {
+      if (error.is_separator() && cfg.separator_backend == "onnx" &&
+          !HasFlag(argc, argv, "--sep") && explicit_sep_model.empty()) {
+        skip_sep_model = true;
+        cfg.separator_backend = "hpss";
+        cfg.separator_model_path.clear();
+        std::cerr << "Using HPSS instead of the detected separator: ";
+      } else if (!error.is_separator() && cfg.transcriber_backend == "onnx" &&
+                 !HasFlag(argc, argv, "--transcribe") &&
+                 explicit_tr_model.empty()) {
+        skip_tr_model = true;
+        cfg.transcriber_backend = "poly";
+        cfg.transcriber_model_path.clear();
+        std::cerr << "Using polyphonic transcription instead of Basic Pitch: ";
+      } else {
+        throw;
+      }
+      std::cerr << error.what() << "\n";
+    }
+  }
 
   overtone::web_ui::WebServerConfig wcfg;
   wcfg.host = host;
@@ -1166,18 +1209,26 @@ int CmdServe(int argc, char** argv, const fs::path& exe_dir,
         PathToUtf8String(fs::path(studio_root) / "ml" / "caption_audio.py");
   }
   wcfg.caption_model = GetFlagValue(argc, argv, "--caption-model", "tiny.en");
-  wcfg.default_unet_model = ResolveModelPath(
-      "unet", {}, OVT_DEFAULT_UNET_MODEL, true, exe_dir, studio_root);
-  wcfg.default_cnn_model = ResolveModelPath(
-      "cnn", {}, OVT_DEFAULT_CNN_MODEL, false, exe_dir, studio_root);
-  wcfg.default_onnx_sep_model = DiscoverOnnxModelPath(
-      true,
-      cfg.separator_backend == "onnx" ? explicit_sep_model : std::string{},
-      exe_dir, studio_root);
-  wcfg.default_onnx_transcribe_model = DiscoverOnnxModelPath(
-      false,
-      cfg.transcriber_backend == "onnx" ? explicit_tr_model : std::string{},
-      exe_dir, studio_root);
+  wcfg.default_unet_model =
+      cfg.separator_backend == "unet"
+          ? cfg.separator_model_path
+          : ResolveModelPath("unet", {}, OVT_DEFAULT_UNET_MODEL, true,
+                             exe_dir, studio_root);
+  wcfg.default_cnn_model =
+      cfg.transcriber_backend == "cnn"
+          ? cfg.transcriber_model_path
+          : ResolveModelPath("cnn", {}, OVT_DEFAULT_CNN_MODEL, false,
+                             exe_dir, studio_root);
+  if (!skip_sep_model) {
+    wcfg.default_onnx_sep_model = cfg.separator_backend == "onnx"
+                                      ? cfg.separator_model_path
+                                      : auto_sep_model;
+  }
+  if (!skip_tr_model) {
+    wcfg.default_onnx_transcribe_model = cfg.transcriber_backend == "onnx"
+                                             ? cfg.transcriber_model_path
+                                             : auto_tr_model;
+  }
   for (const auto& root : BuildAssetRoots(exe_dir, studio_root)) {
     const fs::path cand = root / "web" / "dist";
     std::error_code ec;
@@ -1225,8 +1276,8 @@ int CmdServe(int argc, char** argv, const fs::path& exe_dir,
   }
   std::cout << "Backends: separator=" << cfg.separator_backend
             << " | transcriber=" << cfg.transcriber_backend
-            << " | provider_listed=" << startup_provider
-            << " | gpu_provider_listed=" << (startup_gpu ? "yes" : "no")
+            << " | separator_provider=" << analyzer->separator_provider()
+            << " | transcriber_provider=" << analyzer->transcriber_provider()
             << "\n";
   std::cout << "Tools: yt-dlp=" << ytdlp_desc << " | ffmpeg=" << ffmpeg_desc
             << " | js=" << (js_runtime.empty() ? "not found" : js_runtime)

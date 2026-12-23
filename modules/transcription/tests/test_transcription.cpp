@@ -473,4 +473,175 @@ OVT_TEST(PolyphonicCmaj7AndSustainedChordNotSplitByUpperVoice) {
   OVT_EXPECT_EQ(sustained_c3_count, 1);
 }
 
+OVT_TEST(BasicPitchBendStitchingAcrossOverlapPreservesAnchorAndBends) {
+  BasicPitchConfig cfg;
+  cfg.frame_rate_hz = 100.0;
+  cfg.min_note_sec = 0.05;
+  cfg.onset_threshold = 0.5f;
+  cfg.frame_threshold = 0.3f;
+  cfg.num_pitches = 24;
+  cfg.midi_offset = 60;
+  cfg.contour_bins_per_semitone = 3;
+  cfg.min_contour_prob = 0.1f;
+
+  const int num_frames = 140;
+  const int p_count = cfg.num_pitches;
+  const int c_cols = p_count * cfg.contour_bins_per_semitone;
+  BasicPitchOutputs out;
+  out.num_frames = num_frames;
+  out.note.assign(static_cast<std::size_t>(num_frames * p_count), 0.0f);
+  out.onset.assign(static_cast<std::size_t>(num_frames * p_count), 0.0f);
+  out.contour.assign(static_cast<std::size_t>(num_frames * c_cols), 0.0f);
+
+  // Note A: MIDI 60 (p=0), [0.00, 1.00], strong velocity, contour bends +33.3c
+  // only in frames [40, 60) so there is no initial 0.0 anchor at t=0.00.
+  out.onset[static_cast<std::size_t>(0 * p_count + 0)] = 0.9f;
+  for (int t = 0; t < 100; ++t) {
+    out.note[static_cast<std::size_t>(t * p_count + 0)] = 0.8f;
+    const int bin = (t >= 40 && t < 60) ? 2 : 1;
+    out.contour[static_cast<std::size_t>(t * c_cols + bin)] = 0.9f;
+  }
+  // Clear contour before frame 40 to force inserting a 0.0 anchor at t=0.00.
+  for (int t = 0; t < 40; ++t) {
+    out.contour[static_cast<std::size_t>(t * c_cols + 1)] = 0.0f;
+  }
+
+  // Note B: MIDI 72 (p=12), shorter overlapping note [0.05, 0.15].
+  out.onset[static_cast<std::size_t>(5 * p_count + 12)] = 0.9f;
+  for (int t = 5; t < 15; ++t) {
+    out.note[static_cast<std::size_t>(t * p_count + 12)] = 0.85f;
+  }
+
+  // Note C: MIDI 61 (p=1), [1.01, 1.31], weak onset bent +33.3c above MIDI 61
+  // (should stitch onto A across B with shifted bends around +133.3c).
+  out.onset[static_cast<std::size_t>(101 * p_count + 1)] = 0.55f;
+  for (int t = 101; t < 131; ++t) {
+    out.note[static_cast<std::size_t>(t * p_count + 1)] = 0.5f;
+    out.contour[static_cast<std::size_t>(t * c_cols + 3 * 1 + 2)] = 0.9f;
+  }
+
+  const auto notes = DecodeBasicPitchOutputs(out, cfg, "guitar");
+  OVT_EXPECT_EQ(notes.size(), std::size_t{2});
+  OVT_EXPECT_EQ(notes[0].midi_pitch, 60);
+  OVT_EXPECT_NEAR(notes[0].start_sec, 0.0, 1e-6);
+  OVT_EXPECT_NEAR(notes[0].end_sec, 1.31, 1e-6);
+  // Confidence is duration-weighted: (0.8 * 1.0 + 0.5 * 0.3) / 1.3.
+  OVT_EXPECT_NEAR(notes[0].confidence, (0.8 * 1.0 + 0.5 * 0.3) / 1.3, 1e-4);
+  OVT_EXPECT_TRUE(!notes[0].pitch_bends.empty());
+  OVT_EXPECT_NEAR(notes[0].pitch_bends.front().time_sec, 0.0, 1e-6);
+  OVT_EXPECT_NEAR(notes[0].pitch_bends.front().cents, 0.0, 1e-6);
+
+  bool saw_a_bend = false;
+  bool saw_c_shifted_bend = false;
+  for (const auto& pb : notes[0].pitch_bends) {
+    if (pb.time_sec >= 0.45 && pb.time_sec <= 0.55 &&
+        std::abs(pb.cents - 100.0 / 3.0) < 1.0) {
+      saw_a_bend = true;
+    }
+    if (pb.time_sec >= 1.05 && pb.time_sec <= 1.25 &&
+        std::abs(pb.cents - (100.0 + 100.0 / 3.0)) < 1.0) {
+      saw_c_shifted_bend = true;
+    }
+  }
+  OVT_EXPECT_TRUE(saw_a_bend);
+  OVT_EXPECT_TRUE(saw_c_shifted_bend);
+  OVT_EXPECT_EQ(notes[1].midi_pitch, 72);
+}
+
+OVT_TEST(BasicPitchContourInterpolationAndNoiseFloor) {
+  BasicPitchConfig cfg;
+  cfg.frame_rate_hz = 100.0;
+  cfg.min_note_sec = 0.05;
+  cfg.num_pitches = 4;
+  cfg.midi_offset = 60;
+  cfg.contour_bins_per_semitone = 3;
+  cfg.min_contour_prob = 0.1f;
+
+  const int num_frames = 20;
+  const int p_count = cfg.num_pitches;
+  const int c_cols = p_count * cfg.contour_bins_per_semitone;
+  BasicPitchOutputs out;
+  out.num_frames = num_frames;
+  out.note.assign(static_cast<std::size_t>(num_frames * p_count), 0.0f);
+  out.onset.assign(static_cast<std::size_t>(num_frames * p_count), 0.0f);
+  out.contour.assign(static_cast<std::size_t>(num_frames * c_cols), 0.0f);
+
+  // Note 0: probability-weighted centroid (0.6 at 0c, 0.4 at +33.3c => +13.3c).
+  out.onset[0] = 0.9f;
+  for (int t = 0; t < 15; ++t) {
+    out.note[static_cast<std::size_t>(t * p_count)] = 0.8f;
+    out.contour[static_cast<std::size_t>(t * c_cols + 1)] = 0.6f;
+    out.contour[static_cast<std::size_t>(t * c_cols + 2)] = 0.4f;
+  }
+
+  // Note 1: contour below min_contour_prob noise floor yields no pitch bends.
+  out.onset[2] = 0.9f;
+  for (int t = 0; t < 15; ++t) {
+    out.note[static_cast<std::size_t>(t * p_count + 2)] = 0.8f;
+    out.contour[static_cast<std::size_t>(t * c_cols + 3 * 2 + 2)] = 0.05f;
+  }
+
+  const auto notes = DecodeBasicPitchOutputs(out, cfg, "guitar");
+  OVT_EXPECT_EQ(notes.size(), std::size_t{2});
+  OVT_EXPECT_TRUE(!notes[0].pitch_bends.empty());
+  OVT_EXPECT_NEAR(notes[0].pitch_bends[5].cents, 40.0 / 3.0, 0.5);
+  OVT_EXPECT_TRUE(notes[1].pitch_bends.empty());
+
+  // Verify contour_bins_per_semitone = 1 does not bleed across semitones.
+  cfg.contour_bins_per_semitone = 1;
+  out.contour.assign(static_cast<std::size_t>(num_frames * p_count), 0.0f);
+  for (int t = 0; t < 15; ++t) {
+    out.contour[static_cast<std::size_t>(t * p_count + 0)] = 0.2f;
+    out.contour[static_cast<std::size_t>(t * p_count + 1)] = 0.9f;
+  }
+  const auto notes_b1 = DecodeBasicPitchOutputs(out, cfg, "guitar");
+  OVT_EXPECT_TRUE(!notes_b1.empty());
+  OVT_EXPECT_TRUE(notes_b1[0].pitch_bends.empty());
+}
+
+OVT_TEST(BasicPitchGhostFilterUsesConfigThresholds) {
+  BasicPitchConfig cfg;
+  cfg.frame_rate_hz = 100.0;
+  cfg.min_note_sec = 0.05;
+  cfg.num_pitches = 24;
+  cfg.midi_offset = 60;
+  cfg.include_pitch_bends = false;
+
+  const int num_frames = 20;
+  const int p_count = cfg.num_pitches;
+  BasicPitchOutputs out;
+  out.num_frames = num_frames;
+  out.note.assign(static_cast<std::size_t>(num_frames * p_count), 0.0f);
+  out.onset.assign(static_cast<std::size_t>(num_frames * p_count), 0.0f);
+
+  // Strong fundamental MIDI 60 (vel ~0.95) and weak +12 ghost MIDI 72 (~0.25).
+  out.onset[0] = 0.95f;
+  out.onset[12] = 0.5f;
+  for (int t = 0; t < 15; ++t) {
+    out.note[static_cast<std::size_t>(t * p_count + 0)] = 0.95f;
+    out.note[static_cast<std::size_t>(t * p_count + 12)] = 0.30f;
+  }
+
+  // Note vel(72) = 0.40, vel(60) = 0.95 -> ratio = 0.42.
+  cfg.ghost_velocity_ratio = 0.50f;
+  cfg.ghost_window_sec = 0.04;
+  OVT_EXPECT_EQ(DecodeBasicPitchOutputs(out, cfg, "guitar").size(),
+                std::size_t{1});
+
+  cfg.ghost_velocity_ratio = 0.32f;
+  OVT_EXPECT_EQ(DecodeBasicPitchOutputs(out, cfg, "guitar").size(),
+                std::size_t{2});
+}
+
+OVT_TEST(YinRealFftTracksBassE1WithinFiveCents) {
+  const auto cfg = overtone::transcription::MakeBassYinConfig();
+  for (double freq : {41.2034, 55.0, 97.9989}) {
+    const AudioBuffer tone = SynthHarmonicTone(freq, 0.8, 44100, 4, 0.5f);
+    const auto frames = EstimateYinPitch(tone, cfg.yin);
+    OVT_EXPECT_TRUE(!frames.empty());
+    const double cents_err = MedianCentsError(frames, freq);
+    OVT_EXPECT_TRUE(cents_err < 5.0);
+  }
+}
+
 OVT_MAIN()

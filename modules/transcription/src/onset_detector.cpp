@@ -8,16 +8,12 @@
 
 namespace overtone::transcription {
 
-std::vector<double> DetectOnsets(const overtone::core::AudioBuffer& audio,
-                                 const OnsetConfig& config) {
-  if (audio.empty() || audio.sample_rate <= 0 || config.fft_size <= 0 ||
-      config.hop_size <= 0) {
+std::vector<double> DetectOnsetsFromSpectrogram(
+    const overtone::core::Spectrogram& spec, double duration_sec,
+    const OnsetConfig& config, double time_offset_sec) {
+  if (spec.num_frames < 2 || spec.num_bins <= 0 || spec.sample_rate <= 0) {
     return {};
   }
-
-  const overtone::core::Spectrogram spec =
-      overtone::core::Stft(audio, config.fft_size, config.hop_size);
-  if (spec.num_frames < 2) return {};
 
   const std::vector<float> raw_flux =
       overtone::core::ComputeSpectralFlux(spec, true, 10.0f);
@@ -62,27 +58,48 @@ std::vector<double> DetectOnsets(const overtone::core::AudioBuffer& audio,
     frame_energy[static_cast<std::size_t>(i)] = sum;
   }
 
+  // Exact sliding-window median over a contiguous sorted buffer avoids
+  // recomputing nth_element from scratch at every frame.
   const int half_win = std::max(0, config.median_window_frames / 2);
   std::vector<float> threshold(static_cast<std::size_t>(n), 0.0f);
-  std::vector<float> scratch;
-  scratch.reserve(static_cast<std::size_t>(2 * half_win + 1));
+  std::vector<float> sorted_win;
+  sorted_win.reserve(static_cast<std::size_t>(std::min(n, 2 * half_win + 1)));
 
-  for (int i = 0; i < n; ++i) {
-    scratch.clear();
-    const int lo = std::max(0, i - half_win);
-    const int hi = std::min(n - 1, i + half_win);
-    for (int j = lo; j <= hi; ++j) {
-      scratch.push_back(flux[static_cast<std::size_t>(j)]);
+  auto win_insert = [&sorted_win](float v) {
+    const auto pos = std::lower_bound(sorted_win.begin(), sorted_win.end(), v);
+    sorted_win.insert(pos, v);
+  };
+  auto win_erase = [&sorted_win](float v) {
+    const auto pos = std::lower_bound(sorted_win.begin(), sorted_win.end(), v);
+    if (pos != sorted_win.end() && *pos == v) {
+      sorted_win.erase(pos);
     }
-    const float med = overtone::core::ComputeMedian(scratch);
+  };
+
+  const int init_hi = std::min(n - 1, half_win);
+  for (int j = 0; j <= init_hi; ++j) {
+    win_insert(flux[static_cast<std::size_t>(j)]);
+  }
+  for (int i = 0; i < n; ++i) {
+    if (i > 0) {
+      const int drop_idx = i - half_win - 1;
+      if (drop_idx >= 0) {
+        win_erase(flux[static_cast<std::size_t>(drop_idx)]);
+      }
+      const int add_idx = i + half_win;
+      if (add_idx < n) {
+        win_insert(flux[static_cast<std::size_t>(add_idx)]);
+      }
+    }
+    const std::size_t sz = sorted_win.size();
+    const std::size_t mid = sz / 2;
+    const float med = ((sz & 1u) != 0)
+                          ? sorted_win[mid]
+                          : (0.5f * (sorted_win[mid - 1] + sorted_win[mid]));
     threshold[static_cast<std::size_t>(i)] =
         config.threshold_scale * med + config.threshold_offset;
   }
 
-  const double duration_sec = audio.duration_sec();
-  const double half_fft_sec =
-      0.5 * static_cast<double>(config.fft_size) /
-      static_cast<double>(audio.sample_rate);
   const double min_interval = std::max(0.0, config.min_interval_sec);
 
   std::vector<double> onsets;
@@ -117,9 +134,8 @@ std::vector<double> DetectOnsets(const overtone::core::AudioBuffer& audio,
       if (mean_before > 1e-6f && mean_after < 0.7f * mean_before) continue;
     }
 
-    // Offset by half the analysis window to align with the Hann window center.
     const double t =
-        std::clamp(spec.FrameToSec(i) + half_fft_sec, 0.0, duration_sec);
+        std::clamp(spec.FrameToSec(i) + time_offset_sec, 0.0, duration_sec);
     if (onsets.empty() || t - onsets.back() >= min_interval) {
       onsets.push_back(t);
       last_flux = cur;
@@ -129,6 +145,23 @@ std::vector<double> DetectOnsets(const overtone::core::AudioBuffer& audio,
     }
   }
   return onsets;
+}
+
+std::vector<double> DetectOnsets(const overtone::core::AudioBuffer& audio,
+                                 const OnsetConfig& config) {
+  if (audio.empty() || audio.sample_rate <= 0 || config.fft_size <= 0 ||
+      config.hop_size <= 0) {
+    return {};
+  }
+
+  const overtone::core::Spectrogram spec =
+      overtone::core::Stft(audio, config.fft_size, config.hop_size);
+  // Offset by half the analysis window to align with the Hann window center.
+  const double half_fft_sec =
+      0.5 * static_cast<double>(config.fft_size) /
+      static_cast<double>(audio.sample_rate);
+  return DetectOnsetsFromSpectrogram(spec, audio.duration_sec(), config,
+                                     half_fft_sec);
 }
 
 }  // namespace overtone::transcription

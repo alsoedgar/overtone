@@ -77,9 +77,192 @@ test('mixed sessions show which model recovered from a device failure', () => {
     separator_fallback_from: 'none', transcriber_fallback_from: 'DML',
   } });
   assert.equal(devices.separatorGpu, true);
+  assert.equal(devices.transcriberGpu, false);
+  assert.equal(devices.anyGpu, true);
   assert.equal(devices.tone, 'is-warn');
   assert.equal(devices.tool, 'ONNX DirectML / CPU fallback');
   assert.equal(devices.details, 'Stems DirectML · Notes CPU (after DirectML failed)');
+});
+
+test('RTX 5080 mixed fallback reports CPU stems after DirectML failure and DirectML notes', () => {
+  const devices = describeDevices({
+    onnx_compiled: true,
+    onnx_available: true,
+    gpu_device_name: 'NVIDIA GeForce RTX 5080',
+    pipeline_info: {
+      provider: 'mixed',
+      separator_provider: 'CPU',
+      separator_fallback_from: 'DML',
+      transcriber_provider: 'DML',
+      transcriber_fallback_from: 'none',
+    },
+  });
+  assert.equal(devices.tool, 'ONNX CPU / DirectML fallback');
+  assert.equal(devices.tone, 'is-warn');
+  assert.equal(devices.summary, 'Stems CPU · Notes DirectML');
+  assert.equal(devices.separatorLabel, 'CPU');
+  assert.equal(devices.separatorGpu, false);
+  assert.equal(devices.transcriberGpu, true);
+  assert.equal(devices.anyGpu, true);
+  assert.equal(
+    devices.details,
+    'Stems CPU (after DirectML failed) · Notes DirectML · Detected hardware NVIDIA GeForce RTX 5080',
+  );
+});
+
+test('both stages on DirectML report healthy GPU acceleration with no fallback', () => {
+  const devices = describeDevices({
+    onnx_compiled: true,
+    onnx_available: true,
+    pipeline_info: {
+      provider: 'DML',
+      separator_provider: 'DML',
+      transcriber_provider: 'DML',
+      separator_fallback_from: 'none',
+      transcriber_fallback_from: 'none',
+    },
+  });
+  assert.equal(devices.tool, 'ONNX DirectML');
+  assert.equal(devices.tone, 'is-ok');
+  assert.equal(devices.summary, 'DirectML');
+  assert.equal(devices.separatorLabel, 'DirectML');
+  assert.equal(devices.separatorGpu, true);
+  assert.equal(devices.transcriberGpu, true);
+  assert.equal(devices.anyGpu, true);
+  assert.equal(devices.details, 'Stems DirectML · Notes DirectML');
+});
+
+test('both stages recovered to CPU after CUDA failure show warning fallback', () => {
+  const devices = describeDevices({
+    onnx_compiled: true,
+    onnx_available: true,
+    pipeline_info: {
+      provider: 'CPU',
+      separator_provider: 'CPU',
+      transcriber_provider: 'CPU',
+      separator_fallback_from: 'CUDA',
+      transcriber_fallback_from: 'CUDA',
+    },
+  });
+  assert.equal(devices.tool, 'ONNX CPU fallback');
+  assert.equal(devices.tone, 'is-warn');
+  assert.equal(devices.summary, 'CPU');
+  assert.equal(devices.separatorGpu, false);
+  assert.equal(devices.transcriberGpu, false);
+  assert.equal(devices.anyGpu, false);
+  assert.equal(devices.details, 'Stems CPU (after CUDA failed) · Notes CPU (after CUDA failed)');
+});
+
+test('single CPU fallback after DirectML failure warns without claiming GPU', () => {
+  const devices = describeDevices({
+    onnx_compiled: true,
+    onnx_available: true,
+    pipeline_info: {
+      provider: 'CPU',
+      separator_provider: 'CPU',
+      separator_fallback_from: 'DML',
+      transcriber_provider: 'none',
+      transcriber_fallback_from: 'none',
+    },
+  });
+  assert.equal(devices.tool, 'ONNX CPU fallback');
+  assert.equal(devices.tone, 'is-warn');
+  assert.equal(devices.separatorGpu, false);
+  assert.equal(devices.transcriberGpu, false);
+  assert.equal(devices.anyGpu, false);
+  assert.equal(devices.details, 'Stems CPU (after DirectML failed) · Notes Idle');
+});
+
+test('compiled ONNX with missing models reports models missing and off tone', () => {
+  const devices = describeDevices({
+    onnx_compiled: true,
+    onnx_available: false,
+    gpu_device_name: 'NVIDIA GeForce RTX 5080',
+  });
+  assert.equal(devices.tool, 'ONNX models missing');
+  assert.equal(devices.tone, 'is-off');
+  assert.equal(devices.summary, 'Idle');
+  assert.equal(devices.separatorLabel, 'Idle');
+  assert.equal(devices.separatorGpu, false);
+  assert.equal(devices.transcriberGpu, false);
+  assert.equal(devices.anyGpu, false);
+});
+
+test('ROCM and CoreML format labels and GPU flags accurately', () => {
+  const rocm = describeDevices({
+    pipeline_info: {
+      provider: 'ROCM',
+      separator_provider: 'ROCM',
+      transcriber_provider: 'ROCM',
+    },
+  });
+  assert.equal(rocm.tool, 'ONNX ROCm');
+  assert.equal(rocm.summary, 'ROCm');
+  assert.equal(rocm.separatorLabel, 'ROCm');
+  assert.equal(rocm.separatorGpu, true);
+  assert.equal(rocm.transcriberGpu, true);
+  assert.equal(rocm.anyGpu, true);
+  assert.equal(rocm.tone, 'is-ok');
+
+  const coreml = describeDevices({
+    pipeline_info: {
+      provider: 'mixed',
+      separator_provider: 'CoreML',
+      transcriber_provider: 'CPU',
+    },
+  });
+  assert.equal(coreml.tool, 'ONNX CoreML / CPU');
+  assert.equal(coreml.summary, 'Stems CoreML · Notes CPU');
+  assert.equal(coreml.separatorLabel, 'CoreML');
+  assert.equal(coreml.separatorGpu, true);
+  assert.equal(coreml.transcriberGpu, false);
+  assert.equal(coreml.anyGpu, true);
+  assert.equal(coreml.tone, 'is-ok');
+});
+
+test('onnx_cpu_forced with missing models or idle session reports accurately without GPU hints', () => {
+  const missing = describeDevices({
+    onnx_compiled: true,
+    onnx_available: false,
+    onnx_cpu_forced: true,
+    onnx_candidate_provider: 'DML',
+    gpu_device_name: 'NVIDIA GeForce RTX 5080',
+  });
+  assert.equal(missing.tool, 'ONNX models missing');
+  assert.equal(missing.tone, 'is-off');
+  assert.equal(missing.summary, 'Idle');
+  assert.equal(missing.separatorGpu, false);
+  assert.equal(missing.transcriberGpu, false);
+  assert.equal(missing.anyGpu, false);
+  assert.match(missing.details, /CPU selected by OVERTONE_ONNX_DEVICE/);
+  assert.doesNotMatch(missing.details, /RTX 5080|DirectML|failed/);
+
+  const idle = describeDevices({
+    onnx_compiled: true,
+    onnx_available: true,
+    onnx_cpu_forced: true,
+    onnx_candidate_provider: 'CPU',
+    gpu_device_name: 'NVIDIA GeForce RTX 5080',
+  });
+  assert.equal(idle.tool, 'ONNX ready');
+  assert.equal(idle.tone, 'is-ok');
+  assert.equal(idle.summary, 'Idle');
+  assert.equal(idle.anyGpu, false);
+  assert.match(idle.details, /CPU selected by OVERTONE_ONNX_DEVICE/);
+  assert.doesNotMatch(idle.details, /RTX 5080|failed/);
+});
+
+test('built-in CPU backend names are never mislabeled as GPU', () => {
+  for (const [sep, tr] of [['hpss', 'poly'], ['unet', 'cnn']]) {
+    const devices = describeDevices({
+      gpu_device_name: 'NVIDIA GeForce RTX 5080',
+      onnx_gpu_available: true,
+      pipeline_info: { provider: 'none', separator_provider: sep, transcriber_provider: tr },
+    });
+    assert.equal(devices.separatorGpu, false);
+    assert.equal(devices.transcriberGpu, false);
+    assert.equal(devices.anyGpu, false);
+  }
 });
 
 test('browser WAV upload keeps opposing stereo channels and fits ten minutes', async () => {

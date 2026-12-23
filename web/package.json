@@ -10,6 +10,9 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test livePitch.test.mjs studio.test.mjs",
     "test:e2e": "node --test e2e/studio.test.mjs",
+    "test:e2e:cpu": "node -e \"const {spawnSync}=require('node:child_process');process.exit(spawnSync(process.execPath,['--test','e2e/studio.test.mjs'],{stdio:'inherit',env:{...process.env,OVERTONE_E2E_DEVICE:'cpu'}}).status??1)\"",
+    "test:e2e:auto": "node -e \"const {spawnSync}=require('node:child_process');process.exit(spawnSync(process.execPath,['--test','e2e/studio.test.mjs'],{stdio:'inherit',env:{...process.env,OVERTONE_E2E_DEVICE:'auto'}}).status??1)\"",
+    "test:e2e:gpu": "node -e \"const {spawnSync}=require('node:child_process');process.exit(spawnSync(process.execPath,['--test','e2e/studio.test.mjs'],{stdio:'inherit',env:{...process.env,OVERTONE_E2E_DEVICE:'gpu'}}).status??1)\"",
     "preview": "vite preview"
   },
   "dependencies": {

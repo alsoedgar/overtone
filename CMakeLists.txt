@@ -46,15 +46,19 @@ function(overtone_copy_onnx_dlls target_name)
     if(NOT WIN32)
         return()
     endif()
+    set(_ovt_existing_dlls "")
     foreach(_ovt_dll IN LISTS OVERTONE_ONNXRUNTIME_RUNTIME_DLLS)
         if(EXISTS "${_ovt_dll}")
-            add_custom_command(TARGET ${target_name} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${_ovt_dll}"
-                    "$<TARGET_FILE_DIR:${target_name}>"
-                COMMENT "Copying ONNX Runtime DLL alongside ${target_name}")
+            list(APPEND _ovt_existing_dlls "${_ovt_dll}")
         endif()
     endforeach()
+    if(_ovt_existing_dlls)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${_ovt_existing_dlls}
+                "$<TARGET_FILE_DIR:${target_name}>"
+            COMMENT "Copying ONNX Runtime DLLs alongside ${target_name}")
+    endif()
 endfunction()
 
 if(_ovt_ort_mode STREQUAL "OFF")
@@ -72,10 +76,20 @@ else()
         list(APPEND _ovt_ort_hints "$ENV{ONNXRUNTIME_ROOT}")
     endif()
     list(APPEND _ovt_ort_hints
+        "${CMAKE_SOURCE_DIR}/tools/onnxruntime-cuda"
         "${CMAKE_SOURCE_DIR}/tools/onnxruntime"
         "${CMAKE_SOURCE_DIR}/third_party/onnxruntime")
 
-    # Re-probe if a previous configure cached *-NOTFOUND (e.g. before setup-onnx.ps1 ran).
+    # Re-probe if ONNXRUNTIME_ROOT changed or a previous configure cached
+    # *-NOTFOUND (e.g. before setup-onnx.ps1 ran).
+    set(_ovt_ort_root_sig "${ONNXRUNTIME_ROOT}|$ENV{ONNXRUNTIME_ROOT}")
+    set(_ovt_force_reprobe FALSE)
+    if(NOT DEFINED _OVT_LAST_ONNXRUNTIME_ROOT OR
+       NOT "${_OVT_LAST_ONNXRUNTIME_ROOT}" STREQUAL "${_ovt_ort_root_sig}")
+        set(_ovt_force_reprobe TRUE)
+        set(_OVT_LAST_ONNXRUNTIME_ROOT "${_ovt_ort_root_sig}" CACHE INTERNAL
+            "Last ONNXRUNTIME_ROOT signature used to probe ONNX Runtime" FORCE)
+    endif()
     foreach(_ovt_cache_var
             ONNXRUNTIME_INCLUDE_DIR
             ONNXRUNTIME_GNU_LIB
@@ -85,7 +99,7 @@ else()
             ONNXRUNTIME_PROVIDERS_SHARED_DLL
             ONNXRUNTIME_PROVIDERS_CUDA_DLL
             _ovt_auto_directml_dll)
-        if(NOT ${_ovt_cache_var})
+        if(_ovt_force_reprobe OR NOT ${_ovt_cache_var})
             unset(${_ovt_cache_var} CACHE)
         endif()
     endforeach()
@@ -219,6 +233,20 @@ else()
                     list(APPEND _ovt_runtime_dlls "${_ovt_cand}")
                 endif()
             endforeach()
+            if(ONNXRUNTIME_PROVIDERS_CUDA_DLL AND EXISTS "${ONNXRUNTIME_PROVIDERS_CUDA_DLL}")
+                get_filename_component(_ovt_cuda_dll_dir "${ONNXRUNTIME_PROVIDERS_CUDA_DLL}" DIRECTORY)
+                file(GLOB _ovt_cuda_deps
+                    "${_ovt_cuda_dll_dir}/cublas*.dll"
+                    "${_ovt_cuda_dll_dir}/cudart64_*.dll"
+                    "${_ovt_cuda_dll_dir}/cudnn*.dll"
+                    "${_ovt_cuda_dll_dir}/cufft*.dll"
+                    "${_ovt_cuda_dll_dir}/cufftw*.dll"
+                    "${_ovt_cuda_dll_dir}/nvblas*.dll"
+                    "${_ovt_cuda_dll_dir}/nvJitLink_*.dll"
+                    "${_ovt_cuda_dll_dir}/nvrtc*.dll")
+                list(SORT _ovt_cuda_deps)
+                list(APPEND _ovt_runtime_dlls ${_ovt_cuda_deps})
+            endif()
             list(REMOVE_DUPLICATES _ovt_runtime_dlls)
             set(OVERTONE_ONNXRUNTIME_RUNTIME_DLLS "${_ovt_runtime_dlls}" CACHE INTERNAL
                 "ONNX Runtime DLLs to copy alongside executables" FORCE)

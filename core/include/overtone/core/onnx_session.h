@@ -135,7 +135,10 @@ class OnnxSession {
   void Open(const std::string& provider) {
     auto opts = Options();
     if (provider == "CUDA") {
-      opts.AppendExecutionProvider_CUDA(OrtCUDAProviderOptions{});
+      OrtCUDAProviderOptions cuda_opts;
+      cuda_opts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
+      cuda_opts.arena_extend_strategy = 1;  // kSameAsRequested
+      opts.AppendExecutionProvider_CUDA(cuda_opts);
     } else if (provider == "DML") {
       opts = DirectMlOptions();
       try {

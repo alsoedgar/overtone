@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:compact": "tsc -p tsconfig.compact.json && vite build --mode compact",
     "typecheck": "tsc --noEmit",
-    "test": "node --test livePitch.test.mjs",
+    "test": "node --test livePitch.test.mjs studio.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

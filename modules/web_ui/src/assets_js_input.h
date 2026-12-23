@@ -350,9 +350,16 @@ async function submitUrlOrSearch(ev){
     if(d.official_url){
       links.unshift({label:'Open Official Link',url:d.official_url});
     }
-    if(d.code==='drm_protected'){
-      const msg=d.message||'This source is DRM-protected and cannot be downloaded directly. Play it in your browser and capture it via Tab Audio.';
-      setNotice(msg,'warn',links,[{label:'Capture Tab Audio',onClick:toggleTabAudio}]);
+    if(d.kind==='spotify_player'){
+      setNotice(d.message,'info',links,[{
+        label:'Choose audio file',onClick:()=>$('fileInput').click()
+      }]);
+      const frame=document.createElement('iframe');
+      frame.src=d.official_url.replace('.com/','.com/embed/');
+      frame.title='Spotify player';
+      frame.allow='encrypted-media; fullscreen; picture-in-picture';
+      frame.style.cssText='width:100%;height:152px;border:0';
+      $('noticeLinks').appendChild(frame);
     }else if(d.code==='ytdlp_disabled'||d.code==='ytdlp_required'){
       setNotice(d.message||'Direct URL import requires starting Overtone with --allow-ytdlp.','warn',links);
     }else if(!res.ok){

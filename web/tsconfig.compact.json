@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": { "#score": ["./src/compactScore.ts"] }
+  },
+  "exclude": ["src/score.ts"]
+}

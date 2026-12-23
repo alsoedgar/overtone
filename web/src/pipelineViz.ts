@@ -50,7 +50,7 @@ const COLORS = {
   panelTop: '#1c1c20',
   panelBottom: '#17171a',
   panelBorder: '#2d2d32',
-  panelBorderActive: 'rgba(229, 169, 60, 0.34)',
+  panelBorderActive: 'rgba(110, 232, 202, 0.34)',
   hairline: 'rgba(237, 237, 240, 0.08)',
   hairlineSoft: 'rgba(237, 237, 240, 0.045)',
   hairlineStrong: 'rgba(237, 237, 240, 0.16)',
@@ -58,17 +58,17 @@ const COLORS = {
   textSec: '#b0b0b8',
   textMuted: '#888894',
   paper: '#f4eee1',
-  amber: '#e5a93c',
+  amber: '#6ee8ca',
   amberBright: '#f2c66d',
-  amberDim: 'rgba(229, 169, 60, 0.22)',
-  amberSoft: 'rgba(229, 169, 60, 0.11)',
-  cyan: '#82b6e6',
-  copper: '#e08d4f',
-  bronze: '#c9814c',
-  coral: '#d65e53',
-  emerald: '#4cc38a',
+  amberDim: 'rgba(110, 232, 202, 0.22)',
+  amberSoft: 'rgba(110, 232, 202, 0.11)',
+  cyan: '#7fb5ff',
+  copper: '#f7b878',
+  bronze: '#ac94ff',
+  coral: '#f58a9d',
+  emerald: '#7ed0f5',
   noise: '#6c727f',
-  ok: '#4cc38a',
+  ok: '#7ed0f5',
 };
 
 const CANONICAL_STEMS: StemSpec[] = [
@@ -94,8 +94,8 @@ const BAND_ZONES: BandZone[] = [
     shortLabel: 'Vox/Keys',
     minHz: 250,
     maxHz: 1200,
-    tint: 'rgba(229, 169, 60, 0.06)',
-    stroke: 'rgba(229, 169, 60, 0.18)',
+    tint: 'rgba(110, 232, 202, 0.06)',
+    stroke: 'rgba(110, 232, 202, 0.18)',
   },
   {
     label: 'Guitar',
@@ -658,8 +658,8 @@ export class PipelineVisualizer {
         h * 0.08,
         Math.max(w * 0.65, 320),
       );
-      glow.addColorStop(0, 'rgba(229, 169, 60, 0.055)');
-      glow.addColorStop(1, 'rgba(229, 169, 60, 0)');
+      glow.addColorStop(0, 'rgba(110, 232, 202, 0.055)');
+      glow.addColorStop(1, 'rgba(110, 232, 202, 0)');
       ctx.fillStyle = glow;
       ctx.fillRect(0, 0, w, h);
     }
@@ -709,7 +709,7 @@ export class PipelineVisualizer {
     ctx.fillStyle = '#18181b';
     ctx.fill();
     ctx.strokeStyle = this.state.isPlaying
-      ? 'rgba(229, 169, 60, 0.24)'
+      ? 'rgba(110, 232, 202, 0.24)'
       : COLORS.panelBorder;
     ctx.lineWidth = 1;
     ctx.stroke();
@@ -776,11 +776,11 @@ export class PipelineVisualizer {
       chipX -= chip.w;
       roundRectPath(ctx, chipX, chipY, chip.w, chipH, 4);
       ctx.fillStyle = chip.accent
-        ? 'rgba(229, 169, 60, 0.14)'
+        ? 'rgba(110, 232, 202, 0.14)'
         : 'rgba(237, 237, 240, 0.045)';
       ctx.fill();
       ctx.strokeStyle = chip.accent
-        ? 'rgba(229, 169, 60, 0.42)'
+        ? 'rgba(110, 232, 202, 0.42)'
         : 'rgba(237, 237, 240, 0.11)';
       ctx.lineWidth = 1;
       ctx.stroke();
@@ -835,16 +835,16 @@ export class PipelineVisualizer {
       roundRectPath(ctx, sx, pillY, pw, pillH, 5);
       ctx.fillStyle =
         pulse > 0.05
-          ? `rgba(229, 169, 60, ${(0.08 + pulse * 0.12).toFixed(3)})`
+          ? `rgba(110, 232, 202, ${(0.08 + pulse * 0.12).toFixed(3)})`
           : ready
             ? 'rgba(237, 237, 240, 0.05)'
             : 'rgba(237, 237, 240, 0.025)';
       ctx.fill();
       ctx.strokeStyle =
         pulse > 0.05
-          ? `rgba(229, 169, 60, ${(0.34 + pulse * 0.48).toFixed(3)})`
+          ? `rgba(110, 232, 202, ${(0.34 + pulse * 0.48).toFixed(3)})`
           : ready
-            ? 'rgba(229, 169, 60, 0.24)'
+            ? 'rgba(110, 232, 202, 0.24)'
             : 'rgba(237, 237, 240, 0.1)';
       ctx.lineWidth = 1;
       ctx.stroke();
@@ -886,7 +886,7 @@ export class PipelineVisualizer {
         const ay = pillY + pillH / 2;
 
         ctx.strokeStyle = this.state.isPlaying
-          ? 'rgba(229, 169, 60, 0.35)'
+          ? 'rgba(110, 232, 202, 0.35)'
           : 'rgba(237, 237, 240, 0.16)';
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -909,8 +909,8 @@ export class PipelineVisualizer {
           const px = ax0 + (ax1 - ax0) * p;
           const grad = ctx.createRadialGradient(px, ay, 0, px, ay, 4.5);
           grad.addColorStop(0, 'rgba(244, 238, 225, 0.95)');
-          grad.addColorStop(0.45, 'rgba(229, 169, 60, 0.8)');
-          grad.addColorStop(1, 'rgba(229, 169, 60, 0)');
+          grad.addColorStop(0.45, 'rgba(110, 232, 202, 0.8)');
+          grad.addColorStop(1, 'rgba(110, 232, 202, 0)');
           ctx.fillStyle = grad;
           ctx.beginPath();
           ctx.arc(px, ay, 4.5, 0, Math.PI * 2);
@@ -939,7 +939,7 @@ export class PipelineVisualizer {
     ctx.fillStyle = grad;
     ctx.fill();
     ctx.strokeStyle = this.state.isPlaying
-      ? 'rgba(229, 169, 60, 0.2)'
+      ? 'rgba(110, 232, 202, 0.2)'
       : COLORS.panelBorder;
     ctx.lineWidth = 1;
     ctx.stroke();
@@ -957,7 +957,7 @@ export class PipelineVisualizer {
     ctx.stroke();
 
     // Small amber corner accent bar.
-    ctx.fillStyle = this.state.isPlaying ? COLORS.amber : 'rgba(229, 169, 60, 0.52)';
+    ctx.fillStyle = this.state.isPlaying ? COLORS.amber : 'rgba(110, 232, 202, 0.52)';
     ctx.fillRect(r.x + padX, r.y + (headerH - 9) / 2, 2.5, 9);
 
     ctx.font = `600 ${compact ? 9.5 : 10}px ${FONT_SANS}`;
@@ -1065,7 +1065,7 @@ export class PipelineVisualizer {
       ctx.lineTo(x, y);
     }
     ctx.closePath();
-    ctx.fillStyle = 'rgba(229, 169, 60, 0.045)';
+    ctx.fillStyle = 'rgba(110, 232, 202, 0.045)';
     ctx.fill();
 
     // Raw unwindowed waveform x[n] (or faint educational reference wave in empty state).
@@ -1092,7 +1092,7 @@ export class PipelineVisualizer {
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
-      ctx.strokeStyle = 'rgba(229, 169, 60, 0.34)';
+      ctx.strokeStyle = 'rgba(110, 232, 202, 0.34)';
       ctx.lineWidth = 4.2;
       ctx.lineJoin = 'round';
       ctx.stroke();
@@ -1127,7 +1127,7 @@ export class PipelineVisualizer {
     // Dashed amber Hann envelope (+w[n] primary, -w[n] mirror).
     ctx.save();
     ctx.setLineDash([4, 3]);
-    ctx.strokeStyle = 'rgba(229, 169, 60, 0.88)';
+    ctx.strokeStyle = 'rgba(110, 232, 202, 0.88)';
     ctx.lineWidth = 1.3;
     ctx.beginPath();
     for (let i = 0; i < n; i++) {
@@ -1138,7 +1138,7 @@ export class PipelineVisualizer {
     }
     ctx.stroke();
 
-    ctx.strokeStyle = 'rgba(229, 169, 60, 0.48)';
+    ctx.strokeStyle = 'rgba(110, 232, 202, 0.48)';
     ctx.lineWidth = 1.05;
     ctx.beginPath();
     for (let i = 0; i < n; i++) {
@@ -1202,7 +1202,7 @@ export class PipelineVisualizer {
       }
       if (pw >= 330) {
         ctx.textAlign = 'right';
-        ctx.fillStyle = 'rgba(229, 169, 60, 0.72)';
+        ctx.fillStyle = 'rgba(110, 232, 202, 0.72)';
         ctx.fillText('Edges tapered → less leakage', x0 + pw, ly + 0.5);
       }
     }
@@ -1296,7 +1296,7 @@ export class PipelineVisualizer {
     if (hasData && this.hasSpectrum) {
       const barGrad = ctx.createLinearGradient(0, plotY, 0, plotY + plotH);
       barGrad.addColorStop(0, 'rgba(244, 238, 225, 0.92)');
-      barGrad.addColorStop(0.28, 'rgba(229, 169, 60, 0.88)');
+      barGrad.addColorStop(0.28, 'rgba(110, 232, 202, 0.88)');
       barGrad.addColorStop(0.75, 'rgba(201, 129, 76, 0.62)');
       barGrad.addColorStop(1, 'rgba(201, 129, 76, 0.22)');
 
@@ -1368,8 +1368,8 @@ export class PipelineVisualizer {
         // Glowing bead at peak.
         const g = ctx.createRadialGradient(px, py, 0, px, py, 7);
         g.addColorStop(0, 'rgba(244, 238, 225, 0.95)');
-        g.addColorStop(0.45, 'rgba(229, 169, 60, 0.7)');
-        g.addColorStop(1, 'rgba(229, 169, 60, 0)');
+        g.addColorStop(0.45, 'rgba(110, 232, 202, 0.7)');
+        g.addColorStop(1, 'rgba(110, 232, 202, 0)');
         ctx.fillStyle = g;
         ctx.beginPath();
         ctx.arc(px, py, 7, 0, Math.PI * 2);
@@ -1384,7 +1384,7 @@ export class PipelineVisualizer {
           roundRectPath(ctx, tagX, tagY, tw, th, 3.5);
           ctx.fillStyle = 'rgba(20, 20, 22, 0.9)';
           ctx.fill();
-          ctx.strokeStyle = 'rgba(229, 169, 60, 0.65)';
+          ctx.strokeStyle = 'rgba(110, 232, 202, 0.65)';
           ctx.lineWidth = 1;
           ctx.stroke();
           ctx.fillStyle = COLORS.paper;
@@ -1854,7 +1854,7 @@ export class PipelineVisualizer {
       const glow = ctx.createRadialGradient(playheadX, e.y, 0, playheadX, e.y, 5.5);
       glow.addColorStop(0, COLORS.paper);
       glow.addColorStop(0.5, e.color);
-      glow.addColorStop(1, 'rgba(229, 169, 60, 0)');
+      glow.addColorStop(1, 'rgba(110, 232, 202, 0)');
       ctx.fillStyle = glow;
       ctx.beginPath();
       ctx.arc(playheadX, e.y, 5.5, 0, Math.PI * 2);
@@ -1892,7 +1892,7 @@ export class PipelineVisualizer {
     roundRectPath(ctx, cx, cy, cardW, cardH, 8);
     ctx.fillStyle = 'rgba(24, 24, 28, 0.94)';
     ctx.fill();
-    ctx.strokeStyle = 'rgba(229, 169, 60, 0.36)';
+    ctx.strokeStyle = 'rgba(110, 232, 202, 0.36)';
     ctx.lineWidth = 1;
     ctx.stroke();
 

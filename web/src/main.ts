@@ -1,7 +1,11 @@
 import './styles.css';
+import './cozy.css';
+import { greet, setupHome } from './home';
+import { renderScoreView } from '#score';
 import {
   apiFetch,
-  buildYouTubeSearchUrl,
+  spotifyEmbedUrl,
+  spotifyShareUrl,
   clamp,
   formatTime,
   midiName,
@@ -11,6 +15,7 @@ import {
 import {
   LiveCaptionEngine,
   alignLinesToPhrases,
+  captionAt,
   formatLrc,
   formatPlainLyrics,
   parseLrc,
@@ -26,15 +31,14 @@ import {
 import { FallingTileVisualizer, type RollMode } from './pianoRoll';
 import { PipelineVisualizer } from './pipelineViz';
 import {
-  renderVexScore,
   resolveNoteBends,
   secToTick,
   summarizeBend,
   tickToSec,
   type RenderedScoreMetrics,
-} from './score';
+} from './scoreTiming';
 import { ScoreSynthEngine, type PlaybackSourceMode } from './synth';
-import { StudioVisualizer } from './viz';
+import { StudioVisualizer, TrackWaveform } from './viz';
 import type {
   AnalysisSnapshot,
   DominantFreq,
@@ -56,13 +60,13 @@ import type {
 } from './types';
 
 const ALL_STEM_NAMES = ['vocals', 'guitar', 'piano', 'bass', 'drums', 'other'] as const;
-const STEM_COLORS: Record<string, string> = {
-  vocals: '#e5a93c',
-  guitar: '#e08d4f',
-  piano: '#82b6e6',
-  bass: '#c9814c',
-  drums: '#d65e53',
-  other: '#4cc38a',
+const STEM_ICONS = {
+  vocals: 'M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0ZM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8',
+  guitar: 'M12 9l7-7 3 3-7 7c1 4-3 4-4 7-3 7-13-3-7-7 3-1 4-5 8-3Zm-3 5 1 1m2-3 7-7',
+  piano: 'M3 5h18v14H3ZM9 5v14m6-14v14M8 5v8h2V5m4 0v8h2V5',
+  bass: 'M7 16V6l13-3v12M7 9l13-3M7 16a3 2.6 0 1 1-6 0 3 2.6 0 0 1 6 0Zm13-1a3 2.6 0 1 1-6 0 3 2.6 0 0 1 6 0Z',
+  drums: 'M3 10q9-4 18 0v9q-9 4-18 0Zm0 0q9 4 18 0M5 3l6 6m8-7-5 7M4 12l4 8 4-7 4 7 4-8',
+  other: 'M12 3Q13 11 21 12 13 13 12 21 11 13 3 12 11 11 12 3ZM19 2v5m-2-2.5h4',
 };
 const PROVIDER_LABELS: Record<string, string> = {
   youtube: 'YouTube',
@@ -158,6 +162,15 @@ const state = {
   lyricLines: [] as LyricLine[],
   vocalPhrases: [] as VocalPhrase[],
   activeLyricIdx: -1,
+  nextLyricIdx: -1,
+  captionsVisible: true,
+  captionJob: 0,
+  captionEngineAvailable: false,
+  captionEnglishOnly: false,
+  transcribingTrack: false,
+  useBrowserDecoder: false,
+  spotifyUrl: '',
+  view: 'home',
   lyricRowEls: [] as HTMLButtonElement[],
   liveCaptionsOn: false,
   lyricsEditorOpen: false,
@@ -217,6 +230,7 @@ const oscCanvas = el<HTMLCanvasElement>('waveform');
 const pianoRollCanvas = el<HTMLCanvasElement>('pianoRollCanvas');
 const pipelineVizCanvas = el<HTMLCanvasElement>('pipelineVizCanvas');
 const visualizer = new StudioVisualizer(wfCanvas, oscCanvas);
+const trackWave = new TrackWaveform(el<HTMLCanvasElement>('trackWave'));
 const pipelineViz = new PipelineVisualizer(pipelineVizCanvas);
 
 function playPreviewNote(midi: number): void {
@@ -295,6 +309,7 @@ function makeSvgIcon(pathData: string, viewBox: string, fillMode: 'fill' | 'stro
 }
 
 function setPlayButtonState(playing: boolean): void {
+  document.body.classList.toggle('playing', playing);
   const btn = el<HTMLButtonElement>('btnPlay');
   while (btn.firstChild) btn.removeChild(btn.firstChild);
   const icon = playing
@@ -311,6 +326,8 @@ function clearEl(node: HTMLElement): void {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
+let noticeTimer = 0;
+
 function setNotice(
   text: string,
   tone: 'info' | 'ok' | 'warn' | 'err' = 'info',
@@ -318,6 +335,10 @@ function setNotice(
   extraAction?: { label: string; onClick: () => void },
 ): void {
   const box = el('statusNotice');
+  window.clearTimeout(noticeTimer);
+  if (tone === 'ok' && !links?.length && !extraAction) {
+    noticeTimer = window.setTimeout(() => box.classList.add('hidden'), 5000);
+  }
   box.className = `notice ${tone}`;
   el('noticeText').textContent = text;
   const actions = el('noticeActions');
@@ -350,104 +371,94 @@ function clearSourceCard(): void {
   card.classList.add('hidden');
 }
 
+async function linkSpotify(url: string, rev: number): Promise<void> {
+  try {
+    const res = await apiFetch('/api/tracks/spotify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, session_rev: rev }),
+    });
+    if (rev !== state.sessionRev) return;
+    if (!res.ok) {
+      setNotice(res.error || 'Could not link Spotify. Restart the updated server.', 'warn');
+      return;
+    }
+    state.spotifyUrl = url;
+    el('openReference').classList.toggle('hidden', !url);
+    clearSourceCard();
+    setDrawer('');
+    setNotice(url ? 'Spotify player linked to this track.' : 'Spotify link removed.', 'ok');
+  } catch {
+    setNotice('The studio could not save the Spotify link.', 'warn');
+  }
+}
+
 function renderSpotifyCard(d: ImportUrlResponse): void {
+  const link = d.official_url;
+  const src = spotifyEmbedUrl(link);
+  if (!src || !link) {
+    setNotice('Use a Spotify track, episode, album or playlist link.', 'warn');
+    return;
+  }
+  audioEl.pause();
+  synthEngine.stop();
+  recPreviewAudio.pause();
+  stopRollPlay();
+  stopEdited();
+  setPlayButtonState(false);
   const card = el('sourceCard');
   clearEl(card);
-
-  const thumbUrl = safeExternalHref(d.thumbnail_url);
-  if (thumbUrl) {
-    const img = document.createElement('img');
-    img.className = 'source-art';
-    img.src = thumbUrl;
-    img.width = 56;
-    img.height = 56;
-    img.alt = d.title ? `Cover art for ${d.title}` : 'Track cover art';
-    img.loading = 'lazy';
-    img.addEventListener('error', () => {
-      img.remove();
-    });
-    card.appendChild(img);
-  }
-
-  const meta = document.createElement('div');
-  meta.className = 'source-meta';
-
-  const titleRow = document.createElement('div');
-  titleRow.className = 'source-title-row';
-
-  const providerTag = document.createElement('span');
-  providerTag.className = 'source-provider-tag';
-  providerTag.textContent = 'Spotify';
-
-  const titleEl = document.createElement('span');
-  titleEl.className = 'source-title';
-  titleEl.textContent = d.title?.trim() || 'Spotify Track';
-
-  titleRow.append(providerTag, titleEl);
-
-  if (d.artist?.trim()) {
-    const artistEl = document.createElement('span');
-    artistEl.className = 'source-artist';
-    artistEl.textContent = d.artist.trim();
-    titleRow.appendChild(artistEl);
-  }
-
-  const desc = document.createElement('p');
-  desc.className = 'source-desc';
-  desc.textContent =
-    d.message?.trim() ||
-    'Spotify streams are DRM-protected and cannot be downloaded directly. Play the track in a browser tab and use Capture Tab Audio for live analysis, or load a local audio file you own.';
-
-  meta.append(titleRow, desc);
-  card.appendChild(meta);
-
+  const player = document.createElement('iframe');
+  player.src = src;
+  player.title = d.title ? 'Spotify · ' + d.title : 'Spotify player';
+  player.allow = 'autoplay; encrypted-media; fullscreen; picture-in-picture';
+  player.allowFullscreen = true;
+  player.classList.toggle('collection', /\/(album|playlist)\//.test(src));
+  player.referrerPolicy = 'strict-origin-when-cross-origin';
+  const body = document.createElement('div');
+  const heading = document.createElement('h2');
+  heading.textContent = d.title || 'Spotify player';
+  const help = document.createElement('p');
+  help.textContent = 'Listen here or open Spotify. For notes, stems and captions, choose a matching audio file you own.';
   const actions = document.createElement('div');
   actions.className = 'source-actions';
-
-  const captureBtn = document.createElement('button');
-  captureBtn.type = 'button';
-  captureBtn.className = 'btn-primary';
-  captureBtn.textContent = 'Capture Tab Audio';
-  captureBtn.addEventListener('click', () => {
-    void startLive('tab');
-  });
-  actions.appendChild(captureBtn);
-
-  const ytSearchRaw =
-    d.youtube_search_url ||
-    (d.title || d.artist ? buildYouTubeSearchUrl(`${d.artist ?? ''} ${d.title ?? ''}`.trim()) : undefined);
-  const ytHref = safeExternalHref(ytSearchRaw);
-  if (ytHref) {
-    const ytLink = document.createElement('a');
-    ytLink.className = 'btn-link';
-    ytLink.href = ytHref;
-    ytLink.target = '_blank';
-    ytLink.rel = 'noopener noreferrer';
-    ytLink.textContent = 'Find on YouTube';
-    actions.appendChild(ytLink);
-  }
-
-  const spotifyHref = safeExternalHref(d.official_url);
-  if (spotifyHref) {
-    const spLink = document.createElement('a');
-    spLink.className = 'btn-link';
-    spLink.href = spotifyHref;
-    spLink.target = '_blank';
-    spLink.rel = 'noopener noreferrer';
-    spLink.textContent = 'Open in Spotify';
-    actions.appendChild(spLink);
-  }
-
-  const dismissBtn = document.createElement('button');
-  dismissBtn.type = 'button';
-  dismissBtn.className = 'btn-ghost';
-  dismissBtn.setAttribute('aria-label', 'Dismiss source card');
-  dismissBtn.textContent = 'Dismiss';
-  dismissBtn.addEventListener('click', clearSourceCard);
-  actions.appendChild(dismissBtn);
-
-  card.appendChild(actions);
+  const choose = document.createElement('button');
+  choose.type = 'button';
+  choose.className = 'btn-primary';
+  choose.textContent = 'Analyze my file';
+  choose.onclick = () => {
+    const picker = document.createElement('input');
+    picker.type = 'file';
+    picker.accept = el<HTMLInputElement>('fileInput').accept;
+    picker.onchange = () => {
+      const file = picker.files?.[0];
+      if (file) void uploadBlob(file, file.name, link);
+    };
+    picker.click();
+  };
+  const pair = document.createElement('button');
+  pair.type = 'button';
+  const attached = state.spotifyUrl === link;
+  pair.textContent = attached ? 'Unlink' : 'Link to current track';
+  pair.hidden = !state.durationSec;
+  const rev = state.sessionRev;
+  pair.onclick = () => void linkSpotify(attached ? '' : link, rev);
+  const open = document.createElement('a');
+  open.className = 'btn-link';
+  open.href = link;
+  open.target = '_blank';
+  open.rel = 'noopener noreferrer';
+  open.textContent = 'Open in Spotify ↗';
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'btn-ghost';
+  dismiss.textContent = 'Close';
+  dismiss.onclick = clearSourceCard;
+  actions.append(choose, pair, open, dismiss);
+  body.append(heading, help, actions);
+  card.append(player, body);
   card.classList.remove('hidden');
+  card.scrollIntoView({ block: 'nearest' });
 }
 
 function updateOnnxOption(
@@ -511,7 +522,7 @@ function updateToolStatus(st?: ServerStatus): void {
       st.ffmpeg_available ? 'is-ok' : 'is-warn',
       st.ffmpeg_available
         ? `ffmpeg available${ffAuto} for MP3/FLAC/OGG/M4A/WebM decoding`
-        : 'ffmpeg not found; only WAV decoding is active',
+        : 'No ffmpeg. Using native WAV and browser-supported formats.',
     );
   } else {
     apply(ffEl, 'is-off', 'ffmpeg availability not reported');
@@ -741,7 +752,7 @@ function updatePipelineViz(
   isPlayingOverride?: boolean,
   liveWaveform?: Float32Array | number[] | null,
 ): void {
-  if (state.pipelineVizCollapsed) return;
+  if (state.pipelineVizCollapsed || state.view !== 'pipeline') return;
   const info = state.pipelineInfo;
   pipelineViz.update({
     snapshot: state.lastSnapshot,
@@ -827,6 +838,8 @@ function renderTrackLibrary(): void {
 
     mainBtn.append(titleSpan, durSpan);
     mainBtn.addEventListener('click', () => {
+      setDrawer('');
+      if (state.view === 'home') showView('analysis');
       if (t.id !== state.activeTrackId) void selectTrack(t.id);
     });
 
@@ -849,92 +862,30 @@ function renderTrackLibrary(): void {
 }
 
 function renderNowPlayingCard(): void {
-  const card = el('nowPlayingCard');
-  clearEl(card);
-
   const meta = state.activeMeta;
-  const thumbUrl = safeExternalHref(meta.thumbnailUrl);
-  const sourceHref = safeExternalHref(meta.sourceUrl);
-  const artist = meta.artist.trim();
-  const hasRichMeta = Boolean(thumbUrl || artist || sourceHref);
-  if (!hasRichMeta || !(state.durationSec > 0 || meta.title)) {
-    card.classList.add('hidden');
-    return;
+  const card = el('nowPlayingCard');
+  const art = el('trackArt');
+  const thumb = safeExternalHref(meta.thumbnailUrl);
+  clearEl(art);
+  if (thumb) {
+    const image = document.createElement('img');
+    image.src = thumb;
+    image.alt = '';
+    image.onerror = () => image.remove();
+    art.append(image);
   }
-
-  if (thumbUrl) {
-    const img = document.createElement('img');
-    img.className = 'np-art';
-    img.src = thumbUrl;
-    img.width = 60;
-    img.height = 60;
-    img.alt = meta.title ? `Cover art for ${meta.title}` : 'Track cover art';
-    img.loading = 'lazy';
-    img.addEventListener('error', () => {
-      img.remove();
-    });
-    card.appendChild(img);
-  }
-
-  const body = document.createElement('div');
-  body.className = 'np-body';
-
-  const titleRow = document.createElement('div');
-  titleRow.className = 'np-title-row';
-
-  const titleEl = document.createElement('span');
-  titleEl.className = 'np-title';
-  titleEl.textContent = meta.title || el('trackTitle').textContent || 'Loaded Track';
-  titleRow.appendChild(titleEl);
-
-  const providerLabel = formatProviderBadge(meta.provider);
-  if (providerLabel) {
-    const badge = document.createElement('span');
-    badge.className = 'np-provider mono';
-    badge.textContent = providerLabel;
-    titleRow.appendChild(badge);
-  }
-
-  const subRow = document.createElement('div');
-  subRow.className = 'np-sub-row';
-
-  if (artist) {
-    const artistEl = document.createElement('span');
-    artistEl.className = 'np-artist';
-    artistEl.textContent = artist;
-    subRow.appendChild(artistEl);
-  }
-
-  const stats: string[] = [];
-  if (state.durationSec > 0) stats.push(formatTime(state.durationSec));
-  if (state.bpm > 0) stats.push(`${state.bpm.toFixed(1)} BPM`);
-  const keyText = meta.key.trim() || state.score?.key?.name?.trim() || '';
-  if (keyText && keyText !== '--') stats.push(`Key ${keyText}`);
-
-  if (stats.length) {
-    const statEl = document.createElement('span');
-    statEl.className = 'np-stat mono';
-    statEl.textContent = stats.join(' · ');
-    subRow.appendChild(statEl);
-  }
-
-  body.append(titleRow, subRow);
-  card.appendChild(body);
-
-  if (sourceHref) {
-    const actions = document.createElement('div');
-    actions.className = 'np-actions';
+  const provider = meta.provider === 'upload' ? 'Local file' : formatProviderBadge(meta.provider);
+  card.textContent = meta.artist || provider || (meta.title === 'Demo C Major' ? 'Demo track' : 'Local audio');
+  const href = safeExternalHref(meta.sourceUrl);
+  if (href) {
     const link = document.createElement('a');
-    link.className = 'btn-link';
-    link.href = sourceHref;
+    link.href = href;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
-    link.textContent = 'Open Source';
-    actions.appendChild(link);
-    card.appendChild(actions);
+    link.textContent = ' ↗';
+    link.setAttribute('aria-label', 'Open source');
+    card.append(link);
   }
-
-  card.classList.remove('hidden');
 }
 
 async function fetchTracks(): Promise<void> {
@@ -1110,6 +1061,8 @@ function renderLyricsList(): void {
   clearEl(host);
   state.lyricRowEls = [];
   state.activeLyricIdx = -1;
+  state.nextLyricIdx = -1;
+  el('ccToggle').setAttribute('aria-pressed', String(state.captionsVisible && !!state.lyricLines.length));
 
   if (!state.lyricLines.length) {
     updateSyncedLyricBar(-1);
@@ -1117,7 +1070,7 @@ function renderLyricsList(): void {
     empty.className = 'lyrics-empty';
     if (state.vocalPhrases.length > 0) {
       const n = state.vocalPhrases.length;
-      empty.textContent = `${n} vocal phrase${n === 1 ? '' : 's'} detected — start Live Captions or paste lyrics to auto-align.`;
+      empty.textContent = `${n} vocal phrase${n === 1 ? '' : 's'} detected — transcribe this track or paste lyrics to align them.`;
       host.appendChild(empty);
 
       const pills = document.createElement('div');
@@ -1134,7 +1087,7 @@ function renderLyricsList(): void {
       host.appendChild(pills);
     } else {
       empty.textContent =
-        'No lyrics yet. Start Live Captions, stamp a line, import an .lrc file, or paste lyrics to align.';
+        'Transcribe a recording, import an LRC or text file, or add a line at the playhead.';
       host.appendChild(empty);
     }
     return;
@@ -1160,69 +1113,117 @@ function renderLyricsList(): void {
     state.lyricRowEls.push(btn);
   });
 
-  updateActiveLyric(audioEl.currentTime || 0);
+  updateActiveLyric(getCurrentPlaybackSec());
 }
 
 function updateSyncedLyricBar(found: number): void {
-  const bar = el('syncedLyricBar');
-  const curEl = el('syncedLyricCurrent');
-  const nextEl = el('syncedLyricNext');
-  if (!state.lyricLines.length) {
-    bar.classList.add('hidden');
-    curEl.textContent = '';
-    nextEl.textContent = '';
-    return;
-  }
-  bar.classList.remove('hidden');
-  if (found >= 0 && state.lyricLines[found]) {
-    curEl.textContent = state.lyricLines[found].text;
-    curEl.classList.remove('is-intro');
-    nextEl.textContent = state.lyricLines[found + 1]?.text ?? '';
-  } else {
-    curEl.textContent = '♪';
-    curEl.classList.add('is-intro');
-    nextEl.textContent = state.lyricLines[0]?.text ?? '';
-  }
+  const current = state.lyricLines[found]?.text ?? '';
+  const next = state.lyricLines[state.nextLyricIdx]?.text ?? '';
+  const visible = state.captionsVisible && !!state.lyricLines.length;
+  el('syncedLyricBar').classList.toggle('hidden', !visible);
+  el('syncedLyricCurrent').textContent = current || '♪';
+  el('syncedLyricNext').textContent = next;
+  el('syncedLyricBar').setAttribute('aria-label', current || 'Open captions');
 }
 
 function updateActiveLyric(sec: number): void {
-  if (!state.lyricLines.length) {
-    state.activeLyricIdx = -1;
-    updateSyncedLyricBar(-1);
+  const { current, next } = captionAt(state.lyricLines, sec);
+  if (current === state.activeLyricIdx && next === state.nextLyricIdx) return;
+  state.lyricRowEls[state.activeLyricIdx]?.classList.remove('is-active');
+  state.activeLyricIdx = current;
+  state.nextLyricIdx = next;
+  updateSyncedLyricBar(current);
+  const row = state.lyricRowEls[current];
+  if (!row) return;
+  row.classList.add('is-active');
+  if (state.view === 'captions') {
+    const list = el('lyricsList');
+    list.scrollTop = row.offsetTop - (list.clientHeight - row.offsetHeight) / 2;
+  }
+}
+
+function refreshCaptionControls(): void {
+  const btn = el<HTMLButtonElement>('captionTrack');
+  const lang = el<HTMLSelectElement>('selCapLang');
+  const needsModel = state.captionEnglishOnly && !lang.value.startsWith('en-');
+  btn.disabled = !state.durationSec || !state.captionEngineAvailable ||
+    state.liveCaptionsOn || state.transcribingTrack || needsModel;
+  btn.textContent = state.transcribingTrack ? 'Transcribing…' : 'Transcribe track';
+  lang.disabled = state.transcribingTrack;
+  el<HTMLSelectElement>('captionStem').disabled = state.transcribingTrack;
+  el<HTMLButtonElement>('btnLiveCaptions').disabled = state.transcribingTrack;
+  let help = 'Whisper runs locally. Review sung words and timing before exporting.';
+  if (!state.captionEngineAvailable) {
+    help = 'Local Whisper is unavailable. See the README for setup, or import timed lyrics.';
+  } else if (needsModel) {
+    help = 'This model supports English only. Set up the multilingual model in the README or import timed lyrics.';
+  } else if (!state.durationSec) {
+    help = 'Load a track or analyze a recording first.';
+  }
+  el('captionHelp').textContent = help;
+}
+
+async function transcribeTrack(): Promise<void> {
+  if (state.lyricsEditorOpen) {
+    setNotice('Save your edits or close the editor before transcribing.', 'warn');
     return;
   }
-  let found = -1;
-  for (let i = 0; i < state.lyricLines.length; i++) {
-    const cur = state.lyricLines[i];
-    const next = i + 1 < state.lyricLines.length ? state.lyricLines[i + 1] : null;
-    const endBound = next
-      ? next.time_sec
-      : typeof cur.end_sec === 'number' && cur.end_sec > cur.time_sec
-        ? cur.end_sec
-        : Number.POSITIVE_INFINITY;
-    if (sec >= cur.time_sec && sec < endBound) {
-      found = i;
-      break;
+  const rev = state.sessionRev;
+  const job = ++state.captionJob;
+  const original = state.lyricLines;
+  state.transcribingTrack = true;
+  refreshCaptionControls();
+  setCapStatus('Transcribing', 'ok');
+  try {
+    const res = await apiFetch<Pick<LyricsResponse, 'session_rev' | 'lines'>>('/api/captions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_rev: rev,
+        language: el<HTMLSelectElement>('selCapLang').value.split('-')[0],
+        stem: el<HTMLSelectElement>('captionStem').value,
+      }),
+    });
+    if (job !== state.captionJob || rev !== state.sessionRev) return;
+    if (!res.ok || res.data?.session_rev !== rev) {
+      setCapStatus('Unavailable', 'warn');
+      setNotice(res.error || 'Could not transcribe this recording.', 'warn');
+      return;
     }
-  }
-  if (found === state.activeLyricIdx) return;
-  if (state.activeLyricIdx >= 0 && state.lyricRowEls[state.activeLyricIdx]) {
-    state.lyricRowEls[state.activeLyricIdx].classList.remove('is-active');
-  }
-  state.activeLyricIdx = found;
-  updateSyncedLyricBar(found);
-  if (found >= 0 && state.lyricRowEls[found]) {
-    const activeRow = state.lyricRowEls[found];
-    activeRow.classList.add('is-active');
-    if (!audioEl.paused) {
-      const list = el('lyricsList');
-      const targetTop = activeRow.offsetTop - list.clientHeight / 2 + activeRow.offsetHeight / 2;
-      list.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+    const lines = res.data.lines;
+    if (!lines.length) {
+      setCapStatus('No speech detected', 'warn');
+      setNotice('No words detected. Try another stem or import timed lyrics.', 'info');
+      return;
+    }
+    if (state.lyricsEditorOpen || state.lyricLines !== original) {
+      setCapStatus('Edits kept', 'warn');
+      setNotice('Captions changed during transcription. Your edits were kept.', 'info');
+      return;
+    }
+    if (original.length && !window.confirm('Replace the existing captions with this transcription?')) {
+      setCapStatus('Original kept');
+      return;
+    }
+    state.captionsVisible = true;
+    if (await saveLyrics(lines, 'Transcribed')) {
+      setNotice('Captions ready. Play or select a line to follow along.', 'ok');
+    }
+  } catch {
+    if (job === state.captionJob) {
+      setCapStatus('Error', 'err');
+      setNotice('Connection lost during transcription.', 'err');
+    }
+  } finally {
+    if (job === state.captionJob) {
+      state.transcribingTrack = false;
+      refreshCaptionControls();
     }
   }
 }
 
 function getCaptionTimestampSec(): number {
+  if (state.rollPlaying || state.editedPlaying) return getCurrentPlaybackSec();
   if (!audioEl.paused || (audioEl.currentTime > 0 && !state.liveCtx && !state.recActive)) {
     return audioEl.currentTime || 0;
   }
@@ -1263,7 +1264,7 @@ function applyLyricsPayload(data: LyricsResponse | null | undefined): void {
 
 async function fetchLyrics(): Promise<void> {
   const res = await apiFetch<LyricsResponse>('/api/lyrics');
-  if (res.ok && res.data) {
+  if (res.ok && res.data && res.data.session_rev === state.sessionRev) {
     applyLyricsPayload(res.data);
   }
 }
@@ -1280,11 +1281,13 @@ async function saveLyrics(lines: LyricLine[], statusLabel?: string): Promise<boo
     }))
     .sort((a, b) => a.time_sec - b.time_sec);
 
+  const rev = state.sessionRev;
   const res = await apiFetch<LyricsResponse>('/api/lyrics', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ lines: payload }),
+    body: JSON.stringify({ lines: payload, session_rev: rev }),
   });
+  if (rev !== state.sessionRev) return false;
   if (!res.ok || !res.data) {
     setCapStatus('Save failed', 'err');
     setNotice(res.error || `Could not save lyrics (HTTP ${res.status}).`, 'warn');
@@ -1367,7 +1370,7 @@ function stopLiveCaptions(): void {
   const btn = el<HTMLButtonElement>('btnLiveCaptions');
   btn.classList.remove('is-active');
   btn.setAttribute('aria-pressed', 'false');
-  btn.textContent = 'Live Captions';
+  btn.textContent = 'Caption mic';
   const interim = el('capInterim');
   interim.textContent = '';
   interim.classList.add('hidden');
@@ -1414,10 +1417,11 @@ function toggleLiveCaptions(): void {
     },
     onStateChange: (running) => {
       state.liveCaptionsOn = running;
+      refreshCaptionControls();
       const btn = el<HTMLButtonElement>('btnLiveCaptions');
       btn.classList.toggle('is-active', running);
       btn.setAttribute('aria-pressed', running ? 'true' : 'false');
-      btn.textContent = running ? 'Stop Captions' : 'Live Captions';
+      btn.textContent = running ? 'Stop mic captions' : 'Caption mic';
       if (running) {
         setCapStatus('Listening', 'ok');
       } else {
@@ -1446,6 +1450,7 @@ function cloneTabs(arr: TabNote[]): TabNote[] {
 }
 
 function buildStemList(): void {
+  el('fullMix').setAttribute('aria-pressed', String(state.stem === 'mix'));
   const host = el('stemsList');
   clearEl(host);
   const shown = ALL_STEM_NAMES.filter((s) => state.availableStems.includes(s));
@@ -1463,6 +1468,7 @@ function buildStemList(): void {
     const label = document.createElement('span');
     label.className = 'stem-name';
     label.textContent = name[0].toUpperCase() + name.slice(1);
+    label.prepend(makeSvgIcon(STEM_ICONS[name], '0 0 24 24', 'stroke'));
     const val = document.createElement('span');
     val.className = 'stem-val mono';
     val.id = `stPct-${name}`;
@@ -1475,7 +1481,7 @@ function buildStemList(): void {
     const fill = document.createElement('div');
     fill.className = 'meter-fill';
     fill.id = `stFill-${name}`;
-    fill.style.background = STEM_COLORS[name];
+    fill.style.background = 'var(--stem-' + name + ')';
     const peak = document.createElement('div');
     peak.className = 'meter-peak';
     peak.id = `stPeak-${name}`;
@@ -1507,13 +1513,17 @@ function clearWaterfall(): void {
   visualizer.clear();
 }
 
-function drawWaterfall(fftDb: number[] | undefined, freqs?: DominantFreq[]): void {
+function drawWaterfall(
+  fftDb: number[] | undefined,
+  freqs?: DominantFreq[],
+  maxHz?: number,
+): void {
   if (!fftDb?.length) return;
   if (!state.wfHasData) {
     state.wfHasData = true;
     el('wfEmpty').classList.add('hidden');
   }
-  visualizer.pushSpectrum(fftDb, freqs);
+  visualizer.pushSpectrum(fftDb, freqs, maxHz);
 }
 
 function drawWaveform(peaks: number[] | undefined): void {
@@ -1616,7 +1626,7 @@ function applySnapshot(s: AnalysisSnapshot): void {
   const db = s.db_fs ?? -96;
   el('lvlDb').textContent = `${db.toFixed(1)} dB`;
   el('lvlBar').style.transform = `scaleX(${clamp((db + 60) / 60, 0, 1).toFixed(3)})`;
-  drawWaterfall(s.spectrum?.fft_db, s.dominant_freqs);
+  drawWaterfall(s.spectrum?.fft_db, s.dominant_freqs, s.spectrum?.max_hz);
   drawWaveform(s.waveform_peaks);
   if (s.decomposition) {
     const d = s.decomposition;
@@ -1625,6 +1635,10 @@ function applySnapshot(s: AnalysisSnapshot): void {
     const hp = Math.round((d.harmonic_ratio || 0) * 100);
     const pp = Math.round((d.percussive_ratio || 0) * 100);
     const np = Math.max(0, 100 - hp - pp);
+    const ratios = [hp, pp, np];
+    document.querySelectorAll('.hpn-legend span').forEach((label, i) => {
+      label.setAttribute('title', ratios[i] + '%');
+    });
     el('hpnH').style.width = `${hp}%`;
     el('hpnP').style.width = `${pp}%`;
     el('hpnN').style.width = `${np}%`;
@@ -1815,6 +1829,7 @@ function updateActiveChord(sec: number): void {
 }
 
 function renderScore(): void {
+  if (state.view !== 'score') return;
   const host = el('vexScore');
   const wrap = el('scoreWrap');
   wrap.classList.toggle('hidden', state.scoreView === 'hidden');
@@ -1822,7 +1837,7 @@ function renderScore(): void {
     el('capoWarn').classList.add('hidden');
     return;
   }
-  state.metrics = renderVexScore(
+  state.metrics = renderScoreView(
     host,
     state.score,
     state.scoreView,
@@ -2049,12 +2064,12 @@ function syncPlaybackLiveTranscription(sec: number, snap?: AnalysisSnapshot): vo
 
 function updatePlayhead(sec: number): void {
   const isPlaying = isAnyPlaybackActive();
-  pianoRoll.setTime(sec, isPlaying);
+  if (state.view === 'keys') pianoRoll.setTime(sec, isPlaying);
   updateActiveChord(sec);
   updateActiveLyric(sec);
   syncPlaybackLiveTranscription(sec);
   updatePipelineViz(sec, isPlaying);
-  if (!state.score || state.scoreView === 'hidden') return;
+  if (state.view !== 'score' || !state.score || state.scoreView === 'hidden') return;
   const tick = secToTick(state.score, sec);
   const m = Math.floor(tick / state.metrics.ticksPerMeasure);
   const localFrac = (tick % state.metrics.ticksPerMeasure) / state.metrics.ticksPerMeasure;
@@ -2162,6 +2177,7 @@ function seekTo(sec: number): void {
 
 function switchStem(stem: string): void {
   state.stem = stem;
+  el('fullMix').setAttribute('aria-pressed', String(stem === 'mix'));
   document.querySelectorAll('#stemSwitcher button').forEach((b) => {
     b.classList.toggle('is-active', (b as HTMLButtonElement).dataset.stem === stem);
   });
@@ -2189,18 +2205,21 @@ function switchStem(stem: string): void {
 async function fetchSnapshot(sec: number): Promise<void> {
   const now = performance.now();
   if (state.snapInFlight || now - state.lastSnapFetch < 80) return;
+  const rev = state.sessionRev;
   state.snapInFlight = true;
   state.lastSnapFetch = now;
   try {
     const res = await apiFetch<AnalysisSnapshot>(`/api/snapshot?t=${Math.max(0, sec).toFixed(3)}`);
-    if (res.ok && res.data) applySnapshot(res.data);
+    if (res.ok && res.data && rev === state.sessionRev) applySnapshot(res.data);
   } finally {
     state.snapInFlight = false;
   }
 }
 
 async function fetchScore(): Promise<void> {
+  const rev = state.sessionRev;
   const res = await apiFetch<ScoreData>('/api/score');
+  if (rev !== state.sessionRev) return;
   if (!res.ok || !res.data) {
     setNotice(res.error || 'Could not load score.', 'warn');
     return;
@@ -2250,9 +2269,34 @@ async function fetchScore(): Promise<void> {
 
 async function applyStatus(st: ServerStatus): Promise<void> {
   const changed = st.session_rev !== state.sessionRev;
+  if (changed) {
+    ++state.captionJob;
+    state.transcribingTrack = false;
+    window.clearTimeout(state.lyricsSaveTimer);
+    state.lyricsDirtySave = false;
+    stopLiveCaptions();
+    setLyricsEditorOpen(false);
+    state.lyricLines = [];
+    state.vocalPhrases = [];
+    renderLyricsList();
+    if (state.sessionRev !== -1) clearSourceCard();
+    trackWave.setPeaks([]);
+    el('scrubFill').style.transform = 'scaleX(0)';
+    el<HTMLInputElement>('scrubber').value = '0';
+    el('timeCur').textContent = formatTime(0);
+  }
+  state.spotifyUrl = st.spotify_url || '';
+  state.captionEngineAvailable = !!st.caption_engine;
+  state.captionEnglishOnly = !!st.caption_english_only;
+  if (typeof st.ffmpeg_available === 'boolean') {
+    state.useBrowserDecoder = !st.ffmpeg_available;
+  }
+  el('openReference').classList.toggle('hidden', !state.spotifyUrl);
   state.sessionRev = st.session_rev;
   state.activeTrackId = st.active_track_id ?? state.activeTrackId;
   state.durationSec = st.duration_sec;
+  document.body.classList.toggle('has-track', st.duration_sec > 0);
+  refreshCaptionControls();
   state.bpm = st.bpm;
   state.sampleRate = st.sample_rate || 44100;
   state.separatorName = st.separator || state.separatorName;
@@ -2270,7 +2314,7 @@ async function applyStatus(st: ServerStatus): Promise<void> {
   };
   renderNowPlayingCard();
   const titleEl = el('trackTitle');
-  titleEl.textContent = st.track_title;
+  titleEl.textContent = st.track_title || 'Choose a track';
   titleEl.title = st.track_title;
   el('timeTot').textContent = formatTime(st.duration_sec);
   el('bpm').textContent = st.bpm.toFixed(1);
@@ -2286,7 +2330,8 @@ async function applyStatus(st: ServerStatus): Promise<void> {
   if (trOpt && !trOpt.disabled) trSel.value = st.transcriber;
   liveTracker.recomputePositions(instSel.value || 'guitar', state.capo);
   renderLiveTranscriptStrip();
-  el('statusFoot').textContent = `${st.sample_rate} Hz · rev ${st.session_rev}`;
+  el('statusFoot').textContent = [(st.sample_rate / 1000) + ' kHz',
+    st.channels === 1 ? 'Mono' : 'Stereo', formatTime(st.duration_sec)].join('  ·  ');
   if (changed) {
     // Purge all prior track/demo playback, visuals, loops, and live logs.
     synthEngine.stop();
@@ -2330,6 +2375,12 @@ async function applyStatus(st: ServerStatus): Promise<void> {
       pianoRoll.setScore(null);
     }
     audioEl.load();
+    state.lastSnapFetch = -Infinity;
+    void apiFetch<{ session_rev: number; peaks: number[] }>('/api/waveform')
+      .then(({ data }) => {
+        if (data?.session_rev === state.sessionRev && data.peaks) trackWave.setPeaks(data.peaks);
+      })
+      .catch(() => trackWave.setPeaks([]));
     await Promise.all([fetchScore(), fetchSnapshot(0), fetchLyrics()]);
     updatePipelineVizMeta();
     updatePipelineViz(0, false);
@@ -2399,6 +2450,7 @@ function updateModeBadge(
   const key = `${mode ?? 'none'}|${muted ? 1 : 0}|${silent ? 1 : 0}|${recording ? 1 : 0}|${state.monitorOn ? 1 : 0}`;
   if (key === state.lastModeBadgeKey) return;
   state.lastModeBadgeKey = key;
+  el('liveInput').classList.toggle('is-active', !!mode);
 
   badge.classList.remove('is-ok', 'is-warn', 'is-rec');
   if (!mode) {
@@ -2872,7 +2924,33 @@ function encodeWavPcm16(chunks: Float32Array[], totalSamples: number, sr: number
   return new Blob([buf], { type: 'audio/wav' });
 }
 
-async function uploadBlob(blob: Blob, filename: string): Promise<void> {
+// Use the browser's codecs for local files when the server lacks ffmpeg.
+// Mono 44.1 kHz PCM keeps even a ten-minute track below the 64 MiB limit.
+async function decodeLocalFile(blob: Blob): Promise<Blob> {
+  const context = new OfflineAudioContext(1, 1, 44100);
+  let audio: AudioBuffer;
+  try {
+    audio = await context.decodeAudioData(await blob.arrayBuffer());
+  } catch {
+    throw new Error('The browser could not decode this file. Try WAV or install ffmpeg.');
+  }
+  if (audio.duration > 600) throw new Error('Choose a recording of up to ten minutes.');
+  const mono = audio.getChannelData(0);
+  for (let ch = 1; ch < audio.numberOfChannels; ch++) {
+    const channel = audio.getChannelData(ch);
+    for (let i = 0; i < mono.length; i++) mono[i] += channel[i];
+  }
+  if (audio.numberOfChannels > 1) {
+    for (let i = 0; i < mono.length; i++) mono[i] /= audio.numberOfChannels;
+  }
+  return encodeWavPcm16([mono], mono.length, audio.sampleRate);
+}
+
+async function uploadBlob(blob: Blob, filename: string, reference?: string): Promise<void> {
+  if (blob.size > 64 * 1024 * 1024) {
+    setNotice('Choose an audio file up to 64 MB.', 'warn');
+    return;
+  }
   const pipe = getPipelineValues();
   const params = new URLSearchParams({
     filename,
@@ -2884,6 +2962,10 @@ async function uploadBlob(blob: Blob, filename: string): Promise<void> {
   startProgressPolling(`Uploading & analyzing ${filename}…`);
   let succeeded = false;
   try {
+    if (state.useBrowserDecoder && !/\.wav$/i.test(filename)) {
+      blob = await decodeLocalFile(blob);
+      params.set('filename', filename.replace(/\.[^.]+$/, '') + '.wav');
+    }
     const res = await apiFetch<ServerStatus>(`/api/upload?${params.toString()}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
@@ -2900,7 +2982,10 @@ async function uploadBlob(blob: Blob, filename: string): Promise<void> {
     renderLiveTranscriptStrip();
     await applyStatus(res.data);
     await fetchTracks();
-    setNotice(`Loaded ${filename}. Previous sample replaced.`, 'ok');
+    setDrawer('');
+    if (state.view === 'home') showView('analysis');
+    if (reference) await linkSpotify(reference, res.data.session_rev);
+    else setNotice('Loaded ' + filename + '.', 'ok');
   } catch (err) {
     setNotice(`Upload failed: ${(err as Error).message}`, 'err');
   } finally {
@@ -3452,7 +3537,97 @@ function bindDragAndDrop(): void {
   });
 }
 
+function setDrawer(id: string): void {
+  document.querySelectorAll<HTMLElement>('.drawer').forEach((panel) => {
+    const homeInput = state.view === 'home' && panel.id === 'sources';
+    panel.hidden = !homeInput && panel.id !== id;
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-drawer]').forEach((button) => {
+    button.setAttribute('aria-expanded', String(button.dataset.drawer === id));
+  });
+  if (id === 'sources') el('urlInput').focus();
+}
+
+function setOptions(open: boolean): void {
+  el('playOptions').hidden = !open;
+  el('toggleOptions').setAttribute('aria-expanded', String(open));
+}
+
+function expandChart(expanded: boolean): void {
+  el('dropHost').classList.toggle('expanded', expanded);
+  el('expandScope').setAttribute('aria-pressed', String(expanded));
+  el('expandScope').title = expanded ? 'Restore analyzer' : 'Expand spectrum';
+  el('expandScope').setAttribute('aria-label', el('expandScope').title);
+}
+
+function showView(view: string): void {
+  if (state.view === 'keys') pianoRoll.setTime(getCurrentPlaybackSec(), false);
+  const wasHome = state.view === 'home';
+  state.view = view;
+  document.body.classList.toggle('at-home', view === 'home');
+  if (view === 'home') greet();
+  if (wasHome || view === 'home') {
+    setDrawer(state.recActive || state.liveCtx ? 'capture' : '');
+  }
+  expandChart(false);
+  document.querySelectorAll<HTMLElement>('[data-screen]').forEach((panel) => {
+    panel.hidden = panel.dataset.screen !== view;
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((button) => {
+    button.setAttribute('aria-pressed', String(button.dataset.view === view));
+  });
+  if (view === 'score') renderScore();
+  if (view === 'keys') pianoRoll.resize();
+  if (view === 'pipeline') pipelineViz.resize();
+  if (view === 'captions') state.nextLyricIdx = -1;
+  updatePlayhead(getCurrentPlaybackSec());
+  window.scrollTo(0, 0);
+}
+
+function isSpotifyInput(input: string): boolean {
+  return /^(?:spotify:|(?:https?:\/\/)?open\.spotify\.com(?:\/|$))/i.test(input);
+}
+
 function bindEvents(): void {
+  setupHome();
+  el('homeLive').addEventListener('click', () => {
+    showView('analysis');
+    setDrawer('capture');
+    el('btnMic').focus();
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((button) => {
+    button.addEventListener('click', () => showView(button.dataset.view!));
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-drawer]').forEach((button) => {
+    const id = button.dataset.drawer!;
+    button.addEventListener('click', () => setDrawer(el(id).hidden ? id : ''));
+  });
+  el('toggleOptions').addEventListener('click', () => setOptions(el('playOptions').hidden));
+  el('fullMix').addEventListener('click', () => switchStem('mix'));
+  el('expandScope').addEventListener('click', () => {
+    expandChart(!el('dropHost').classList.contains('expanded'));
+  });
+  for (const id of ['showCurve', 'showWaterfall']) {
+    el(id).addEventListener('click', () => {
+      for (const mode of ['showCurve', 'showWaterfall']) {
+        el(mode).classList.toggle('is-active', mode === id);
+        el(mode).setAttribute('aria-pressed', String(mode === id));
+      }
+      const waterfall = id === 'showWaterfall';
+      el('spectrumLegend').textContent = waterfall ? 'FFT history' : 'Spectrum';
+      el('peakLegend').textContent = waterfall ? 'Live profile' : 'Peak hold';
+      visualizer.setWaterfall(waterfall);
+    });
+  }
+  el('ccToggle').addEventListener('click', () => {
+    if (!state.lyricLines.length) {
+      showView('captions');
+      return;
+    }
+    state.captionsVisible = !state.captionsVisible;
+    el('ccToggle').setAttribute('aria-pressed', String(state.captionsVisible));
+    updateSyncedLyricBar(state.activeLyricIdx);
+  });
   el('noticeDismiss').addEventListener('click', () => el('statusNotice').classList.add('hidden'));
   el('btnUpload').addEventListener('click', () => el<HTMLInputElement>('fileInput').click());
   el<HTMLInputElement>('fileInput').addEventListener('change', (ev) => {
@@ -3547,21 +3722,47 @@ function bindEvents(): void {
     }
   });
 
+  const urlInput = el<HTMLInputElement>('urlInput');
+  const rights = document.querySelector<HTMLElement>('#sources .check-rights')!;
   const btnUrlGo = el<HTMLButtonElement>('btnUrlGo');
+  const syncRights = () => {
+    const input = urlInput.value.trim();
+    const spotify = isSpotifyInput(input);
+    rights.hidden = spotify || !/^https?:\/\//i.test(input);
+    if (!btnUrlGo.disabled) btnUrlGo.textContent = spotify ? 'Open player' : 'Open';
+    if (rights.hidden) el<HTMLInputElement>('chkRights').checked = false;
+  };
+  urlInput.addEventListener('input', syncRights);
+  syncRights();
+  document.addEventListener('securitypolicyviolation', (event) => {
+    if (event.effectiveDirective !== 'frame-src' || el('sourceCard').classList.contains('hidden')) return;
+    setNotice('This server blocks the player. Choose Open in Spotify, or restart with the updated studio server.', 'warn');
+  });
   el<HTMLFormElement>('urlForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const input = el<HTMLInputElement>('urlInput').value.trim();
+    const input = urlInput.value.trim();
     if (!input) {
-      el<HTMLInputElement>('urlInput').focus();
+      urlInput.focus();
       setNotice('Paste a song link or type a track title to import or search.', 'warn');
+      return;
+    }
+    if (isSpotifyInput(input)) {
+      const link = spotifyShareUrl(input);
+      if (!link) {
+        setNotice('Copy a Spotify track, album, playlist or episode link from Share.', 'warn');
+        return;
+      }
+      el('statusNotice').classList.add('hidden');
+      if (state.view !== 'home') setDrawer('');
+      renderSpotifyCard({ official_url: link });
       return;
     }
     const pipe = getPipelineValues();
     btnUrlGo.disabled = true;
-    btnUrlGo.textContent = 'Importing…';
+    btnUrlGo.textContent = 'Opening…';
     clearSourceCard();
     setNotice('Checking source…', 'info');
-    startProgressPolling('Importing audio…');
+    startProgressPolling('Opening source…');
     let succeeded = false;
     try {
       const res = await apiFetch<ImportUrlResponse>('/api/import-url', {
@@ -3580,6 +3781,8 @@ function bindEvents(): void {
         succeeded = true;
         await applyStatus(d as ServerStatus);
         await fetchTracks();
+        setDrawer('');
+        if (state.view === 'home') showView('analysis');
         setNotice(`Imported ${d.track_title ?? 'track'}.`, 'ok');
         return;
       }
@@ -3607,7 +3810,7 @@ function bindEvents(): void {
     } finally {
       finishProgressPolling(succeeded);
       btnUrlGo.disabled = false;
-      btnUrlGo.textContent = 'Import';
+      syncRights();
     }
   });
 
@@ -3653,8 +3856,13 @@ function bindEvents(): void {
     }
   });
 
+  el('captionTrack').addEventListener('click', () => void transcribeTrack());
+  el('openReference').addEventListener('click', () => {
+    renderSpotifyCard({ official_url: state.spotifyUrl });
+  });
   el('btnLiveCaptions').addEventListener('click', toggleLiveCaptions);
   el('selCapLang').addEventListener('change', () => {
+    refreshCaptionControls();
     if (state.liveCaptionsOn) {
       stopLiveCaptions();
       toggleLiveCaptions();
@@ -3880,7 +4088,7 @@ function bindEvents(): void {
   });
 
   el('syncedLyricBar').addEventListener('click', () => {
-    el('lyricsPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    showView('captions');
   });
 
   el('btnTogglePipelineViz').addEventListener('click', () => {
@@ -4132,6 +4340,13 @@ function bindEvents(): void {
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     const onInteractive = tag === 'BUTTON' || tag === 'A' || target?.getAttribute('role') === 'button';
 
+    if (ev.key === 'Escape') {
+      setDrawer('');
+      setOptions(false);
+      expandChart(false);
+      return;
+    }
+    if (state.view !== 'score' && !['Space', 'BracketLeft', 'BracketRight'].includes(ev.code)) return;
     if (ev.code === 'Space') {
       if (onInteractive) return;
       ev.preventDefault();
@@ -4188,13 +4403,24 @@ async function boot(): Promise<void> {
   updatePipelineViz(0, false);
   startTransport();
   await document.fonts.ready;
-  const res = await apiFetch<ServerStatus>('/api/status');
-  if (res.ok && res.data) {
+  await connectStudio();
+}
+
+async function connectStudio(): Promise<void> {
+  const res = await apiFetch<ServerStatus>('/api/status').catch(() => null);
+  if (!res?.ok || !res.data) {
+    updateToolStatus(undefined);
+    setNotice('Start the Overtone server for file analysis. Spotify links still open here.', 'warn', [],
+      { label: 'Reconnect', onClick: () => void connectStudio() });
+    return;
+  }
+  el('statusNotice').classList.add('hidden');
+  try {
     await applyStatus(res.data);
     await fetchTracks();
-  } else {
-    updateToolStatus(undefined);
-    setNotice('Could not reach local Overtone server.', 'err');
+  } catch {
+    setNotice('Could not load the full session.', 'warn', [],
+      { label: 'Reconnect', onClick: () => void connectStudio() });
   }
 }
 

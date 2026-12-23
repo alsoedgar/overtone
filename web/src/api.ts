@@ -42,8 +42,19 @@ export function safeExternalHref(raw: string | undefined): string | null {
   return null;
 }
 
-export function buildYouTubeSearchUrl(query: string): string {
-  return `https://www.youtube.com/results?search_query=${encodeURIComponent(query.trim())}`;
+// Normalize shared links locally. Never forward query parameters to the player
+// or use the supplied host as an iframe source.
+export function spotifyShareUrl(input: string): string | null {
+  const value = input.trim();
+  const uri = /^spotify:(track|episode|album|playlist):([A-Za-z0-9]{15,32})$/i.exec(value);
+  const share = /^(?:https?:\/\/)?open\.spotify\.com\/(?:intl-[a-z]{2,3}(?:-[a-z]{2,4})?\/)?(?:embed\/)?(track|episode|album|playlist)\/([a-z0-9]{15,32})\/?(?:[?#].*)?$/i.exec(value);
+  const match = uri ?? share;
+  return match ? 'https://open.spotify.com/' + match[1].toLowerCase() + '/' + match[2] : null;
+}
+
+export function spotifyEmbedUrl(link?: string): string | null {
+  const match = /^https:\/\/open\.spotify\.com\/(track|episode|album|playlist)\/([A-Za-z0-9]{15,32})$/.exec(link ?? '');
+  return match ? 'https://open.spotify.com/embed/' + match[1] + '/' + match[2] : null;
 }
 
 export function formatTime(sec: number): string {

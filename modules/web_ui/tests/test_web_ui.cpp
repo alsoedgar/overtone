@@ -398,6 +398,49 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(status.find("\"stem_presence\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"pipeline_info\":") != std::string::npos);
 
+  OVT_EXPECT_TRUE(html.find("frame-src https://open.spotify.com/embed/") !=
+                  std::string::npos);
+  const std::string link_body =
+      R"({"session_rev":1,"url":"spotify:track:4uLU6hMCjMI75M1A2tKUQC"})";
+  OVT_EXPECT_TRUE(
+      SendPost(port, "/api/tracks/spotify", link_body).find("200 OK") !=
+      std::string::npos);
+  OVT_EXPECT_TRUE(SendGet(port, "/api/status").find("4uLU6hMCjMI75M1A2tKUQC") !=
+                  std::string::npos);
+  const std::string bad_link =
+      R"({"session_rev":1,"url":"https://example.org/a.wav"})";
+  OVT_EXPECT_TRUE(
+      SendPost(port, "/api/tracks/spotify", bad_link).find("400 Bad Request") !=
+      std::string::npos);
+  const auto overview = SendGet(port, "/api/waveform");
+  OVT_EXPECT_TRUE(overview.find("\"peaks\":[") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"caption_english_only\":true") !=
+                  std::string::npos);
+  const std::string bad_language =
+      R"({"session_rev":1,"stem":"mix","language":"invalid"})";
+  OVT_EXPECT_TRUE(
+      SendPost(port, "/api/captions", bad_language).find("400 Bad Request") !=
+      std::string::npos);
+  const std::string bad_stem =
+      R"({"session_rev":1,"stem":"other","language":"en"})";
+  OVT_EXPECT_TRUE(
+      SendPost(port, "/api/captions", bad_stem).find("400 Bad Request") !=
+      std::string::npos);
+  const std::string caption_body =
+      R"({"session_rev":1,"stem":"mix","language":"en"})";
+  OVT_EXPECT_TRUE(
+      SendPost(port, "/api/captions", caption_body).find("503 Unavailable") !=
+      std::string::npos);
+  OVT_EXPECT_TRUE(
+      SendPost(port, "/api/captions", caption_body, "application/json", false)
+          .find("403 Forbidden") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      SendPost(port, "/api/captions", "{}").find("400 Bad Request") !=
+      std::string::npos);
+  const std::string stale = R"({"session_rev":0,"lines":[]})";
+  OVT_EXPECT_TRUE(SendPost(port, "/api/lyrics", stale).find("409 Conflict") !=
+                  std::string::npos);
+
   const std::string tracks_init = SendGet(port, "/api/tracks");
   OVT_EXPECT_TRUE(tracks_init.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(tracks_init.find("\"Loopback Test\"") != std::string::npos);
@@ -530,15 +573,24 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const std::string edited_xml = SendGet(port, "/api/score.musicxml");
   OVT_EXPECT_TRUE(edited_xml.find("<fret>5</fret>") != std::string::npos);
 
-  // URL guard / Spotify DRM / YouTube opt-in checks.
+  // Spotify is a reference player and does not import audio.
   const std::string srch = SendPost(port, "/api/import-url",
                                     "{\"input\":\"Clair de Lune\"}");
   OVT_EXPECT_TRUE(srch.find("\"kind\":\"search_links\"") != std::string::npos);
   const std::string spot = SendPost(port, "/api/import-url",
       "{\"input\":"
       "\"https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC\"}");
-  OVT_EXPECT_TRUE(spot.find("drm_protected") != std::string::npos);
-  OVT_EXPECT_TRUE(spot.find("Capture Tab Audio") != std::string::npos);
+  OVT_EXPECT_TRUE(spot.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(spot.find("spotify_player") != std::string::npos);
+  OVT_EXPECT_TRUE(spot.find("session_rev") == std::string::npos);
+  OVT_EXPECT_TRUE(spot.find("Capture Tab Audio") == std::string::npos);
+  const auto uri = overtone::web_ui::ClassifySongInput(
+      "spotify:track:4uLU6hMCjMI75M1A2tKUQC");
+  OVT_EXPECT_TRUE(uri.canonical_url ==
+                  "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC");
+  const auto embed = overtone::web_ui::ClassifySongInput(
+      "https://open.spotify.com/embed/track/4uLU6hMCjMI75M1A2tKUQC?si=abc");
+  OVT_EXPECT_TRUE(uri.canonical_url == embed.canonical_url);
   const std::string yt = SendPost(port, "/api/import-url",
       "{\"input\":\"https://youtu.be/dQw4w9WgXcQ\",\"confirm_rights\":true}");
   OVT_EXPECT_TRUE(yt.find("ytdlp_disabled") != std::string::npos);

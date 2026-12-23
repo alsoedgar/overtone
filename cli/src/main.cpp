@@ -176,6 +176,7 @@ std::string FindServePositionalArg(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--host" || a == "--port" || a == "--ytdlp-path" ||
+        a == "--caption-python" || a == "--caption-model" ||
         a == "--ffmpeg-path" || a == "--sep" || a == "--sep-model" ||
         a == "--transcribe" || a == "--transcribe-model" ||
         a == "--instrument" || a == "--fps" || a == "--window-sec") {
@@ -540,6 +541,7 @@ void PrintUsage() {
          "[--window-sec F] [--speed F] [--loop] [--json-out path|-] "
          "[--max-frames N]\n"
       << "  overtone serve [input_audio] [--host 127.0.0.1] [--port 8765] "
+         "[--caption-python path] [--caption-model name-or-path] "
          "[--no-open] [--no-ytdlp] [--ytdlp-path path] [--ffmpeg-path path] "
          "[--sep hpss|unet|onnx] [--sep-model path] "
          "[--transcribe yin|poly|cnn|onnx] [--transcribe-model path] "
@@ -1166,6 +1168,16 @@ int CmdServe(int argc, char** argv) {
   wcfg.ytdlp_path = ytdlp_path;
   wcfg.ffmpeg_path = ffmpeg_path;
   wcfg.curl_path = curl_path;
+  const fs::path root(OVT_STUDIO_ROOT);
+#ifdef _WIN32
+  const fs::path python = root / ".venv" / "Scripts" / "python.exe";
+#else
+  const fs::path python = root / ".venv" / "bin" / "python";
+#endif
+  wcfg.caption_python =
+      GetFlagValue(argc, argv, "--caption-python", python.string());
+  wcfg.caption_script = (root / "ml" / "caption_audio.py").string();
+  wcfg.caption_model = GetFlagValue(argc, argv, "--caption-model", "tiny.en");
   wcfg.default_unet_model = OVT_DEFAULT_UNET_MODEL;
   wcfg.default_cnn_model = OVT_DEFAULT_CNN_MODEL;
   wcfg.default_onnx_sep_model = DiscoverOnnxModelPath(
@@ -1191,6 +1203,7 @@ int CmdServe(int argc, char** argv) {
         candidates.push_back(exe_dir / ".." / "web" / "dist");
       }
     }
+    candidates.push_back(root / "web" / "dist");
     for (const auto& cand : candidates) {
       std::error_code ec;
       if (fs::exists(cand / "index.html", ec) && !ec) {
@@ -1199,6 +1212,10 @@ int CmdServe(int argc, char** argv) {
         break;
       }
     }
+  }
+  if (wcfg.web_dist_dir.empty()) {
+    std::cout << "Using the embedded UI. Run npm --prefix web run build and "
+                 "restart for the full studio and track captions.\n";
   }
   overtone::web_ui::WebServer server(analyzer, wcfg);
   std::string err;
@@ -1213,7 +1230,7 @@ int CmdServe(int argc, char** argv) {
   if (allow_ytdlp) {
     std::cout << "Permissions: URL import is active for audio you own or have "
                  "permission to analyze (--no-ytdlp disables it; Spotify uses "
-                 "metadata + live Tab Audio capture).\n";
+                 "the official player and a separate local file).\n";
   } else {
     std::cout << "URL import disabled (--no-ytdlp).\n";
   }

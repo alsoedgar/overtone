@@ -47,11 +47,10 @@ audio into:
    CSRF/host/CSP checks, static `web/dist/` serving (`Cache-Control` + MIME +
    traversal guards), upload/re-analysis/note-edit endpoints, and compliant
    multi-provider URL import (`url_guard` for YouTube, SoundCloud, Bandcamp,
-   Vimeo via opt-in `--allow-ytdlp`, SSRF-guarded direct public audio URLs, and
-   Spotify public oEmbed metadata + live Tab Audio capture fallback). Paired with
-   the Vite 6 + TypeScript + **VexFlow 5** studio frontend (`web/`): hardware
-   graphite + parchment theme, `ResizeObserver` DPR canvases, Capo `0–12`
-   display shift, synced chord strip, and pitch-bend rendering.
+   Vimeo via `yt-dlp`, guarded direct audio URLs and Spotify player links).
+   The TypeScript studio offers an expandable analyzer, stem controls,
+   instruments, VexFlow score and tab, pipeline view and synced captions.
+   Local Whisper drafts timed lines from the analyzed mix or vocals.
 7. **Native Live Audio Capture (`ovt_audio_capture`)**: Optional single-header
    `miniaudio` capture module (`-DOVERTONE_USE_MINIAUDIO=ON`) supporting
    microphone and Windows WASAPI loopback into `overtone::core::AudioRingBuffer`,

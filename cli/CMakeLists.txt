@@ -16,7 +16,10 @@ target_link_libraries(overtone PRIVATE
 
 if(TARGET ovt_web_ui)
     target_link_libraries(overtone PRIVATE ovt_web_ui)
-    target_compile_definitions(overtone PRIVATE OVT_BUILD_WEB=1)
+    target_compile_definitions(overtone PRIVATE
+        OVT_BUILD_WEB=1
+        OVT_STUDIO_ROOT="${CMAKE_SOURCE_DIR}"
+    )
 endif()
 
 if(TARGET ovt_audio_capture)

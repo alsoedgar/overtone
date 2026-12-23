@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <numbers>
@@ -20,6 +19,10 @@ constexpr double kTwoPi = 2.0 * std::numbers::pi_v<double>;
 constexpr int kSincHalfTaps = 16;
 constexpr int kResamplePhases = 256;
 constexpr std::size_t kMaxPolyphaseTableFloats = 4u * 1024u * 1024u;
+constexpr std::size_t kMaxCachedPolyphaseTables = 8u;
+constexpr std::size_t kMaxCachedPolyphaseFloats = 8u * 1024u * 1024u;
+constexpr std::size_t kMaxThreadLocalFftPlans = 32u;
+constexpr std::size_t kMaxThreadLocalWindows = 32u;
 
 double Sinc(double x) {
   if (std::abs(x) < 1e-12) return 1.0;
@@ -28,14 +31,166 @@ double Sinc(double x) {
 }
 
 const FftPlan& GetCachedFftPlan(std::size_t n) {
-  static std::mutex cache_mutex;
-  static std::map<std::size_t, std::unique_ptr<FftPlan>> cache;
-  std::lock_guard<std::mutex> lock(cache_mutex);
-  auto it = cache.find(n);
-  if (it == cache.end()) {
-    it = cache.emplace(n, std::make_unique<FftPlan>(n)).first;
+  struct Entry {
+    std::size_t size = 0;
+    std::uint64_t last_used = 0;
+    std::unique_ptr<FftPlan> plan;
+  };
+  thread_local std::vector<Entry> cache;
+  thread_local std::uint64_t tick = 0;
+  ++tick;
+  for (Entry& entry : cache) {
+    if (entry.size == n) {
+      entry.last_used = tick;
+      return *entry.plan;
+    }
   }
-  return *it->second;
+  auto plan = std::make_unique<FftPlan>(n);
+  const FftPlan* ptr = plan.get();
+  if (cache.size() >= kMaxThreadLocalFftPlans) {
+    auto lru = std::min_element(
+        cache.begin(), cache.end(),
+        [](const Entry& a, const Entry& b) {
+          return a.last_used < b.last_used;
+        });
+    lru->size = n;
+    lru->last_used = tick;
+    lru->plan = std::move(plan);
+  } else {
+    cache.push_back(Entry{n, tick, std::move(plan)});
+  }
+  return *ptr;
+}
+
+const std::vector<float>& GetCachedWindow(int size, WindowType type,
+                                          bool periodic) {
+  struct Entry {
+    int size = 0;
+    WindowType type = WindowType::kHann;
+    bool periodic = true;
+    std::uint64_t last_used = 0;
+    std::unique_ptr<std::vector<float>> window;
+  };
+  thread_local std::vector<Entry> cache;
+  thread_local std::uint64_t tick = 0;
+  ++tick;
+  for (Entry& entry : cache) {
+    if (entry.size == size && entry.type == type &&
+        entry.periodic == periodic) {
+      entry.last_used = tick;
+      return *entry.window;
+    }
+  }
+  auto win =
+      std::make_unique<std::vector<float>>(MakeWindow(size, type, periodic));
+  const std::vector<float>* ptr = win.get();
+  if (cache.size() >= kMaxThreadLocalWindows) {
+    auto lru = std::min_element(
+        cache.begin(), cache.end(),
+        [](const Entry& a, const Entry& b) {
+          return a.last_used < b.last_used;
+        });
+    lru->size = size;
+    lru->type = type;
+    lru->periodic = periodic;
+    lru->last_used = tick;
+    lru->window = std::move(win);
+  } else {
+    cache.push_back(Entry{size, type, periodic, tick, std::move(win)});
+  }
+  return *ptr;
+}
+
+struct PolyphaseTable {
+  std::int64_t max_taps = 0;
+  std::size_t taps_per_phase = 0;
+  std::vector<float> weights;
+};
+
+std::shared_ptr<const PolyphaseTable> GetCachedPolyphaseTable(
+    int src_sr, int dst_sr, double cutoff, double kernel_radius,
+    std::int64_t max_taps, std::size_t taps_per_phase,
+    std::size_t table_entries) {
+  struct Key {
+    int src_sr = 0;
+    int dst_sr = 0;
+    int half_taps = 0;
+    int phases = 0;
+    bool operator==(const Key& other) const {
+      return src_sr == other.src_sr && dst_sr == other.dst_sr &&
+             half_taps == other.half_taps && phases == other.phases;
+    }
+  };
+  struct Entry {
+    Key key;
+    std::uint64_t last_used = 0;
+    std::shared_ptr<const PolyphaseTable> table;
+  };
+  // All upsampling calls share cutoff == 0.90, so normalize them to (0, 0).
+  const Key key{dst_sr < src_sr ? src_sr : 0, dst_sr < src_sr ? dst_sr : 0,
+                kSincHalfTaps, kResamplePhases};
+  static std::mutex cache_mutex;
+  static std::vector<Entry> cache;
+  static std::size_t cached_floats = 0;
+  static std::uint64_t tick = 0;
+
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    ++tick;
+    for (Entry& entry : cache) {
+      if (entry.key == key) {
+        entry.last_used = tick;
+        return entry.table;
+      }
+    }
+  }
+
+  auto built = std::make_shared<PolyphaseTable>();
+  built->max_taps = max_taps;
+  built->taps_per_phase = taps_per_phase;
+  built->weights.assign(table_entries, 0.0f);
+  for (int p = 0; p <= kResamplePhases; ++p) {
+    const double phase =
+        static_cast<double>(p) / static_cast<double>(kResamplePhases);
+    float* row =
+        built->weights.data() + static_cast<std::size_t>(p) * taps_per_phase;
+    for (std::int64_t k = -max_taps; k <= max_taps; ++k) {
+      const double x = static_cast<double>(k) - phase;
+      const double norm = x / kernel_radius;
+      if (std::abs(norm) >= 1.0) continue;
+      const double hann =
+          0.5 * (1.0 + std::cos(std::numbers::pi_v<double> * norm));
+      row[static_cast<std::size_t>(k + max_taps)] =
+          static_cast<float>(cutoff * Sinc(cutoff * x) * hann);
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    ++tick;
+    for (Entry& entry : cache) {
+      if (entry.key == key) {
+        entry.last_used = tick;
+        return entry.table;
+      }
+    }
+    if (table_entries <= kMaxCachedPolyphaseFloats) {
+      while (!cache.empty() &&
+             (cache.size() >= kMaxCachedPolyphaseTables ||
+              cached_floats + table_entries > kMaxCachedPolyphaseFloats)) {
+        auto lru = std::min_element(
+            cache.begin(), cache.end(),
+            [](const Entry& a, const Entry& b) {
+              return a.last_used < b.last_used;
+            });
+        cached_floats -= lru->table->weights.size();
+        cache.erase(lru);
+      }
+      cached_floats += table_entries;
+      cache.push_back(Entry{key, tick, built});
+    }
+  }
+  return built;
 }
 
 }  // namespace
@@ -141,19 +296,27 @@ void FftPlan::ExecuteSized(std::complex<float>* buf, std::size_t n,
   for (std::size_t s = n; s < n_; s <<= 1) {
     ++shift;
   }
-  for (std::size_t i = 0; i < n; ++i) {
-    const std::size_t j = bit_rev_[i] >> shift;
-    if (i < j) std::swap(buf[i], buf[j]);
+  const std::size_t* br = bit_rev_.data();
+  if (shift == 0) {
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::size_t j = br[i];
+      if (i < j) std::swap(buf[i], buf[j]);
+    }
+  } else {
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::size_t j = br[i] >> shift;
+      if (i < j) std::swap(buf[i], buf[j]);
+    }
   }
 
   // Unrolled len == 2 stage (twiddle = 1 + 0i).
   for (std::size_t i = 0; i < n; i += 2) {
     const float ar = buf[i].real();
     const float ai = buf[i].imag();
-    const float br = buf[i + 1].real();
-    const float bi = buf[i + 1].imag();
-    buf[i] = {ar + br, ai + bi};
-    buf[i + 1] = {ar - br, ai - bi};
+    const float br_val = buf[i + 1].real();
+    const float bi_val = buf[i + 1].imag();
+    buf[i] = {ar + br_val, ai + bi_val};
+    buf[i + 1] = {ar - br_val, ai - bi_val};
   }
 
   // Unrolled len == 4 stage (twiddles = 1 and -i for forward, +i for inverse).
@@ -178,27 +341,78 @@ void FftPlan::ExecuteSized(std::complex<float>* buf, std::size_t n,
     }
   }
 
-  const float sin_sign = inverse ? -1.0f : 1.0f;
-  std::size_t offset = 0;
-  for (std::size_t len = 8; len <= n; len <<= 1) {
-    const std::size_t half = len >> 1;
+  if (n >= 8) {
+    std::size_t offset = 0;
+    const std::size_t last_len = inverse ? n : 0;
+    if (!inverse) {
+      for (std::size_t len = 8; len <= n; len <<= 1) {
+        const std::size_t half = len >> 1;
+        const float* tc = tw_cos_.data() + offset;
+        const float* ts = tw_sin_.data() + offset;
+        for (std::size_t i = 0; i < n; i += len) {
+          std::complex<float>* u_ptr = buf + i;
+          std::complex<float>* v_ptr = u_ptr + half;
+          for (std::size_t j = 0; j < half; ++j) {
+            const float wr = tc[j];
+            const float wi = ts[j];
+            const float ur = u_ptr[j].real();
+            const float ui = u_ptr[j].imag();
+            const float xr = v_ptr[j].real();
+            const float xi = v_ptr[j].imag();
+            const float vr = wr * xr - wi * xi;
+            const float vi = wr * xi + wi * xr;
+            u_ptr[j] = {ur + vr, ui + vi};
+            v_ptr[j] = {ur - vr, ui - vi};
+          }
+        }
+        offset += half;
+      }
+      return;
+    }
+
+    for (std::size_t len = 8; len < last_len; len <<= 1) {
+      const std::size_t half = len >> 1;
+      const float* tc = tw_cos_.data() + offset;
+      const float* ts = tw_sin_.data() + offset;
+      for (std::size_t i = 0; i < n; i += len) {
+        std::complex<float>* u_ptr = buf + i;
+        std::complex<float>* v_ptr = u_ptr + half;
+        for (std::size_t j = 0; j < half; ++j) {
+          const float wr = tc[j];
+          const float wi = ts[j];
+          const float ur = u_ptr[j].real();
+          const float ui = u_ptr[j].imag();
+          const float xr = v_ptr[j].real();
+          const float xi = v_ptr[j].imag();
+          const float vr = wr * xr + wi * xi;
+          const float vi = wr * xi - wi * xr;
+          u_ptr[j] = {ur + vr, ui + vi};
+          v_ptr[j] = {ur - vr, ui - vi};
+        }
+      }
+      offset += half;
+    }
+
+    // Fuse 1/n scaling into the final inverse butterfly stage.
+    const std::size_t half = last_len >> 1;
     const float* tc = tw_cos_.data() + offset;
     const float* ts = tw_sin_.data() + offset;
-    for (std::size_t i = 0; i < n; i += len) {
-      for (std::size_t j = 0; j < half; ++j) {
-        const float wr = tc[j];
-        const float wi = sin_sign * ts[j];
-        const float ur = buf[i + j].real();
-        const float ui = buf[i + j].imag();
-        const float xr = buf[i + j + half].real();
-        const float xi = buf[i + j + half].imag();
-        const float vr = wr * xr - wi * xi;
-        const float vi = wr * xi + wi * xr;
-        buf[i + j] = {ur + vr, ui + vi};
-        buf[i + j + half] = {ur - vr, ui - vi};
-      }
+    const float inv_n = 1.0f / static_cast<float>(n);
+    std::complex<float>* u_ptr = buf;
+    std::complex<float>* v_ptr = buf + half;
+    for (std::size_t j = 0; j < half; ++j) {
+      const float wr = tc[j];
+      const float wi = ts[j];
+      const float ur = u_ptr[j].real();
+      const float ui = u_ptr[j].imag();
+      const float xr = v_ptr[j].real();
+      const float xi = v_ptr[j].imag();
+      const float vr = wr * xr + wi * xi;
+      const float vi = wr * xi - wi * xr;
+      u_ptr[j] = {(ur + vr) * inv_n, (ui + vi) * inv_n};
+      v_ptr[j] = {(ur - vr) * inv_n, (ui - vi) * inv_n};
     }
-    offset += half;
+    return;
   }
 
   if (inverse) {
@@ -365,7 +579,8 @@ Spectrogram Stft(const AudioBuffer& input, int fft_size, int hop_size,
                        static_cast<std::size_t>(spec.num_bins),
                    {0.0f, 0.0f});
 
-  const std::vector<float> window = MakeWindow(fft_size, window_type, true);
+  const std::vector<float>& window =
+      GetCachedWindow(fft_size, window_type, true);
   const FftPlan& plan = GetCachedFftPlan(fft_n);
   std::vector<float> frame_buf(fft_n, 0.0f);
 
@@ -409,7 +624,8 @@ AudioBuffer Istft(const Spectrogram& spec, int expected_num_frames,
   std::vector<float> accum(total_len, 0.0f);
   std::vector<float> win_sq_sum(total_len, 0.0f);
 
-  const std::vector<float> window = MakeWindow(fft_size, window_type, true);
+  const std::vector<float>& window =
+      GetCachedWindow(fft_size, window_type, true);
   const FftPlan& plan = GetCachedFftPlan(fft_n);
   std::vector<float> frame_buf(fft_n, 0.0f);
 
@@ -537,20 +753,108 @@ AudioBuffer ResampleAudio(const AudioBuffer& input, int dst_sr) {
 
   const std::int64_t in_frames_i = static_cast<std::int64_t>(in_frames);
   if (table_entries <= kMaxPolyphaseTableFloats) {
-    std::vector<float> table(table_entries, 0.0f);
-    for (int p = 0; p <= kResamplePhases; ++p) {
-      const double phase =
-          static_cast<double>(p) / static_cast<double>(kResamplePhases);
-      float* row = table.data() + static_cast<std::size_t>(p) * taps_per_phase;
-      for (std::int64_t k = -max_taps; k <= max_taps; ++k) {
-        const double x = static_cast<double>(k) - phase;
-        const double norm = x / kernel_radius;
-        if (std::abs(norm) >= 1.0) continue;
-        const double hann =
-            0.5 * (1.0 + std::cos(std::numbers::pi_v<double> * norm));
-        row[static_cast<std::size_t>(k + max_taps)] =
-            static_cast<float>(cutoff * Sinc(cutoff * x) * hann);
+    const auto poly = GetCachedPolyphaseTable(
+        input.sample_rate, dst_sr, cutoff, kernel_radius, max_taps,
+        taps_per_phase, table_entries);
+    const float* table_data = poly->weights.data();
+    const float* in_data = input.samples.data();
+    float* out_data = out.samples.data();
+
+    if (ch_count == 1) {
+      for (std::size_t i = 0; i < out_frames; ++i) {
+        const double center = static_cast<double>(i) * step;
+        const double c_floor = std::floor(center);
+        const std::int64_t c_int = static_cast<std::int64_t>(c_floor);
+        const double pf =
+            (center - c_floor) * static_cast<double>(kResamplePhases);
+        const int p0 = std::clamp(static_cast<int>(pf), 0, kResamplePhases - 1);
+        const float alpha = static_cast<float>(pf - static_cast<double>(p0));
+        const float one_minus_alpha = 1.0f - alpha;
+        const float* row0 =
+            table_data + static_cast<std::size_t>(p0) * taps_per_phase;
+        const float* row1 = row0 + taps_per_phase;
+
+        const std::int64_t k_start = std::max(-max_taps, -c_int);
+        const std::int64_t k_end = std::min(max_taps, in_frames_i - 1 - c_int);
+        const std::size_t t_start =
+            static_cast<std::size_t>(k_start + max_taps);
+        const std::size_t count = static_cast<std::size_t>(k_end - k_start + 1);
+        const float* r0 = row0 + t_start;
+        const float* r1 = row1 + t_start;
+        const float* in_ptr =
+            in_data + static_cast<std::size_t>(c_int + k_start);
+
+        float acc0 = 0.0f;
+        float wsum = 0.0f;
+        if (alpha == 0.0f) {
+          for (std::size_t t = 0; t < count; ++t) {
+            const float w = r0[t];
+            acc0 += in_ptr[t] * w;
+            wsum += w;
+          }
+        } else {
+          for (std::size_t t = 0; t < count; ++t) {
+            const float w = r0[t] * one_minus_alpha + r1[t] * alpha;
+            acc0 += in_ptr[t] * w;
+            wsum += w;
+          }
+        }
+        if (wsum > 1e-6f) {
+          out_data[i] = acc0 / wsum;
+        }
       }
+      return out;
+    }
+
+    if (ch_count == 2) {
+      for (std::size_t i = 0; i < out_frames; ++i) {
+        const double center = static_cast<double>(i) * step;
+        const double c_floor = std::floor(center);
+        const std::int64_t c_int = static_cast<std::int64_t>(c_floor);
+        const double pf =
+            (center - c_floor) * static_cast<double>(kResamplePhases);
+        const int p0 = std::clamp(static_cast<int>(pf), 0, kResamplePhases - 1);
+        const float alpha = static_cast<float>(pf - static_cast<double>(p0));
+        const float one_minus_alpha = 1.0f - alpha;
+        const float* row0 =
+            table_data + static_cast<std::size_t>(p0) * taps_per_phase;
+        const float* row1 = row0 + taps_per_phase;
+
+        const std::int64_t k_start = std::max(-max_taps, -c_int);
+        const std::int64_t k_end = std::min(max_taps, in_frames_i - 1 - c_int);
+        const std::size_t t_start =
+            static_cast<std::size_t>(k_start + max_taps);
+        const std::size_t count = static_cast<std::size_t>(k_end - k_start + 1);
+        const float* r0 = row0 + t_start;
+        const float* r1 = row1 + t_start;
+        const float* in_ptr =
+            in_data + static_cast<std::size_t>(c_int + k_start) * 2u;
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float wsum = 0.0f;
+        if (alpha == 0.0f) {
+          for (std::size_t t = 0; t < count; ++t) {
+            const float w = r0[t];
+            acc0 += in_ptr[t * 2u] * w;
+            acc1 += in_ptr[t * 2u + 1u] * w;
+            wsum += w;
+          }
+        } else {
+          for (std::size_t t = 0; t < count; ++t) {
+            const float w = r0[t] * one_minus_alpha + r1[t] * alpha;
+            acc0 += in_ptr[t * 2u] * w;
+            acc1 += in_ptr[t * 2u + 1u] * w;
+            wsum += w;
+          }
+        }
+        if (wsum > 1e-6f) {
+          const float inv_w = 1.0f / wsum;
+          out_data[i * 2u] = acc0 * inv_w;
+          out_data[i * 2u + 1u] = acc1 * inv_w;
+        }
+      }
+      return out;
     }
 
     for (std::size_t i = 0; i < out_frames; ++i) {
@@ -563,18 +867,23 @@ AudioBuffer ResampleAudio(const AudioBuffer& input, int dst_sr) {
       const float alpha = static_cast<float>(pf - static_cast<double>(p0));
       const float one_minus_alpha = 1.0f - alpha;
       const float* row0 =
-          table.data() + static_cast<std::size_t>(p0) * taps_per_phase;
+          table_data + static_cast<std::size_t>(p0) * taps_per_phase;
       const float* row1 = row0 + taps_per_phase;
 
       const std::int64_t k_start = std::max(-max_taps, -c_int);
       const std::int64_t k_end = std::min(max_taps, in_frames_i - 1 - c_int);
+      const std::size_t t_start = static_cast<std::size_t>(k_start + max_taps);
+      const std::size_t count = static_cast<std::size_t>(k_end - k_start + 1);
+      const float* r0 = row0 + t_start;
+      const float* r1 = row1 + t_start;
+      const float* in_ptr =
+          in_data + static_cast<std::size_t>(c_int + k_start) * ch_size;
+
       std::fill(acc, acc + ch_size, 0.0f);
       float wsum = 0.0f;
-      for (std::int64_t k = k_start; k <= k_end; ++k) {
-        const std::size_t t = static_cast<std::size_t>(k + max_taps);
-        const float w = row0[t] * one_minus_alpha + row1[t] * alpha;
-        const float* in_frame = input.samples.data() +
-                                static_cast<std::size_t>(c_int + k) * ch_size;
+      for (std::size_t t = 0; t < count; ++t) {
+        const float w = r0[t] * one_minus_alpha + r1[t] * alpha;
+        const float* in_frame = in_ptr + t * ch_size;
         for (int ch = 0; ch < ch_count; ++ch) {
           acc[ch] += in_frame[ch] * w;
         }
@@ -582,7 +891,7 @@ AudioBuffer ResampleAudio(const AudioBuffer& input, int dst_sr) {
       }
       if (wsum > 1e-6f) {
         const float inv_w = 1.0f / wsum;
-        float* out_frame = out.samples.data() + i * ch_size;
+        float* out_frame = out_data + i * ch_size;
         for (int ch = 0; ch < ch_count; ++ch) {
           out_frame[ch] = acc[ch] * inv_w;
         }

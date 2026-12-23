@@ -1023,4 +1023,143 @@ OVT_TEST(run_process_missing_shim_capture_and_timeout) {
 #endif
 }
 
+OVT_TEST(resampler_cache_mono_stereo_and_multichannel) {
+  const AudioBuffer mono =
+      SynthNotes({{0.0, 0.25, 64, 0.6f, 2}}, 44100, 0.25);
+  const AudioBuffer ds_mono_1 = ResampleAudio(mono, 16000);
+  const AudioBuffer ds_mono_2 = ResampleAudio(mono, 16000);
+  OVT_EXPECT_EQ(ds_mono_1.sample_rate, 16000);
+  OVT_EXPECT_EQ(ds_mono_1.channels, 1);
+  OVT_EXPECT_EQ(ds_mono_1.samples.size(), ds_mono_2.samples.size());
+  OVT_EXPECT_TRUE(std::equal(ds_mono_1.samples.begin(), ds_mono_1.samples.end(),
+                             ds_mono_2.samples.begin()));
+
+  const AudioBuffer up_mono_1 = ResampleAudio(ds_mono_1, 48000);
+  const AudioBuffer up_mono_2 = ResampleAudio(ds_mono_1, 48000);
+  OVT_EXPECT_EQ(up_mono_1.samples.size(), up_mono_2.samples.size());
+  OVT_EXPECT_TRUE(std::equal(up_mono_1.samples.begin(), up_mono_1.samples.end(),
+                             up_mono_2.samples.begin()));
+
+  AudioBuffer stereo;
+  stereo.sample_rate = 44100;
+  stereo.channels = 2;
+  stereo.samples.resize(mono.num_frames() * 2);
+  for (std::size_t i = 0; i < mono.num_frames(); ++i) {
+    stereo.at(i, 0) = mono.samples[i];
+    stereo.at(i, 1) = -0.5f * mono.samples[i];
+  }
+  const AudioBuffer ds_st_1 = ResampleAudio(stereo, 16000);
+  const AudioBuffer ds_st_2 = ResampleAudio(stereo, 16000);
+  OVT_EXPECT_EQ(ds_st_1.channels, 2);
+  OVT_EXPECT_EQ(ds_st_1.num_frames(), ds_mono_1.num_frames());
+  OVT_EXPECT_TRUE(std::equal(ds_st_1.samples.begin(), ds_st_1.samples.end(),
+                             ds_st_2.samples.begin()));
+  for (std::size_t i = 0; i < ds_st_1.num_frames(); ++i) {
+    OVT_EXPECT_NEAR(ds_st_1.at(i, 0), ds_mono_1.samples[i], 1e-6);
+    OVT_EXPECT_NEAR(ds_st_1.at(i, 1), -0.5f * ds_mono_1.samples[i], 1e-6);
+  }
+
+  // Three-channel input exercises the general multichannel polyphase path.
+  AudioBuffer tri;
+  tri.sample_rate = 44100;
+  tri.channels = 3;
+  tri.samples.resize(mono.num_frames() * 3);
+  for (std::size_t i = 0; i < mono.num_frames(); ++i) {
+    tri.at(i, 0) = mono.samples[i];
+    tri.at(i, 1) = -mono.samples[i];
+    tri.at(i, 2) = 0.25f * mono.samples[i];
+  }
+  const AudioBuffer ds_tri = ResampleAudio(tri, 22050);
+  OVT_EXPECT_EQ(ds_tri.channels, 3);
+  OVT_EXPECT_TRUE(ds_tri.num_frames() > 0);
+  for (std::size_t i = 0; i < ds_tri.num_frames(); ++i) {
+    OVT_EXPECT_NEAR(ds_tri.at(i, 1), -ds_tri.at(i, 0), 1e-6);
+    OVT_EXPECT_NEAR(ds_tri.at(i, 2), 0.25f * ds_tri.at(i, 0), 1e-6);
+  }
+}
+
+OVT_TEST(wav_pcm16_streaming_multichunk_matches_encoded_bytes) {
+  const auto tmp_wav =
+      (std::filesystem::temp_directory_path() / "ovt_test_pcm16_stream.wav")
+          .string();
+  AudioBuffer audio;
+  audio.sample_rate = 48000;
+  audio.channels = 2;
+  // Exceeds two 256 KB streaming chunks plus a partial tail chunk.
+  constexpr std::size_t kFrames = 150000;
+  audio.samples.resize(kFrames * 2);
+  for (std::size_t i = 0; i < kFrames; ++i) {
+    const float t = static_cast<float>(i) / 48000.0f;
+    audio.at(i, 0) =
+        0.6f * std::sin(2.0f * std::numbers::pi_v<float> * 220.0f * t);
+    audio.at(i, 1) =
+        0.4f * std::cos(2.0f * std::numbers::pi_v<float> * 330.0f * t);
+  }
+  audio.samples[10] = std::numeric_limits<float>::quiet_NaN();
+  audio.samples[140000] = 2.0f;
+  audio.samples[299999] = -2.0f;
+
+  const std::vector<std::uint8_t> expected = EncodeWavPcm16(audio);
+  WriteWavPcm16(tmp_wav, audio);
+
+  {
+    std::ifstream in(tmp_wav, std::ios::binary | std::ios::ate);
+    OVT_EXPECT_TRUE(static_cast<bool>(in));
+    const std::streamsize file_size = in.tellg();
+    OVT_EXPECT_EQ(static_cast<std::size_t>(file_size), expected.size());
+    in.seekg(0, std::ios::beg);
+    std::vector<std::uint8_t> actual(expected.size());
+    in.read(reinterpret_cast<char*>(actual.data()), file_size);
+    OVT_EXPECT_TRUE(static_cast<bool>(in));
+    OVT_EXPECT_TRUE(std::equal(actual.begin(), actual.end(), expected.begin()));
+  }
+
+  const AudioBuffer read_back = ReadWav(tmp_wav);
+  OVT_EXPECT_EQ(read_back.num_frames(), kFrames);
+  OVT_EXPECT_NEAR(read_back.samples[10], 0.0, 1e-6);
+  OVT_EXPECT_NEAR(read_back.samples[140000], 1.0, 1e-3);
+  OVT_EXPECT_NEAR(read_back.samples[299999], -1.0, 1e-3);
+
+  AudioBuffer empty;
+  empty.sample_rate = 16000;
+  empty.channels = 1;
+  WriteWavPcm16(tmp_wav, empty);
+  {
+    std::ifstream in_empty(tmp_wav, std::ios::binary | std::ios::ate);
+    OVT_EXPECT_EQ(static_cast<std::size_t>(in_empty.tellg()), 44u);
+  }
+  std::filesystem::remove(tmp_wav);
+}
+
+OVT_TEST(fft_plan_execute_real_parity_with_complex_fft) {
+  const std::array<std::size_t, 7> sizes = {1, 2, 4, 16, 512, 2048, 8192};
+  for (std::size_t n : sizes) {
+    FftPlan plan(n);
+    std::vector<float> signal(n);
+    std::vector<std::complex<float>> complex_buf(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const float x = static_cast<float>(i);
+      const float v =
+          std::sin(0.23f * x) + 0.35f * std::cos(1.07f * x + 0.4f);
+      signal[i] = v;
+      complex_buf[i] = {v, 0.0f};
+    }
+
+    FftInPlace(complex_buf, false);
+    std::vector<std::complex<float>> bins(n / 2 + 1);
+    plan.ExecuteReal(signal.data(), bins.data());
+    const double fwd_tol = n >= 8192 ? 2e-2 : (n >= 2048 ? 5e-3 : 1e-3);
+    for (std::size_t k = 0; k <= n / 2; ++k) {
+      OVT_EXPECT_NEAR(bins[k].real(), complex_buf[k].real(), fwd_tol);
+      OVT_EXPECT_NEAR(bins[k].imag(), complex_buf[k].imag(), fwd_tol);
+    }
+
+    std::vector<float> recon(n, 0.0f);
+    plan.ExecuteInverseReal(bins.data(), recon.data());
+    for (std::size_t i = 0; i < n; ++i) {
+      OVT_EXPECT_NEAR(recon[i], signal[i], 1e-4);
+    }
+  }
+}
+
 OVT_MAIN()

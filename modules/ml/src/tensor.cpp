@@ -34,19 +34,22 @@ std::size_t ComputeElementCount(int n_dim, int c_dim, int h_dim, int w_dim) {
 
 }  // namespace
 
-Tensor::Tensor(int n_dim, int c_dim, int h_dim, int w_dim)
+Tensor::Tensor(int n_dim, int c_dim, int h_dim, int w_dim, bool allocate_grad)
     : n(n_dim), c(c_dim), h(h_dim), w(w_dim) {
   const std::size_t count = ComputeElementCount(n_dim, c_dim, h_dim, w_dim);
   data.assign(count, 0.0f);
-  grad.assign(count, 0.0f);
+  if (allocate_grad) {
+    grad.assign(count, 0.0f);
+  }
 }
 
-Tensor Tensor::Zeros(int n_dim, int c_dim, int h_dim, int w_dim) {
-  return Tensor(n_dim, c_dim, h_dim, w_dim);
+Tensor Tensor::Zeros(int n_dim, int c_dim, int h_dim, int w_dim,
+                     bool allocate_grad) {
+  return Tensor(n_dim, c_dim, h_dim, w_dim, allocate_grad);
 }
 
 Tensor Tensor::FromVector(int n_dim, int c_dim, int h_dim, int w_dim,
-                          std::vector<float> values) {
+                          std::vector<float> values, bool allocate_grad) {
   const std::size_t expected = ComputeElementCount(n_dim, c_dim, h_dim, w_dim);
   if (values.size() != expected) {
     throw std::invalid_argument(
@@ -58,7 +61,9 @@ Tensor Tensor::FromVector(int n_dim, int c_dim, int h_dim, int w_dim,
   t.h = h_dim;
   t.w = w_dim;
   t.data = std::move(values);
-  t.grad.assign(expected, 0.0f);
+  if (allocate_grad) {
+    t.grad.assign(expected, 0.0f);
+  }
   return t;
 }
 

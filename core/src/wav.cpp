@@ -44,21 +44,16 @@ std::uint32_t ReadU32Le(const std::uint8_t* p) {
          (static_cast<std::uint32_t>(p[3]) << 24);
 }
 
-void AppendU16Le(std::vector<std::uint8_t>& out, std::uint16_t v) {
-  out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
-  out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+void StoreU16Le(std::uint8_t* dst, std::uint16_t v) {
+  dst[0] = static_cast<std::uint8_t>(v & 0xFFu);
+  dst[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
 }
 
-void AppendU32Le(std::vector<std::uint8_t>& out, std::uint32_t v) {
-  out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
-  out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
-  out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
-  out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
-}
-
-void AppendFourCc(std::vector<std::uint8_t>& out, const char tag[4]) {
-  out.insert(out.end(), reinterpret_cast<const std::uint8_t*>(tag),
-             reinterpret_cast<const std::uint8_t*>(tag) + 4);
+void StoreU32Le(std::uint8_t* dst, std::uint32_t v) {
+  dst[0] = static_cast<std::uint8_t>(v & 0xFFu);
+  dst[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+  dst[2] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+  dst[3] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
 }
 
 void WriteU16Le(std::ostream& out, std::uint16_t v) {
@@ -211,8 +206,8 @@ std::size_t Pcm16Size(const AudioBuffer& audio, const char* func_name) {
   return kPcmHeaderBytes + samples * 2u;
 }
 
-void AppendPcm16Header(const AudioBuffer& audio, std::uint32_t data_size,
-                       std::vector<std::uint8_t>& out) {
+void WritePcm16Header(const AudioBuffer& audio, std::uint32_t data_size,
+                      std::uint8_t header[kPcmHeaderBytes]) {
   const std::uint16_t channels = static_cast<std::uint16_t>(audio.channels);
   const std::uint32_t sample_rate =
       static_cast<std::uint32_t>(audio.sample_rate);
@@ -220,25 +215,34 @@ void AppendPcm16Header(const AudioBuffer& audio, std::uint32_t data_size,
   const std::uint16_t block_align = static_cast<std::uint16_t>(channels * 2u);
   const std::uint32_t byte_rate = sample_rate * block_align;
 
-  AppendFourCc(out, "RIFF");
-  AppendU32Le(out, 36u + data_size);
-  AppendFourCc(out, "WAVE");
-  AppendFourCc(out, "fmt ");
-  AppendU32Le(out, 16u);
-  AppendU16Le(out, kFormatPcm);
-  AppendU16Le(out, channels);
-  AppendU32Le(out, sample_rate);
-  AppendU32Le(out, byte_rate);
-  AppendU16Le(out, block_align);
-  AppendU16Le(out, bits_per_sample);
-  AppendFourCc(out, "data");
-  AppendU32Le(out, data_size);
+  std::memcpy(header + 0, "RIFF", 4);
+  StoreU32Le(header + 4, 36u + data_size);
+  std::memcpy(header + 8, "WAVE", 4);
+  std::memcpy(header + 12, "fmt ", 4);
+  StoreU32Le(header + 16, 16u);
+  StoreU16Le(header + 20, kFormatPcm);
+  StoreU16Le(header + 22, channels);
+  StoreU32Le(header + 24, sample_rate);
+  StoreU32Le(header + 28, byte_rate);
+  StoreU16Le(header + 32, block_align);
+  StoreU16Le(header + 34, bits_per_sample);
+  std::memcpy(header + 36, "data", 4);
+  StoreU32Le(header + 40, data_size);
 }
 
 std::uint16_t Pcm16Bits(float sample) {
   const float clean = std::isfinite(sample) ? sample : 0.0f;
   const float clamped = std::clamp(clean, -1.0f, 1.0f);
   return static_cast<std::uint16_t>(std::llrintf(clamped * 32767.0f));
+}
+
+void EncodePcm16Samples(const float* samples, std::size_t count,
+                        std::uint8_t* dst) {
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::uint16_t bits = Pcm16Bits(samples[i]);
+    dst[i * 2u] = static_cast<std::uint8_t>(bits & 0xFFu);
+    dst[i * 2u + 1u] = static_cast<std::uint8_t>((bits >> 8) & 0xFFu);
+  }
 }
 
 std::vector<std::uint8_t> EncodePcm16Bytes(const AudioBuffer& audio,
@@ -248,14 +252,20 @@ std::vector<std::uint8_t> EncodePcm16Bytes(const AudioBuffer& audio,
   if (offset > total || length > total - offset) {
     throw std::out_of_range("PCM16 byte range outside WAV file");
   }
-  std::vector<std::uint8_t> out;
-  out.reserve(std::max(length, kPcmHeaderBytes));
+  if (length == 0) {
+    return {};
+  }
+  std::vector<std::uint8_t> out(length);
+  std::uint8_t* dst = out.data();
+  std::size_t pos = 0;
   if (offset < kPcmHeaderBytes) {
+    std::array<std::uint8_t, kPcmHeaderBytes> header{};
     const auto size = static_cast<std::uint32_t>(total - kPcmHeaderBytes);
-    AppendPcm16Header(audio, size, out);
-    out.erase(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(offset));
-    if (length <= out.size()) {
-      out.resize(length);
+    WritePcm16Header(audio, size, header.data());
+    const std::size_t copy_n = std::min(length, kPcmHeaderBytes - offset);
+    std::memcpy(dst, header.data() + offset, copy_n);
+    pos += copy_n;
+    if (pos == length) {
       return out;
     }
     offset = kPcmHeaderBytes;
@@ -264,16 +274,16 @@ std::vector<std::uint8_t> EncodePcm16Bytes(const AudioBuffer& audio,
   // A range may begin on a high byte or end on a low byte. Keep the inner
   // loop over complete samples identical for full files and range reads.
   std::size_t i = (offset - kPcmHeaderBytes) / 2;
-  if (offset % 2 && length > 0) {
+  if ((offset & 1u) != 0 && pos < length) {
     const auto high = Pcm16Bits(audio.samples[i++]) >> 8;
-    out.push_back(static_cast<std::uint8_t>(high));
+    dst[pos++] = static_cast<std::uint8_t>(high);
   }
-  const std::size_t end = i + (length - out.size()) / 2;
-  for (; i < end; ++i) {
-    AppendU16Le(out, Pcm16Bits(audio.samples[i]));
-  }
-  if (out.size() < length) {
-    out.push_back(static_cast<std::uint8_t>(Pcm16Bits(audio.samples[i])));
+  const std::size_t pairs = (length - pos) / 2;
+  EncodePcm16Samples(audio.samples.data() + i, pairs, dst + pos);
+  i += pairs;
+  pos += pairs * 2u;
+  if (pos < length) {
+    dst[pos] = static_cast<std::uint8_t>(Pcm16Bits(audio.samples[i]) & 0xFFu);
   }
   return out;
 }
@@ -539,13 +549,33 @@ std::vector<std::uint8_t> EncodeWavPcm16Range(const AudioBuffer& audio,
 
 void WriteWavPcm16(const std::string& path, const AudioBuffer& audio) {
   const auto total = Pcm16Size(audio, "WriteWavPcm16");
-  const auto bytes = EncodePcm16Bytes(audio, total, 0, total);
+  const std::size_t data_bytes = total - kPcmHeaderBytes;
+  const std::size_t aligned_samples = data_bytes / 2u;
+
   std::ofstream out(std::filesystem::path(path), std::ios::binary);
   if (!out) {
     throw std::runtime_error("Failed to open WAV file for writing: " + path);
   }
-  out.write(reinterpret_cast<const char*>(bytes.data()),
-            static_cast<std::streamsize>(bytes.size()));
+  std::array<std::uint8_t, kPcmHeaderBytes> header{};
+  WritePcm16Header(audio, static_cast<std::uint32_t>(data_bytes),
+                   header.data());
+  out.write(reinterpret_cast<const char*>(header.data()),
+            static_cast<std::streamsize>(header.size()));
+
+  if (aligned_samples > 0 && out) {
+    constexpr std::size_t kChunkSamples = 128u * 1024u;  // 256 KB PCM16 chunk.
+    std::vector<std::uint8_t> chunk(
+        std::min(aligned_samples, kChunkSamples) * 2u);
+    std::size_t offset = 0;
+    while (offset < aligned_samples && out) {
+      const std::size_t count =
+          std::min(kChunkSamples, aligned_samples - offset);
+      EncodePcm16Samples(audio.samples.data() + offset, count, chunk.data());
+      out.write(reinterpret_cast<const char*>(chunk.data()),
+                static_cast<std::streamsize>(count * 2u));
+      offset += count;
+    }
+  }
   if (!out) {
     throw std::runtime_error("Error writing WAV PCM16 file: " + path);
   }

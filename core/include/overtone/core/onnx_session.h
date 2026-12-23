@@ -7,8 +7,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -24,9 +27,10 @@ namespace overtone::core {
 class OnnxSession {
  public:
   OnnxSession(const char* name, const std::string& model_path,
-              bool is_separator = false)
+              bool is_separator = false, bool disable_mem_pattern = false)
       : env_(ORT_LOGGING_LEVEL_WARNING, name),
         path_(model_path),
+        disable_mem_pattern_(disable_mem_pattern),
         selection_(onnx_ep_detail::FailedProviders()) {
     (void)is_separator;
     const bool cpu_only = IsOnnxCpuForced();
@@ -69,21 +73,28 @@ class OnnxSession {
           for (const auto& output : result) {
             const auto info = output.GetTensorTypeAndShapeInfo();
             const auto size = info.GetElementCount();
-            if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-                size == 0) {
-              throw Ort::Exception("Expected a nonempty float output",
-                                   ORT_INVALID_GRAPH);
+            const auto elem_type = info.GetElementType();
+            if (size == 0) {
+              throw Ort::Exception(
+                  "Expected a nonempty float or float16 output",
+                  ORT_INVALID_GRAPH);
             }
-            const float* data = output.GetTensorData<float>();
-            if (!data) {
-              throw Ort::Exception("Non-finite ONNX output", ORT_EP_FAIL);
-            }
-            for (std::size_t i = 0; i < size; ++i) {
-              const float x = data[i];
-              if (!std::isfinite(x)) {
-                throw Ort::Exception("Non-finite ONNX output", ORT_EP_FAIL);
-              }
-              if (x != 0.0f) any_output_nonzero = true;
+            if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+              static_assert(
+                  sizeof(float) == sizeof(std::uint32_t) &&
+                      std::numeric_limits<float>::is_iec559,
+                  "Expected 32-bit IEEE-754 float");
+              ValidateTensorBits<std::uint32_t, 0x7F800000u, 0x7FFFFFFFu>(
+                  output.GetTensorData<float>(), size, check_all_zero,
+                  &any_output_nonzero);
+            } else if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+              ValidateTensorBits<std::uint16_t, 0x7C00u, 0x7FFFu>(
+                  output.GetTensorRawData(), size, check_all_zero,
+                  &any_output_nonzero);
+            } else {
+              throw Ort::Exception(
+                  "Expected a nonempty float or float16 output",
+                  ORT_INVALID_GRAPH);
             }
           }
           if (check_all_zero && !any_output_nonzero &&
@@ -96,6 +107,44 @@ class OnnxSession {
   }
 
  private:
+  template <typename BitsT, BitsT kExpMask, BitsT kMagMask>
+  static void ValidateTensorBits(const void* raw, std::size_t size,
+                                 bool check_all_zero,
+                                 bool* any_output_nonzero) {
+    if (!raw) {
+      throw Ort::Exception("Non-finite ONNX output", ORT_EP_FAIL);
+    }
+    const auto* bytes = static_cast<const std::uint8_t*>(raw);
+    if (check_all_zero && !*any_output_nonzero) {
+      for (std::size_t i = 0; i < size; ++i) {
+        BitsT bits = 0;
+        std::memcpy(&bits, bytes + i * sizeof(BitsT), sizeof(bits));
+        if ((bits & kExpMask) == kExpMask) {
+          throw Ort::Exception("Non-finite ONNX output", ORT_EP_FAIL);
+        }
+        if ((bits & kMagMask) != 0) {
+          *any_output_nonzero = true;
+          for (std::size_t j = i + 1; j < size; ++j) {
+            BitsT rest = 0;
+            std::memcpy(&rest, bytes + j * sizeof(BitsT), sizeof(rest));
+            if ((rest & kExpMask) == kExpMask) {
+              throw Ort::Exception("Non-finite ONNX output", ORT_EP_FAIL);
+            }
+          }
+          break;
+        }
+      }
+      return;
+    }
+    for (std::size_t i = 0; i < size; ++i) {
+      BitsT bits = 0;
+      std::memcpy(&bits, bytes + i * sizeof(BitsT), sizeof(bits));
+      if ((bits & kExpMask) == kExpMask) {
+        throw Ort::Exception("Non-finite ONNX output", ORT_EP_FAIL);
+      }
+    }
+  }
+
   static bool HasInputSignal(const Ort::Value* inputs,
                              std::size_t input_count) {
     for (std::size_t i = 0; i < input_count; ++i) {
@@ -135,6 +184,9 @@ class OnnxSession {
   void Open(const std::string& provider) {
     auto opts = Options();
     if (provider == "CUDA") {
+      if (disable_mem_pattern_) {
+        opts.DisableMemPattern();
+      }
       OrtCUDAProviderOptions cuda_opts;
       cuda_opts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
       cuda_opts.arena_extend_strategy = 1;  // kSameAsRequested
@@ -161,6 +213,7 @@ class OnnxSession {
 
   Ort::Env env_;
   std::filesystem::path path_;
+  bool disable_mem_pattern_ = false;
   Ort::Session session_{nullptr};
   onnx_ep_detail::ProviderSelection selection_;
   mutable std::mutex mutex_;

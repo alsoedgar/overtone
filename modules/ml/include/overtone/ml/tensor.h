@@ -17,11 +17,13 @@ struct Tensor {
   std::vector<float> grad;
 
   Tensor() = default;
-  Tensor(int n_dim, int c_dim, int h_dim, int w_dim);
+  Tensor(int n_dim, int c_dim, int h_dim, int w_dim, bool allocate_grad = true);
 
-  static Tensor Zeros(int n_dim, int c_dim, int h_dim, int w_dim);
+  static Tensor Zeros(int n_dim, int c_dim, int h_dim, int w_dim,
+                      bool allocate_grad = true);
   static Tensor FromVector(int n_dim, int c_dim, int h_dim, int w_dim,
-                           std::vector<float> values);
+                           std::vector<float> values,
+                           bool allocate_grad = true);
 
   std::size_t size() const { return data.size(); }
   bool empty() const { return data.empty(); }
@@ -44,10 +46,14 @@ struct Tensor {
   }
 
   float& grad_at(int ni, int ci, int hi, int wi) {
+    EnsureGrad();
     return grad[index(ni, ci, hi, wi)];
   }
 
   float grad_at(int ni, int ci, int hi, int wi) const {
+    if (grad.empty()) {
+      return 0.0f;
+    }
     return grad[index(ni, ci, hi, wi)];
   }
 

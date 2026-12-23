@@ -1,14 +1,15 @@
 #ifndef OVT_RECOGNITION_DATABASE_H_
 #define OVT_RECOGNITION_DATABASE_H_
 
-#include "overtone/core/types.h"
-#include "overtone/recognition/fingerprint.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "overtone/core/types.h"
+#include "overtone/recognition/fingerprint.h"
 
 namespace overtone::recognition {
 

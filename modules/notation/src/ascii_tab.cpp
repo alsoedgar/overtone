@@ -23,7 +23,8 @@ std::vector<std::string> BuildStringLabels(const Tuning& tuning) {
     bool has_lower_duplicate = false;
     for (std::size_t j = 0; j < n; ++j) {
       if (j == i) continue;
-      if (overtone::core::PitchClassName(tuning.open_midi[j], false) == labels[i] &&
+      if (overtone::core::PitchClassName(tuning.open_midi[j], false) ==
+              labels[i] &&
           tuning.open_midi[j] < tuning.open_midi[i]) {
         has_lower_duplicate = true;
         break;
@@ -44,9 +45,9 @@ std::vector<std::string> BuildStringLabels(const Tuning& tuning) {
 
 }  // namespace
 
-std::string RenderAsciiTab(const std::vector<overtone::core::TabNote>& tab_notes,
-                           const Tuning& tuning, int divisions,
-                           int beats_per_measure, int chars_per_measure) {
+std::string RenderAsciiTab(
+    const std::vector<overtone::core::TabNote>& tab_notes, const Tuning& tuning,
+    int divisions, int beats_per_measure, int chars_per_measure) {
   const std::size_t num_strings = tuning.open_midi.size();
   if (num_strings == 0) return {};
 
@@ -70,9 +71,9 @@ std::string RenderAsciiTab(const std::vector<overtone::core::TabNote>& tab_notes
 
   std::vector<std::vector<std::string>> grid(
       static_cast<std::size_t>(num_measures),
-      std::vector<std::string>(num_strings, std::string(
-                                                static_cast<std::size_t>(measure_width),
-                                                '-')));
+      std::vector<std::string>(
+          num_strings,
+          std::string(static_cast<std::size_t>(measure_width), '-')));
 
   for (const auto& tn : tab_notes) {
     const int s_idx = tn.string_number - 1;
@@ -83,7 +84,8 @@ std::string RenderAsciiTab(const std::vector<overtone::core::TabNote>& tab_notes
     const int local_tick = tick - m_idx * ticks_per_measure;
     const std::string fret_str = std::to_string(std::max(0, tn.fret));
     int col = (local_tick * measure_width) / ticks_per_measure;
-    const int max_col = std::max(0, measure_width - static_cast<int>(fret_str.size()));
+    const int max_col =
+        std::max(0, measure_width - static_cast<int>(fret_str.size()));
     col = std::clamp(col, 0, max_col);
 
     auto& row = grid[static_cast<std::size_t>(m_idx)]
@@ -172,7 +174,8 @@ std::string RenderScrollingAsciiTab(
   std::vector<std::vector<CellNote>> notes_at(
       static_cast<std::size_t>(window_ticks),
       std::vector<CellNote>(num_strings, {-1, -1.0f}));
-  std::vector<bool> tick_has_note(static_cast<std::size_t>(window_ticks), false);
+  std::vector<bool> tick_has_note(static_cast<std::size_t>(window_ticks),
+                                  false);
   std::vector<int> tick_digit_w(static_cast<std::size_t>(window_ticks), 1);
 
   for (const auto& tn : tab_notes) {
@@ -191,7 +194,8 @@ std::string RenderScrollingAsciiTab(
   }
 
   auto is_bar_before = [&](int local_tick) -> bool {
-    return local_tick > 0 && ((start_tick + local_tick) % ticks_per_measure == 0);
+    return local_tick > 0 &&
+           ((start_tick + local_tick) % ticks_per_measure == 0);
   };
 
   int num_bars = 0;
@@ -229,7 +233,8 @@ std::string RenderScrollingAsciiTab(
   auto init_grid = [&](int w) {
     body_width = w;
     rows.assign(num_strings, std::string(static_cast<std::size_t>(w), '-'));
-    occupied.assign(num_strings, std::vector<bool>(static_cast<std::size_t>(w), false));
+    occupied.assign(num_strings,
+                    std::vector<bool>(static_cast<std::size_t>(w), false));
   };
 
   if (min_total_with_sep <= body_budget || min_total_no_sep <= body_budget) {
@@ -286,7 +291,8 @@ std::string RenderScrollingAsciiTab(
       const int prop = std::clamp(
           (i * body_budget) / window_ticks, 0, body_budget - 1);
       tick_col[static_cast<std::size_t>(i)] = prop;
-      if (is_bar_before(i) && body_budget >= 4 && !is_bar[static_cast<std::size_t>(prop)]) {
+      if (is_bar_before(i) && body_budget >= 4 &&
+          !is_bar[static_cast<std::size_t>(prop)]) {
         is_bar[static_cast<std::size_t>(prop)] = true;
         bar_cols.push_back(prop);
         for (std::size_t s = 0; s < num_strings; ++s) {
@@ -296,7 +302,8 @@ std::string RenderScrollingAsciiTab(
       }
     }
 
-    auto can_place = [&](std::size_t s, int pos, int len, bool require_pad) -> bool {
+    auto can_place = [&](std::size_t s, int pos, int len,
+                         bool require_pad) -> bool {
       if (pos < 0 || pos + len > body_width) return false;
       for (int k = 0; k < len; ++k) {
         if (occupied[s][static_cast<std::size_t>(pos + k)]) return false;
@@ -351,7 +358,8 @@ std::string RenderScrollingAsciiTab(
 
   const int playhead_col =
       (options.playhead_tick >= start_tick && options.playhead_tick < end_tick)
-          ? tick_col[static_cast<std::size_t>(options.playhead_tick - start_tick)]
+          ? tick_col[static_cast<std::size_t>(options.playhead_tick -
+                                              start_tick)]
           : -1;
 
   std::ostringstream out;
@@ -370,7 +378,8 @@ std::string RenderScrollingAsciiTab(
       const int beat_num = ((abs_tick / safe_div) % safe_bpm) + 1;
       const std::string label = std::to_string(beat_num);
       const int col = tick_col[static_cast<std::size_t>(i)];
-      bool fits = (col >= 0 && col + static_cast<int>(label.size()) <= body_width);
+      bool fits =
+          (col >= 0 && col + static_cast<int>(label.size()) <= body_width);
       if (fits) {
         for (std::size_t k = 0; k < label.size(); ++k) {
           if (ruler[static_cast<std::size_t>(col) + k] != ' ') {

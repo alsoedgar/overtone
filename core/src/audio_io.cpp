@@ -1,9 +1,5 @@
 #include "overtone/core/audio_io.h"
 
-#include "overtone/core/dsp.h"
-#include "overtone/core/process.h"
-#include "overtone/core/wav.h"
-
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -19,6 +15,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "overtone/core/dsp.h"
+#include "overtone/core/process.h"
+#include "overtone/core/wav.h"
 
 namespace overtone::core {
 namespace {
@@ -196,7 +196,8 @@ AudioFormat DetectAudioFormatFromBytes(const std::uint8_t* data,
   if (size >= 4 && std::memcmp(data, "OggS", 4) == 0) {
     // RFC 7845: Ogg page segment count is at byte 26; packet payload follows.
     if (size >= 27) {
-      const std::size_t payload_offset = 27u + static_cast<std::size_t>(data[26]);
+      const std::size_t payload_offset =
+          27u + static_cast<std::size_t>(data[26]);
       if (size >= payload_offset + 8u &&
           std::memcmp(data + payload_offset, "OpusHead", 8) == 0) {
         return AudioFormat::kOpus;
@@ -208,8 +209,10 @@ AudioFormat DetectAudioFormatFromBytes(const std::uint8_t* data,
     return AudioFormat::kMp3;
   }
   if (size >= 3 && data[0] == 0xFFu && (data[1] & 0xE0u) == 0xE0u) {
-    const std::uint8_t version = static_cast<std::uint8_t>((data[1] >> 3) & 0x03u);
-    const std::uint8_t layer = static_cast<std::uint8_t>((data[1] >> 1) & 0x03u);
+    const std::uint8_t version =
+        static_cast<std::uint8_t>((data[1] >> 3) & 0x03u);
+    const std::uint8_t layer =
+        static_cast<std::uint8_t>((data[1] >> 1) & 0x03u);
     const std::uint8_t bitrate_idx =
         static_cast<std::uint8_t>((data[2] >> 4) & 0x0Fu);
     const std::uint8_t sr_idx =
@@ -286,12 +289,14 @@ AudioBuffer WavDecoder::Decode(const std::string& path,
             ParseWavHeader(in, static_cast<std::uint64_t>(end_pos));
         if (hdr.data_size != 0xFFFFFFFFu && hdr.bits_per_sample >= 8 &&
             hdr.channels > 0 && hdr.sample_rate > 0) {
-          const std::size_t bps = static_cast<std::size_t>(hdr.bits_per_sample / 8);
+          const std::size_t bps =
+              static_cast<std::size_t>(hdr.bits_per_sample / 8);
           const double frames = static_cast<double>(hdr.data_size) /
                                 (static_cast<double>(bps) * hdr.channels);
-          const double out_ch = options.target_channels > 0
-                                    ? static_cast<double>(options.target_channels)
-                                    : static_cast<double>(hdr.channels);
+          const double out_ch =
+              options.target_channels > 0
+                  ? static_cast<double>(options.target_channels)
+                  : static_cast<double>(hdr.channels);
           const double out_frames =
               options.target_sample_rate > 0
                   ? frames * (static_cast<double>(options.target_sample_rate) /

@@ -1,10 +1,11 @@
 #ifndef OVT_NOTATION_KEY_ESTIMATOR_H_
 #define OVT_NOTATION_KEY_ESTIMATOR_H_
 
-#include "overtone/core/types.h"
 
 #include <array>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::notation {
 

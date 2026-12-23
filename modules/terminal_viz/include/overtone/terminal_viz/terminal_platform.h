@@ -1,6 +1,10 @@
 #ifndef OVT_TERMINAL_VIZ_TERMINAL_PLATFORM_H_
 #define OVT_TERMINAL_VIZ_TERMINAL_PLATFORM_H_
 
+
+#include <cstddef>
+#include <cstdint>
+
 namespace overtone::terminal_viz {
 
 struct TerminalSize {
@@ -29,7 +33,7 @@ class TerminalSession {
  private:
   bool ansi_active_ = false;
   bool alt_screen_entered_ = false;
-  unsigned long prev_console_mode_ = 0;
+  std::uint32_t prev_console_mode_ = 0;
   unsigned int prev_output_cp_ = 0;
   bool saved_win_state_ = false;
 };

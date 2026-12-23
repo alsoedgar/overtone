@@ -1,11 +1,12 @@
 #ifndef OVT_TRANSCRIPTION_YIN_TRACKER_H_
 #define OVT_TRANSCRIPTION_YIN_TRACKER_H_
 
-#include "overtone/core/types.h"
-#include "overtone/transcription/onset_detector.h"
 
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
+#include "overtone/transcription/onset_detector.h"
 
 namespace overtone::transcription {
 
@@ -28,8 +29,8 @@ struct PitchFrame {
 // Monophonic pitch estimation following de Cheveigne & Kawahara (2002):
 // difference function, cumulative mean normalized difference (CMNDF),
 // absolute-threshold valley search, and parabolic lag interpolation.
-std::vector<PitchFrame> EstimateYinPitch(const overtone::core::AudioBuffer& audio,
-                                         const YinConfig& config = {});
+std::vector<PitchFrame> EstimateYinPitch(
+    const overtone::core::AudioBuffer& audio, const YinConfig& config = {});
 
 class YinTranscriber : public overtone::core::Transcriber {
  public:

@@ -1,8 +1,3 @@
-#include "overtone/core/synth.h"
-#include "overtone/recognition/database.h"
-#include "overtone/recognition/fingerprint.h"
-#include "overtone/test/check.h"
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -13,7 +8,13 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include "overtone/core/synth.h"
+#include "overtone/recognition/database.h"
+#include "overtone/recognition/fingerprint.h"
+#include "overtone/test/check.h"
 
 using overtone::core::AddDrumHit;
 using overtone::core::AddWhiteNoiseSnr;
@@ -240,7 +241,8 @@ const CatalogFixture& GetCatalog() {
     CatalogFixture f;
     for (std::uint32_t i = 0; i < 5; ++i) {
       AudioBuffer track = MakeCatalogTrack(1000u + i * 137u);
-      const std::uint32_t tid = f.db.AddTrack("track_" + std::to_string(i), track);
+      const std::uint32_t tid =
+          f.db.AddTrack("track_" + std::to_string(i), track);
       OVT_EXPECT_EQ(tid, i);
       f.tracks.push_back(std::move(track));
     }
@@ -369,14 +371,16 @@ OVT_TEST(non_matching_audio_scores_lower) {
   const auto unseen_results = catalog.db.Match(unseen_track, 3);
   if (!unseen_results.empty()) {
     OVT_EXPECT_TRUE(unseen_results[0].confidence * 4.0 < true_match.confidence);
-    OVT_EXPECT_TRUE(unseen_results[0].aligned_hits * 4 < true_match.aligned_hits);
+    OVT_EXPECT_TRUE(unseen_results[0].aligned_hits * 4 <
+                    true_match.aligned_hits);
   }
 
   const AudioBuffer white_noise = MakeWhiteNoise(4.0, 44100, 4242u);
   const auto noise_results = catalog.db.Match(white_noise, 3);
   if (!noise_results.empty()) {
     OVT_EXPECT_TRUE(noise_results[0].confidence * 4.0 < true_match.confidence);
-    OVT_EXPECT_TRUE(noise_results[0].aligned_hits * 4 < true_match.aligned_hits);
+    OVT_EXPECT_TRUE(noise_results[0].aligned_hits * 4 <
+                    true_match.aligned_hits);
   }
 }
 
@@ -440,7 +444,8 @@ OVT_TEST(binary_save_load_roundtrip_and_validation) {
 
   // Corrupt magic header must fail without overwriting the loaded database.
   {
-    std::fstream patch(tmp_path, std::ios::in | std::ios::out | std::ios::binary);
+    std::fstream patch(tmp_path,
+                       std::ios::in | std::ios::out | std::ios::binary);
     const char bad = 'X';
     patch.seekp(0);
     patch.write(&bad, 1);
@@ -538,7 +543,8 @@ OVT_TEST(eq_tilt_and_gain_scaling_robustness) {
   constexpr double kEndSec = 6.80;
   const AudioBuffer clean = catalog.tracks[1].Slice(kStartSec, kEndSec);
 
-  const AudioBuffer tilted_quiet = ScaleAudio(ApplyHighFreqTilt(clean, 0.65f), 0.1f);
+  const AudioBuffer tilted_quiet =
+      ScaleAudio(ApplyHighFreqTilt(clean, 0.65f), 0.1f);
   const auto tilted_results = catalog.db.Match(tilted_quiet, 5);
   OVT_EXPECT_TRUE(!tilted_results.empty());
   OVT_EXPECT_EQ(tilted_results[0].track_id, 1u);

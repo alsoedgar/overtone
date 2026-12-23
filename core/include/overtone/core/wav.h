@@ -1,13 +1,14 @@
 #ifndef OVT_CORE_WAV_H_
 #define OVT_CORE_WAV_H_
 
-#include "overtone/core/types.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <istream>
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::core {
 

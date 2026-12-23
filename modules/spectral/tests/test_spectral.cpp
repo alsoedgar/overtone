@@ -1,13 +1,13 @@
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <vector>
+
 #include "overtone/core/dsp.h"
 #include "overtone/core/synth.h"
 #include "overtone/spectral/cqt.h"
 #include "overtone/spectral/peak_refinement.h"
 #include "overtone/test/check.h"
-
-#include <algorithm>
-#include <cmath>
-#include <numbers>
-#include <vector>
 
 namespace {
 
@@ -23,7 +23,8 @@ overtone::core::AudioBuffer MakeSine(double freq_hz, int sample_rate,
   buf.samples.resize(n);
   for (std::size_t i = 0; i < n; ++i) {
     const double t = static_cast<double>(i) / static_cast<double>(sample_rate);
-    buf.samples[i] = amplitude * static_cast<float>(std::sin(kTwoPi * freq_hz * t));
+    buf.samples[i] =
+        amplitude * static_cast<float>(std::sin(kTwoPi * freq_hz * t));
   }
   return buf;
 }
@@ -127,7 +128,8 @@ OVT_TEST(CqtPureSinePeakAccuracy) {
     const int mid_frame = cqt.num_frames / 2;
     const int peak_bin = ArgMaxBin(cqt, mid_frame);
     const double expected_bin =
-        (overtone::core::HzToMidi(freq_hz) - cfg.min_midi) * cfg.bins_per_semitone;
+        (overtone::core::HzToMidi(freq_hz) - cfg.min_midi) *
+        cfg.bins_per_semitone;
     OVT_EXPECT_TRUE(std::abs(static_cast<double>(peak_bin) - expected_bin) <=
                     1.0);
     OVT_EXPECT_TRUE(PeakCentsError(cqt, mid_frame, freq_hz) < 10.0);
@@ -147,7 +149,8 @@ OVT_TEST(HarmonicCqtCapturesHarmonicsConsistently) {
   const std::vector<float> amps = {0.8f, 0.6f, 0.4f};
   const auto audio = MakeHarmonicTone(440.0, amps, cfg.sample_rate, 1.0);
   const std::vector<float> harmonics = {1.0f, 2.0f, 3.0f};
-  const auto hcqt = overtone::spectral::ComputeHarmonicCqt(audio, harmonics, cfg);
+  const auto hcqt =
+      overtone::spectral::ComputeHarmonicCqt(audio, harmonics, cfg);
 
   OVT_EXPECT_EQ(static_cast<int>(hcqt.size()), 3);
   const int mid_frame = hcqt[0].num_frames / 2;
@@ -214,7 +217,8 @@ OVT_TEST(PhaseVocoderRecoversOffBinTone) {
   const auto audio = MakeSine(kTargetHz, kSampleRate, 0.5, 0.9f);
   const auto spec = overtone::core::Stft(audio, kFftSize, kHopSize,
                                     overtone::core::WindowType::kHann);
-  const auto inst_freq = overtone::spectral::EstimateInstantaneousFrequencies(spec);
+  const auto inst_freq =
+      overtone::spectral::EstimateInstantaneousFrequencies(spec);
 
   OVT_EXPECT_EQ(static_cast<int>(inst_freq.size()),
                 spec.num_frames * spec.num_bins);
@@ -261,12 +265,14 @@ OVT_TEST(EstimateTuningCentsOffsetDetectsReferencePitch) {
   constexpr int kFftSize = 2048;
   constexpr int kHopSize = 512;
 
-  OVT_EXPECT_NEAR(overtone::spectral::ComputeCentsError(440.0, 440.0), 0.0, 1e-9);
+  OVT_EXPECT_NEAR(overtone::spectral::ComputeCentsError(440.0, 440.0), 0.0,
+                  1e-9);
   OVT_EXPECT_NEAR(overtone::spectral::ComputeCentsError(432.0, 440.0), -31.7667,
                   1e-3);
   OVT_EXPECT_NEAR(overtone::spectral::ComputeCentsError(446.0, 440.0), 23.4482,
                   1e-3);
-  OVT_EXPECT_NEAR(overtone::spectral::ComputeCentsError(432.0, 432.0), 0.0, 1e-9);
+  OVT_EXPECT_NEAR(overtone::spectral::ComputeCentsError(432.0, 432.0), 0.0,
+                  1e-9);
   OVT_EXPECT_EQ(overtone::spectral::ComputeCentsError(0.0), 0.0);
 
   const auto spec_440 = overtone::core::Stft(
@@ -299,7 +305,8 @@ OVT_TEST(EstimateTuningCentsOffsetDetectsReferencePitch) {
   silent_spec.data.assign(static_cast<std::size_t>(silent_spec.num_frames) *
                               static_cast<std::size_t>(silent_spec.num_bins),
                           {0.0f, 0.0f});
-  OVT_EXPECT_EQ(overtone::spectral::EstimateTuningCentsOffset(silent_spec), 0.0);
+  OVT_EXPECT_EQ(overtone::spectral::EstimateTuningCentsOffset(silent_spec),
+                0.0);
 }
 
 OVT_TEST(CqtSubOctaveSpanHandlesRefBinsSafely) {
@@ -318,8 +325,8 @@ OVT_TEST(CqtSubOctaveSpanHandlesRefBinsSafely) {
   const int mid_frame = cqt.num_frames / 2;
   const int expected_bin = (64 - 60) * 3;
   OVT_EXPECT_EQ(ArgMaxBin(cqt, mid_frame), expected_bin);
-  OVT_EXPECT_TRUE(PeakCentsError(cqt, mid_frame, overtone::core::MidiToHz(64.0)) <
-                  10.0);
+  OVT_EXPECT_TRUE(
+      PeakCentsError(cqt, mid_frame, overtone::core::MidiToHz(64.0)) < 10.0);
 }
 
 OVT_MAIN()

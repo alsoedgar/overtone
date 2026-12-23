@@ -1,13 +1,13 @@
-#include "overtone/cnn_transcriber/cqt_cnn.h"
-#include "overtone/core/synth.h"
-#include "overtone/ml/optimizer.h"
-#include "overtone/test/check.h"
-
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <string>
 #include <vector>
+
+#include "overtone/cnn_transcriber/cqt_cnn.h"
+#include "overtone/core/synth.h"
+#include "overtone/ml/optimizer.h"
+#include "overtone/test/check.h"
 
 namespace {
 
@@ -19,7 +19,8 @@ double L2Norm(const std::vector<float>& v) {
   return std::sqrt(sum);
 }
 
-bool ContainsPitch(const std::vector<overtone::core::NoteEvent>& notes, int midi) {
+bool ContainsPitch(const std::vector<overtone::core::NoteEvent>& notes,
+                   int midi) {
   for (const auto& n : notes) {
     if (n.midi_pitch == midi) {
       return true;
@@ -43,8 +44,8 @@ OVT_TEST(NonzeroGradientsAllConvLayers) {
   const overtone::cnn_transcriber::CqtFeatureSet feat =
       overtone::cnn_transcriber::ExtractCqtFeatures(audio, cfg);
 
-  const overtone::ml::Tensor x =
-      overtone::cnn_transcriber::BuildContextBatch(feat, {4, 10}, cfg.context_frames);
+  const overtone::ml::Tensor x = overtone::cnn_transcriber::BuildContextBatch(
+      feat, {4, 10}, cfg.context_frames);
   overtone::ml::Tensor y_frame(2, cfg.num_pitches, 1, 1);
   overtone::ml::Tensor y_onset(2, cfg.num_pitches, 1, 1);
   y_frame.at(0, 60 - cfg.min_midi, 0, 0) = 1.0f;
@@ -134,8 +135,8 @@ OVT_TEST(ShortTrainingReducesLossSharply) {
       }
     }
   }
-  const overtone::ml::Tensor x =
-      overtone::cnn_transcriber::BuildContextBatch(feat, frames, cfg.context_frames);
+  const overtone::ml::Tensor x = overtone::cnn_transcriber::BuildContextBatch(
+      feat, frames, cfg.context_frames);
 
   float initial_loss = 0.0f;
   float final_loss = 0.0f;

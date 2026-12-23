@@ -1,14 +1,15 @@
 #include "dataset.h"
 
-#include "overtone/core/dsp.h"
-#include "overtone/core/synth.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <numbers>
 #include <random>
+#include <utility>
 #include <vector>
+
+#include "overtone/core/dsp.h"
+#include "overtone/core/synth.h"
 
 namespace overtone::unet_separator {
 namespace {
@@ -66,14 +67,16 @@ AudioBuffer SynthVibratoMelody(std::mt19937& rng, int sample_rate,
   while (t_cur + 0.12 < duration_sec) {
     const double note_len = std::min(dur_dist(rng), duration_sec - t_cur);
     const int midi = 57 + root_pc + 12 * oct_dist(rng) + scale[deg_dist(rng)];
-    const double base_hz = MidiToHz(static_cast<double>(std::clamp(midi, 55, 78)));
+    const double base_hz =
+        MidiToHz(static_cast<double>(std::clamp(midi, 55, 78)));
     const float note_amp = gain * amp_dist(rng);
 
     const std::size_t f0 =
         static_cast<std::size_t>(t_cur * static_cast<double>(sample_rate));
-    const std::size_t f1 = std::min(
-        total_frames,
-        static_cast<std::size_t>((t_cur + note_len) * static_cast<double>(sample_rate)));
+    const std::size_t f1 =
+        std::min(total_frames,
+                 static_cast<std::size_t>((t_cur + note_len) *
+                                          static_cast<double>(sample_rate)));
     const std::size_t len = (f1 > f0) ? (f1 - f0) : 0;
     const std::size_t attack = std::min<std::size_t>(
         len / 3 + 1, static_cast<std::size_t>(0.025 * sample_rate));
@@ -94,9 +97,11 @@ AudioBuffer SynthVibratoMelody(std::mt19937& rng, int sample_rate,
     }
     if (wsum > 0.0) {
       for (std::size_t i = 0; i < len; ++i) {
-        const double t = static_cast<double>(i) / static_cast<double>(sample_rate);
+        const double t =
+            static_cast<double>(i) / static_cast<double>(sample_rate);
         const double vib_onset = std::min(1.0, t / 0.06);
-        const double cents = vib_onset * vib_cents * std::sin(kTwoPi * vib_rate * t);
+        const double cents =
+            vib_onset * vib_cents * std::sin(kTwoPi * vib_rate * t);
         const double inst_hz = base_hz * std::pow(2.0, cents / 1200.0);
         phase += kTwoPi * inst_hz / static_cast<double>(sample_rate);
 
@@ -112,8 +117,8 @@ AudioBuffer SynthVibratoMelody(std::mt19937& rng, int sample_rate,
           if (h_weights[h - 1] == 0.0) break;
           sample += h_weights[h - 1] * std::sin(phase * static_cast<double>(h));
         }
-        out.samples[f0 + i] +=
-            static_cast<float>((sample / wsum) * env * static_cast<double>(note_amp));
+        out.samples[f0 + i] += static_cast<float>(
+            (sample / wsum) * env * static_cast<double>(note_amp));
       }
     }
     t_cur += note_len + gap_dist(rng);
@@ -135,7 +140,8 @@ AudioBuffer SynthBassline(std::mt19937& rng, int sample_rate,
   int step = 0;
   while (t_cur < duration_sec) {
     const double step_len = (step % 3 == 0) ? beat_sec : 0.5 * beat_sec;
-    const double end = std::min(duration_sec, t_cur + step_len * duty_dist(rng));
+    const double end =
+        std::min(duration_sec, t_cur + step_len * duty_dist(rng));
     const int deg = (step == 0) ? 0 : deg_dist(rng);
     const int midi = std::clamp(31 + root_pc + scale[deg], 28, 49);
     notes.push_back(SynthNoteSpec{
@@ -301,14 +307,17 @@ std::vector<SpectralPatchSample> ExtractPatchesFromClips(
                                       config.hop_size, WindowType::kHann);
     if (mix_spec.num_frames < patch_frames) continue;
 
-    const Spectrogram v_spec = Stft(pad_audio(clip.stems.vocals), config.fft_size,
-                                    config.hop_size, WindowType::kHann);
+    const Spectrogram v_spec =
+        Stft(pad_audio(clip.stems.vocals), config.fft_size, config.hop_size,
+             WindowType::kHann);
     const Spectrogram b_spec = Stft(pad_audio(clip.stems.bass), config.fft_size,
                                     config.hop_size, WindowType::kHann);
-    const Spectrogram d_spec = Stft(pad_audio(clip.stems.drums), config.fft_size,
-                                    config.hop_size, WindowType::kHann);
-    const Spectrogram o_spec = Stft(pad_audio(clip.stems.other), config.fft_size,
-                                    config.hop_size, WindowType::kHann);
+    const Spectrogram d_spec =
+        Stft(pad_audio(clip.stems.drums), config.fft_size, config.hop_size,
+             WindowType::kHann);
+    const Spectrogram o_spec =
+        Stft(pad_audio(clip.stems.other), config.fft_size, config.hop_size,
+             WindowType::kHann);
 
     const std::vector<float> mix_pow = ComputeBandPower(mix_spec, mapping);
     const std::vector<float> stem_pow[kNumStems] = {

@@ -1,11 +1,12 @@
 #ifndef OVT_CORE_DSP_H_
 #define OVT_CORE_DSP_H_
 
-#include "overtone/core/types.h"
 
 #include <complex>
 #include <cstddef>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::core {
 
@@ -38,8 +39,8 @@ class FftPlan {
   // size() / 2 + 1 Hermitian bins to |out_bins|.
   void ExecuteReal(const float* in, std::complex<float>* out_bins) const;
 
-  // Executes a complex-to-real inverse FFT on |in_bins| (length size() / 2 + 1),
-  // writing size() real samples to |out|.
+  // Executes a complex-to-real inverse FFT on |in_bins|
+  // (length size() / 2 + 1), writing size() real samples to |out|.
   void ExecuteInverseReal(const std::complex<float>* in_bins, float* out) const;
 
  private:
@@ -62,11 +63,14 @@ class FftPlan {
 // inverse transform divides by buf.size().
 void FftInPlace(std::vector<std::complex<float>>& buf, bool inverse = false);
 
-// Computes forward STFT using a periodic analysis window (mixes stereo to mono).
+// Computes forward STFT using a periodic analysis window (mixes stereo to
+// mono).
 Spectrogram Stft(const AudioBuffer& input, int fft_size = 2048,
-                 int hop_size = 512, WindowType window_type = WindowType::kHann);
+                 int hop_size = 512,
+                 WindowType window_type = WindowType::kHann);
 
-// Inverse STFT using squared-window overlap-add normalization for COLA accuracy.
+// Inverse STFT using squared-window overlap-add normalization for COLA
+// accuracy.
 AudioBuffer Istft(const Spectrogram& spec, int expected_num_frames = -1,
                   WindowType window_type = WindowType::kHann);
 

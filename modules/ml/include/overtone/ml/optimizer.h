@@ -1,10 +1,11 @@
 #ifndef OVT_ML_OPTIMIZER_H_
 #define OVT_ML_OPTIMIZER_H_
 
-#include "overtone/ml/tensor.h"
 
 #include <cstdint>
 #include <vector>
+
+#include "overtone/ml/tensor.h"
 
 namespace overtone::ml {
 

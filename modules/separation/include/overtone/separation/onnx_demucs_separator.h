@@ -1,11 +1,12 @@
 #ifndef OVT_SEPARATION_ONNX_DEMUCS_SEPARATOR_H_
 #define OVT_SEPARATION_ONNX_DEMUCS_SEPARATOR_H_
 
-#include "overtone/core/types.h"
-
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+
+#include "overtone/core/types.h"
 
 namespace overtone::separation {
 
@@ -29,9 +30,16 @@ class OnnxDemucsSeparator : public overtone::core::Separator {
   OnnxDemucsSeparator& operator=(OnnxDemucsSeparator&& other) noexcept;
 
   static bool IsAvailable();
+  static std::string DetectExecutionProvider();
+  static bool IsGpuAvailable();
 
   std::string Name() const override;
-  overtone::core::StemSet Separate(const overtone::core::AudioBuffer& mix) const override;
+  std::string ActiveProvider() const;
+  overtone::core::StemSet Separate(
+      const overtone::core::AudioBuffer& mix) const override;
+  overtone::core::StemSet SeparateWithProgress(
+      const overtone::core::AudioBuffer& mix,
+      const std::function<void(int done, int total)>& on_progress) const;
 
   const std::string& model_path() const { return model_path_; }
   const DemucsConfig& config() const { return config_; }
@@ -41,7 +49,7 @@ class OnnxDemucsSeparator : public overtone::core::Separator {
 
   std::string model_path_;
   DemucsConfig config_;
-  mutable std::unique_ptr<Impl> impl_;
+  mutable std::shared_ptr<Impl> impl_;
   mutable std::mutex impl_mutex_;
 };
 

@@ -1,12 +1,13 @@
 #ifndef OVT_NOTATION_TAB_SOLVER_H_
 #define OVT_NOTATION_TAB_SOLVER_H_
 
-#include "overtone/core/types.h"
-#include "overtone/notation/quantizer.h"
 
 #include <cstddef>
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
+#include "overtone/notation/quantizer.h"
 
 namespace overtone::notation {
 

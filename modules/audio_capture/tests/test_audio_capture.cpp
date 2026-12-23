@@ -1,8 +1,7 @@
-#include "overtone/audio_capture/capture_device.h"
-
 #include <stdexcept>
 #include <vector>
 
+#include "overtone/audio_capture/capture_device.h"
 #include "overtone/test/check.h"
 
 OVT_TEST(CaptureConfigValidationAndRingBuffer) {

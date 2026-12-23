@@ -9,6 +9,13 @@ import {
   safeExternalHref,
 } from './api';
 import {
+  LiveCaptionEngine,
+  alignLinesToPhrases,
+  formatLrc,
+  formatPlainLyrics,
+  parseLrc,
+} from './captions';
+import {
   LiveTranscriptTracker,
   YinPitchDetector,
   formatPositionLabel,
@@ -30,10 +37,14 @@ import type {
   DominantFreq,
   ImportUrlLink,
   ImportUrlResponse,
+  LyricLine,
+  LyricsResponse,
+  ProgressSnapshot,
   ScoreData,
   ScoreViewMode,
   ServerStatus,
   TabNote,
+  VocalPhrase,
 } from './types';
 
 const ALL_STEM_NAMES = ['vocals', 'guitar', 'piano', 'bass', 'drums', 'other'] as const;
@@ -123,11 +134,34 @@ const state = {
   recBlobSource: null as 'mic' | 'tab' | null,
   recPreviewPlaying: false,
   lastModeBadgeKey: '',
+  progressTimer: 0,
+  progressHideTimer: 0,
+  progressInFlight: false,
+  progressStartMs: 0,
+  progressFallbackLabel: '',
+  lyricLines: [] as LyricLine[],
+  vocalPhrases: [] as VocalPhrase[],
+  activeLyricIdx: -1,
+  lyricRowEls: [] as HTMLButtonElement[],
+  liveCaptionsOn: false,
+  lyricsEditorOpen: false,
+  lyricsSaveTimer: 0,
+  lyricsDirtySave: false,
+  captionClockStartMs: 0,
 };
 
 const yinDetector = new YinPitchDetector();
 const liveTracker = new LiveTranscriptTracker(40);
 const synthEngine = new ScoreSynthEngine();
+const captionEngine = new LiveCaptionEngine();
+
+function getPipelineValues(): { instrument: string; separator: string; transcriber: string } {
+  return {
+    instrument: el<HTMLSelectElement>('selInstrument').value || 'guitar',
+    separator: el<HTMLSelectElement>('selSeparator').value || 'hpss',
+    transcriber: el<HTMLSelectElement>('selTranscriber').value || 'poly',
+  };
+}
 
 function el<K extends HTMLElement>(id: string): K {
   return document.getElementById(id) as K;
@@ -340,6 +374,8 @@ function updateToolStatus(st?: ServerStatus): void {
   const ytEl = el('stYtdlp');
   const modeEl = el('stUrlMode');
   const modeLabel = el('stUrlModeLabel');
+  const onnxEl = el('stOnnx');
+  const onnxLabel = el('stOnnxLabel');
 
   const apply = (node: HTMLElement, stateClass: 'is-ok' | 'is-warn' | 'is-off', title: string) => {
     node.classList.remove('is-ok', 'is-warn', 'is-off');
@@ -352,6 +388,8 @@ function updateToolStatus(st?: ServerStatus): void {
     apply(ytEl, 'is-off', 'yt-dlp status unknown');
     apply(modeEl, 'is-off', 'URL import status unknown');
     modeLabel.textContent = 'url: --';
+    apply(onnxEl, 'is-off', 'ONNX execution provider status unknown');
+    onnxLabel.textContent = 'ONNX: --';
     updateOnnxOption('selSeparator', undefined, 'ONNX (HTDemucs)', 'hpss');
     updateOnnxOption('selTranscriber', undefined, 'ONNX (Basic Pitch)', 'poly');
     return;
@@ -417,6 +455,440 @@ function updateToolStatus(st?: ServerStatus): void {
     apply(modeEl, 'is-off', 'URL import mode not reported');
     modeLabel.textContent = 'url: --';
   }
+
+  const provider = (st.onnx_provider ?? '').trim();
+  const isGpu =
+    st.onnx_gpu_available === true ||
+    (provider.length > 0 && provider.toUpperCase() !== 'CPU' && provider.toLowerCase() !== 'none');
+  if (isGpu && provider && provider.toLowerCase() !== 'none') {
+    apply(
+      onnxEl,
+      'is-ok',
+      `GPU acceleration active via ${provider} execution provider`,
+    );
+    onnxLabel.textContent = `GPU: ${provider}`;
+  } else if (provider.toUpperCase() === 'CPU' || st.onnx_available === true) {
+    apply(
+      onnxEl,
+      'is-warn',
+      'ONNX Runtime running on CPU (no GPU execution provider active)',
+    );
+    onnxLabel.textContent = 'ONNX: CPU';
+  } else {
+    apply(
+      onnxEl,
+      'is-off',
+      'ONNX Runtime unavailable; built-in DSP pipelines are active',
+    );
+    onnxLabel.textContent = 'ONNX: off';
+  }
+}
+
+function renderProgressUi(
+  percent: number,
+  stage: string,
+  elapsedSec: number,
+  indeterminate: boolean,
+  done = false,
+): void {
+  const wrap = el('progressWrap');
+  const clampedPct = clamp(Math.round(Number.isFinite(percent) ? percent : 0), 0, 100);
+  wrap.classList.remove('hidden');
+  wrap.classList.toggle('is-indeterminate', indeterminate && !done);
+  wrap.classList.toggle('is-done', done);
+  wrap.setAttribute('aria-valuenow', String(clampedPct));
+  el('progressStage').textContent = stage || 'Working…';
+  el('progressPct').textContent = `${clampedPct}%`;
+  el('progressTime').textContent = `${Math.max(0, elapsedSec).toFixed(1)}s`;
+  el('progressFill').style.width = `${clampedPct}%`;
+}
+
+function startProgressPolling(label: string): void {
+  if (state.progressHideTimer) {
+    window.clearTimeout(state.progressHideTimer);
+    state.progressHideTimer = 0;
+  }
+  if (state.progressTimer) {
+    window.clearInterval(state.progressTimer);
+    state.progressTimer = 0;
+  }
+  state.progressStartMs = performance.now();
+  state.progressFallbackLabel = label;
+  state.progressInFlight = false;
+  renderProgressUi(0, label, 0, true, false);
+
+  state.progressTimer = window.setInterval(async () => {
+    const fallbackElapsed = (performance.now() - state.progressStartMs) / 1000;
+    if (state.progressInFlight) return;
+    state.progressInFlight = true;
+    try {
+      const res = await apiFetch<ProgressSnapshot>('/api/progress');
+      if (!state.progressTimer) return;
+      if (res.ok && res.data) {
+        const d = res.data;
+        const pct = clamp(Number(d.percent) || 0, 0, 100);
+        const stage = d.stage?.trim() || state.progressFallbackLabel || 'Working…';
+        const elapsed =
+          Number.isFinite(d.elapsed_sec) && d.elapsed_sec >= 0 ? d.elapsed_sec : fallbackElapsed;
+        const indeterminate = pct <= 12;
+        renderProgressUi(pct, stage, elapsed, indeterminate, false);
+      } else {
+        renderProgressUi(0, state.progressFallbackLabel, fallbackElapsed, true, false);
+      }
+    } catch {
+      // Keep last visible state and wait for next poll.
+    } finally {
+      state.progressInFlight = false;
+    }
+  }, 180);
+}
+
+function finishProgressPolling(success: boolean): void {
+  if (state.progressTimer) {
+    window.clearInterval(state.progressTimer);
+    state.progressTimer = 0;
+  }
+  if (state.progressHideTimer) {
+    window.clearTimeout(state.progressHideTimer);
+    state.progressHideTimer = 0;
+  }
+  const wrap = el('progressWrap');
+  if (!success) {
+    wrap.classList.add('hidden');
+    wrap.classList.remove('is-indeterminate', 'is-done');
+    wrap.setAttribute('aria-valuenow', '0');
+    el('progressFill').style.width = '0%';
+    return;
+  }
+  const elapsed =
+    state.progressStartMs > 0 ? (performance.now() - state.progressStartMs) / 1000 : 0;
+  renderProgressUi(100, 'Complete', elapsed, false, true);
+  state.progressHideTimer = window.setTimeout(() => {
+    state.progressHideTimer = 0;
+    wrap.classList.add('hidden');
+    wrap.classList.remove('is-indeterminate', 'is-done');
+    wrap.setAttribute('aria-valuenow', '0');
+    el('progressFill').style.width = '0%';
+  }, 1400);
+}
+
+function setCapStatus(text: string, tone: 'idle' | 'ok' | 'warn' | 'err' = 'idle'): void {
+  const badge = el('capStatus');
+  badge.textContent = text;
+  badge.className = tone === 'idle' ? 'meta-badge mono' : `meta-badge mono is-${tone}`;
+}
+
+function updateVocalPhraseCount(): void {
+  const n = state.vocalPhrases.length;
+  el('vocalPhraseCount').textContent = `${n} vocal phrase${n === 1 ? '' : 's'}`;
+}
+
+function renderLyricsList(): void {
+  const host = el('lyricsList');
+  clearEl(host);
+  state.lyricRowEls = [];
+  state.activeLyricIdx = -1;
+
+  if (!state.lyricLines.length) {
+    const empty = document.createElement('p');
+    empty.className = 'lyrics-empty';
+    if (state.vocalPhrases.length > 0) {
+      const n = state.vocalPhrases.length;
+      empty.textContent = `${n} vocal phrase${n === 1 ? '' : 's'} detected — start Live Captions or paste lyrics to auto-align.`;
+      host.appendChild(empty);
+
+      const pills = document.createElement('div');
+      pills.className = 'vocal-phrase-pills';
+      state.vocalPhrases.forEach((p, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vocal-phrase-pill mono';
+        btn.textContent = `Phrase ${idx + 1} · ${formatTime(p.start_sec)}–${formatTime(p.end_sec)}`;
+        btn.title = `Seek to vocal phrase ${idx + 1}`;
+        btn.addEventListener('click', () => seekTo(p.start_sec));
+        pills.appendChild(btn);
+      });
+      host.appendChild(pills);
+    } else {
+      empty.textContent =
+        'No lyrics yet. Start Live Captions, stamp a line, import an .lrc file, or paste lyrics to align.';
+      host.appendChild(empty);
+    }
+    return;
+  }
+
+  state.lyricLines.forEach((line) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'lyric-row';
+    btn.title = `Seek to ${formatTime(line.time_sec)}`;
+
+    const tm = document.createElement('span');
+    tm.className = 'lyric-time mono';
+    tm.textContent = formatTime(line.time_sec);
+
+    const txt = document.createElement('span');
+    txt.className = 'lyric-text';
+    txt.textContent = line.text;
+
+    btn.append(tm, txt);
+    btn.addEventListener('click', () => seekTo(line.time_sec));
+    host.appendChild(btn);
+    state.lyricRowEls.push(btn);
+  });
+
+  updateActiveLyric(audioEl.currentTime || 0);
+}
+
+function updateActiveLyric(sec: number): void {
+  if (!state.lyricRowEls.length || !state.lyricLines.length) return;
+  let found = -1;
+  for (let i = 0; i < state.lyricLines.length; i++) {
+    const cur = state.lyricLines[i];
+    const next = i + 1 < state.lyricLines.length ? state.lyricLines[i + 1] : null;
+    const endBound = next
+      ? next.time_sec
+      : typeof cur.end_sec === 'number' && cur.end_sec > cur.time_sec
+        ? cur.end_sec
+        : Number.POSITIVE_INFINITY;
+    if (sec >= cur.time_sec && sec < endBound) {
+      found = i;
+      break;
+    }
+  }
+  if (found === state.activeLyricIdx) return;
+  if (state.activeLyricIdx >= 0 && state.lyricRowEls[state.activeLyricIdx]) {
+    state.lyricRowEls[state.activeLyricIdx].classList.remove('is-active');
+  }
+  state.activeLyricIdx = found;
+  if (found >= 0 && state.lyricRowEls[found]) {
+    const activeRow = state.lyricRowEls[found];
+    activeRow.classList.add('is-active');
+    if (!audioEl.paused) {
+      const list = el('lyricsList');
+      const targetTop = activeRow.offsetTop - list.clientHeight / 2 + activeRow.offsetHeight / 2;
+      list.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+    }
+  }
+}
+
+function getCaptionTimestampSec(): number {
+  if (!audioEl.paused || (audioEl.currentTime > 0 && !state.liveCtx && !state.recActive)) {
+    return audioEl.currentTime || 0;
+  }
+  if (state.recActive && state.recStartMs > 0) {
+    return Math.max(0, (performance.now() - state.recStartMs) / 1000);
+  }
+  if (state.captionClockStartMs > 0) {
+    return Math.max(0, (performance.now() - state.captionClockStartMs) / 1000);
+  }
+  return audioEl.currentTime || 0;
+}
+
+function applyLyricsPayload(data: LyricsResponse | null | undefined): void {
+  if (!data) return;
+  state.lyricLines = Array.isArray(data.lines)
+    ? data.lines
+        .filter((l) => typeof l?.text === 'string' && l.text.trim().length > 0)
+        .map((l) => ({
+          time_sec: Math.max(0, Number(l.time_sec) || 0),
+          ...(typeof l.end_sec === 'number' && Number.isFinite(l.end_sec)
+            ? { end_sec: l.end_sec }
+            : {}),
+          text: l.text.trim(),
+        }))
+        .sort((a, b) => a.time_sec - b.time_sec)
+    : [];
+  if (Array.isArray(data.vocal_phrases)) {
+    state.vocalPhrases = data.vocal_phrases.filter(
+      (p) =>
+        Number.isFinite(p?.start_sec) &&
+        Number.isFinite(p?.end_sec) &&
+        p.end_sec > p.start_sec,
+    );
+  }
+  updateVocalPhraseCount();
+  renderLyricsList();
+}
+
+async function fetchLyrics(): Promise<void> {
+  const res = await apiFetch<LyricsResponse>('/api/lyrics');
+  if (res.ok && res.data) {
+    applyLyricsPayload(res.data);
+  }
+}
+
+async function saveLyrics(lines: LyricLine[], statusLabel?: string): Promise<boolean> {
+  const payload = lines
+    .filter((l) => l.text.trim().length > 0)
+    .map((l) => ({
+      time_sec: Math.max(0, Number(l.time_sec) || 0),
+      ...(typeof l.end_sec === 'number' && Number.isFinite(l.end_sec)
+        ? { end_sec: l.end_sec }
+        : {}),
+      text: l.text.trim(),
+    }))
+    .sort((a, b) => a.time_sec - b.time_sec);
+
+  const res = await apiFetch<LyricsResponse>('/api/lyrics', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ lines: payload }),
+  });
+  if (!res.ok || !res.data) {
+    setCapStatus('Save failed', 'err');
+    setNotice(res.error || `Could not save lyrics (HTTP ${res.status}).`, 'warn');
+    return false;
+  }
+  state.lyricsDirtySave = false;
+  applyLyricsPayload(res.data);
+  if (statusLabel) {
+    setCapStatus(statusLabel, 'ok');
+  } else if (state.liveCaptionsOn) {
+    setCapStatus('Listening', 'ok');
+  } else {
+    setCapStatus('Saved', 'ok');
+  }
+  return true;
+}
+
+function scheduleLyricsSave(): void {
+  state.lyricsDirtySave = true;
+  if (state.lyricsSaveTimer) window.clearTimeout(state.lyricsSaveTimer);
+  state.lyricsSaveTimer = window.setTimeout(() => {
+    state.lyricsSaveTimer = 0;
+    void saveLyrics(state.lyricLines, state.liveCaptionsOn ? 'Listening' : 'Saved');
+  }, 900);
+}
+
+function flushLyricsSave(): void {
+  if (state.lyricsSaveTimer) {
+    window.clearTimeout(state.lyricsSaveTimer);
+    state.lyricsSaveTimer = 0;
+  }
+  if (state.lyricsDirtySave) {
+    void saveLyrics(state.lyricLines, 'Saved');
+  }
+}
+
+function setLyricsEditorOpen(open: boolean): void {
+  state.lyricsEditorOpen = open;
+  const editor = el('lyricsEditor');
+  const btn = el<HTMLButtonElement>('btnLyricsEdit');
+  editor.classList.toggle('hidden', !open);
+  btn.classList.toggle('is-active', open);
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) {
+    const area = el<HTMLTextAreaElement>('lyricsTextarea');
+    area.value = state.lyricLines.length ? formatLrc(state.lyricLines) : '';
+    area.focus();
+  }
+}
+
+function parseEditorTextToLines(raw: string): { lines: LyricLine[]; usedLrc: boolean } {
+  const parsed = parseLrc(raw);
+  if (parsed.length > 0) return { lines: parsed, usedLrc: true };
+  const plainLines = raw.replace(/\r\n?/g, '\n').split('\n');
+  const aligned = alignLinesToPhrases(plainLines, state.vocalPhrases, state.durationSec);
+  return { lines: aligned, usedLrc: false };
+}
+
+function stampLyricLine(): void {
+  const input = el<HTMLInputElement>('lyricStampInput');
+  const text = input.value.trim();
+  if (!text) {
+    input.focus();
+    return;
+  }
+  const time_sec = Math.round(getCaptionTimestampSec() * 100) / 100;
+  const next = state.lyricLines.concat([{ time_sec, text }]).sort((a, b) => a.time_sec - b.time_sec);
+  state.lyricLines = next;
+  input.value = '';
+  renderLyricsList();
+  void saveLyrics(next, `Stamped @ ${formatTime(time_sec)}`);
+}
+
+function stopLiveCaptions(): void {
+  if (state.liveCaptionsOn || captionEngine.isRunning()) {
+    captionEngine.stop();
+  }
+  state.liveCaptionsOn = false;
+  state.captionClockStartMs = 0;
+  const btn = el<HTMLButtonElement>('btnLiveCaptions');
+  btn.classList.remove('is-active');
+  btn.setAttribute('aria-pressed', 'false');
+  btn.textContent = 'Live Captions';
+  const interim = el('capInterim');
+  interim.textContent = '';
+  interim.classList.add('hidden');
+  flushLyricsSave();
+  setCapStatus('Idle', 'idle');
+}
+
+function toggleLiveCaptions(): void {
+  if (state.liveCaptionsOn || captionEngine.isRunning()) {
+    stopLiveCaptions();
+    return;
+  }
+  if (!captionEngine.isSupported()) {
+    setCapStatus('Unsupported', 'warn');
+    setNotice(
+      'Live Captions use the browser Web Speech API, which is not available in this browser. Try Chrome or Edge, or use Stamp Line, Edit / Align, or Import .lrc.',
+      'warn',
+    );
+    return;
+  }
+  const lang = el<HTMLSelectElement>('selCapLang').value || 'en-US';
+  state.captionClockStartMs = performance.now();
+  captionEngine.start({
+    lang,
+    getTimestampSec: getCaptionTimestampSec,
+    onInterim: (text) => {
+      const box = el('capInterim');
+      if (text) {
+        box.textContent = text;
+        box.classList.remove('hidden');
+      } else {
+        box.textContent = '';
+        box.classList.add('hidden');
+      }
+    },
+    onFinal: (line) => {
+      state.lyricLines = state.lyricLines.concat([line]).sort((a, b) => a.time_sec - b.time_sec);
+      renderLyricsList();
+      scheduleLyricsSave();
+    },
+    onError: (msg) => {
+      setCapStatus('Error', 'err');
+      setNotice(msg, 'warn');
+    },
+    onStateChange: (running) => {
+      state.liveCaptionsOn = running;
+      const btn = el<HTMLButtonElement>('btnLiveCaptions');
+      btn.classList.toggle('is-active', running);
+      btn.setAttribute('aria-pressed', running ? 'true' : 'false');
+      btn.textContent = running ? 'Stop Captions' : 'Live Captions';
+      if (running) {
+        setCapStatus('Listening', 'ok');
+      } else {
+        el('capInterim').textContent = '';
+        el('capInterim').classList.add('hidden');
+        setCapStatus('Idle', 'idle');
+      }
+    },
+  });
+}
+
+function downloadTextFile(filename: string, content: string, mimeType: string): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function cloneTabs(arr: TabNote[]): TabNote[] {
@@ -791,6 +1263,7 @@ function renderScore(): void {
 
 function updatePlayhead(sec: number): void {
   updateActiveChord(sec);
+  updateActiveLyric(sec);
   if (!state.score || state.scoreView === 'hidden') return;
   const tick = secToTick(state.score, sec);
   const m = Math.floor(tick / state.metrics.ticksPerMeasure);
@@ -952,6 +1425,16 @@ async function fetchScore(): Promise<void> {
     fb.classList.add('hidden');
   }
   buildChordStrip();
+  if (Array.isArray(res.data.vocal_phrases)) {
+    state.vocalPhrases = res.data.vocal_phrases.filter(
+      (p) =>
+        Number.isFinite(p?.start_sec) &&
+        Number.isFinite(p?.end_sec) &&
+        p.end_sec > p.start_sec,
+    );
+    updateVocalPhraseCount();
+    if (!state.lyricLines.length) renderLyricsList();
+  }
   updateSelectionUi();
   renderScore();
 }
@@ -967,14 +1450,16 @@ async function applyStatus(st: ServerStatus): Promise<void> {
   el('timeTot').textContent = formatTime(st.duration_sec);
   el('bpm').textContent = st.bpm.toFixed(1);
   updateToolStatus(st);
-  el<HTMLSelectElement>('selInstrument').value = st.instrument;
+  const instSel = el<HTMLSelectElement>('selInstrument');
+  const instOpt = instSel.querySelector(`option[value="${st.instrument}"]`) as HTMLOptionElement | null;
+  if (instOpt && !instOpt.disabled) instSel.value = st.instrument;
   const sepSel = el<HTMLSelectElement>('selSeparator');
   const sepOpt = sepSel.querySelector(`option[value="${st.separator}"]`) as HTMLOptionElement | null;
   if (sepOpt && !sepOpt.disabled) sepSel.value = st.separator;
   const trSel = el<HTMLSelectElement>('selTranscriber');
   const trOpt = trSel.querySelector(`option[value="${st.transcriber}"]`) as HTMLOptionElement | null;
   if (trOpt && !trOpt.disabled) trSel.value = st.transcriber;
-  liveTracker.recomputePositions(el<HTMLSelectElement>('selInstrument').value, state.capo);
+  liveTracker.recomputePositions(instSel.value || 'guitar', state.capo);
   renderLiveTranscriptStrip();
   el('statusFoot').textContent = `${st.sample_rate} Hz · rev ${st.session_rev}`;
   if (changed) {
@@ -1005,7 +1490,7 @@ async function applyStatus(st: ServerStatus): Promise<void> {
       audioEl.removeAttribute('src');
     }
     audioEl.load();
-    await Promise.all([fetchScore(), fetchSnapshot(0)]);
+    await Promise.all([fetchScore(), fetchSnapshot(0), fetchLyrics()]);
   }
 }
 
@@ -1535,28 +2020,38 @@ function encodeWavPcm16(chunks: Float32Array[], totalSamples: number, sr: number
 }
 
 async function uploadBlob(blob: Blob, filename: string): Promise<void> {
+  const pipe = getPipelineValues();
   const params = new URLSearchParams({
     filename,
-    instrument: el<HTMLSelectElement>('selInstrument').value,
-    sep: el<HTMLSelectElement>('selSeparator').value,
-    transcribe: el<HTMLSelectElement>('selTranscriber').value,
+    instrument: pipe.instrument,
+    sep: pipe.separator,
+    transcribe: pipe.transcriber,
   });
   setNotice(`Analyzing ${filename}…`, 'info');
-  const res = await apiFetch<ServerStatus>(`/api/upload?${params.toString()}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/octet-stream' },
-    body: blob,
-  });
-  if (!res.ok || !res.data) {
-    setNotice(res.error || `Upload failed (HTTP ${res.status}).`, 'err');
-    return;
+  startProgressPolling(`Uploading & analyzing ${filename}…`);
+  let succeeded = false;
+  try {
+    const res = await apiFetch<ServerStatus>(`/api/upload?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: blob,
+    });
+    if (!res.ok || !res.data) {
+      setNotice(res.error || `Upload failed (HTTP ${res.status}).`, 'err');
+      return;
+    }
+    succeeded = true;
+    clearSourceCard();
+    revokeRecBlob();
+    liveTracker.reset();
+    renderLiveTranscriptStrip();
+    await applyStatus(res.data);
+    setNotice(`Loaded ${filename}. Previous sample replaced.`, 'ok');
+  } catch (err) {
+    setNotice(`Upload failed: ${(err as Error).message}`, 'err');
+  } finally {
+    finishProgressPolling(succeeded);
   }
-  clearSourceCard();
-  revokeRecBlob();
-  liveTracker.reset();
-  renderLiveTranscriptStrip();
-  await applyStatus(res.data);
-  setNotice(`Loaded ${filename}. Previous sample replaced.`, 'ok');
 }
 
 function setRecPreviewState(playing: boolean): void {
@@ -2068,26 +2563,33 @@ function bindEvents(): void {
 
   const btnReanalyze = el<HTMLButtonElement>('btnReanalyze');
   btnReanalyze.addEventListener('click', async () => {
+    const pipe = getPipelineValues();
     btnReanalyze.disabled = true;
     btnReanalyze.textContent = 'Analyzing…';
     setNotice('Re-analyzing track…', 'info');
+    startProgressPolling('Analyzing track…');
+    let succeeded = false;
     try {
       const res = await apiFetch<ServerStatus>('/api/reanalyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          instrument: el<HTMLSelectElement>('selInstrument').value,
-          separator: el<HTMLSelectElement>('selSeparator').value,
-          transcriber: el<HTMLSelectElement>('selTranscriber').value,
+          instrument: pipe.instrument,
+          separator: pipe.separator,
+          transcriber: pipe.transcriber,
         }),
       });
       if (res.ok && res.data) {
+        succeeded = true;
         await applyStatus(res.data);
         setNotice('Analysis updated.', 'ok');
       } else {
         setNotice(res.error || 'Re-analysis failed.', 'err');
       }
+    } catch (err) {
+      setNotice(`Re-analysis failed: ${(err as Error).message}`, 'err');
     } finally {
+      finishProgressPolling(succeeded);
       btnReanalyze.disabled = false;
       btnReanalyze.textContent = 'Analyze';
     }
@@ -2102,10 +2604,13 @@ function bindEvents(): void {
       setNotice('Paste a song link or type a track title to import or search.', 'warn');
       return;
     }
+    const pipe = getPipelineValues();
     btnUrlGo.disabled = true;
     btnUrlGo.textContent = 'Importing…';
     clearSourceCard();
     setNotice('Checking source…', 'info');
+    startProgressPolling('Importing audio…');
+    let succeeded = false;
     try {
       const res = await apiFetch<ImportUrlResponse>('/api/import-url', {
         method: 'POST',
@@ -2113,13 +2618,14 @@ function bindEvents(): void {
         body: JSON.stringify({
           input,
           confirm_rights: el<HTMLInputElement>('chkRights').checked,
-          instrument: el<HTMLSelectElement>('selInstrument').value,
-          separator: el<HTMLSelectElement>('selSeparator').value,
-          transcriber: el<HTMLSelectElement>('selTranscriber').value,
+          instrument: pipe.instrument,
+          separator: pipe.separator,
+          transcriber: pipe.transcriber,
         }),
       });
       const d = res.data;
       if (res.ok && d && typeof d.session_rev === 'number') {
+        succeeded = true;
         await applyStatus(d as ServerStatus);
         setNotice(`Imported ${d.track_title ?? 'track'}.`, 'ok');
         return;
@@ -2143,7 +2649,10 @@ function bindEvents(): void {
           ? { label: 'Capture Tab Audio', onClick: () => void startLive('tab') }
           : undefined;
       setNotice(msg, res.ok ? 'info' : 'warn', links, captureAction);
+    } catch (err) {
+      setNotice(`Import failed: ${(err as Error).message}`, 'err');
     } finally {
+      finishProgressPolling(succeeded);
       btnUrlGo.disabled = false;
       btnUrlGo.textContent = 'Import';
     }
@@ -2151,6 +2660,12 @@ function bindEvents(): void {
 
   el('btnClearTrack').addEventListener('click', async () => {
     stopLive();
+    if (state.lyricsSaveTimer) {
+      window.clearTimeout(state.lyricsSaveTimer);
+      state.lyricsSaveTimer = 0;
+    }
+    state.lyricsDirtySave = false;
+    stopLiveCaptions();
     stopEdited();
     revokeRecBlob();
     liveTracker.reset();
@@ -2159,11 +2674,137 @@ function bindEvents(): void {
     const res = await apiFetch<ServerStatus>('/api/clear', { method: 'POST' });
     if (res.ok && res.data) {
       clearSourceCard();
+      state.lyricLines = [];
+      state.vocalPhrases = [];
+      updateVocalPhraseCount();
+      renderLyricsList();
+      if (state.lyricsEditorOpen) {
+        el<HTMLTextAreaElement>('lyricsTextarea').value = '';
+      }
       await applyStatus(res.data);
       setNotice('Track cleared. Load audio, record, or import a link.', 'info');
     } else {
       setNotice(res.error || 'Could not clear track on server.', 'warn');
     }
+  });
+
+  el('btnLiveCaptions').addEventListener('click', toggleLiveCaptions);
+  el('selCapLang').addEventListener('change', () => {
+    if (state.liveCaptionsOn) {
+      stopLiveCaptions();
+      toggleLiveCaptions();
+    }
+  });
+  el('btnLyricStamp').addEventListener('click', stampLyricLine);
+  el<HTMLInputElement>('lyricStampInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      stampLyricLine();
+    }
+  });
+  el('btnLyricsEdit').addEventListener('click', () => {
+    setLyricsEditorOpen(!state.lyricsEditorOpen);
+  });
+  el('btnLyricsAlign').addEventListener('click', () => {
+    const area = el<HTMLTextAreaElement>('lyricsTextarea');
+    const raw = area.value;
+    if (!raw.trim()) {
+      setNotice('Paste lyric lines first to auto-align.', 'warn');
+      return;
+    }
+    const { lines, usedLrc } = parseEditorTextToLines(raw);
+    if (!lines.length) {
+      setNotice('No non-empty lyric lines found to align.', 'warn');
+      return;
+    }
+    area.value = formatLrc(lines);
+    if (usedLrc) {
+      setCapStatus('Timestamps kept', 'ok');
+    } else if (state.vocalPhrases.length > 0) {
+      setCapStatus(`Aligned to ${state.vocalPhrases.length} phrase${state.vocalPhrases.length === 1 ? '' : 's'}`, 'ok');
+    } else {
+      setCapStatus('Evenly distributed', 'ok');
+    }
+  });
+  el('btnLyricsSave').addEventListener('click', async () => {
+    const raw = el<HTMLTextAreaElement>('lyricsTextarea').value;
+    if (!raw.trim()) {
+      const ok = await saveLyrics([], 'Cleared');
+      if (ok) setLyricsEditorOpen(false);
+      return;
+    }
+    const { lines } = parseEditorTextToLines(raw);
+    const ok = await saveLyrics(lines, `Saved ${lines.length} line${lines.length === 1 ? '' : 's'}`);
+    if (ok) setLyricsEditorOpen(false);
+  });
+  el('btnLyricsImport').addEventListener('click', () => el<HTMLInputElement>('lrcFileInput').click());
+  el<HTMLInputElement>('lrcFileInput').addEventListener('change', async (ev) => {
+    const input = ev.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const { lines, usedLrc } = parseEditorTextToLines(text);
+      if (!lines.length) {
+        setNotice('Selected file contains no lyric lines.', 'warn');
+        return;
+      }
+      await saveLyrics(lines, usedLrc ? `Imported ${lines.length}` : `Aligned ${lines.length}`);
+      setNotice(
+        usedLrc
+          ? `Imported ${lines.length} timestamped lyric line${lines.length === 1 ? '' : 's'}.`
+          : `Imported and aligned ${lines.length} lyric line${lines.length === 1 ? '' : 's'}.`,
+        'ok',
+      );
+    } catch (err) {
+      setNotice(`Could not read lyric file: ${(err as Error).message}`, 'err');
+    }
+  });
+  el('btnLyricsExportLrc').addEventListener('click', () => {
+    if (!state.lyricLines.length) {
+      setNotice('No lyrics to export.', 'warn');
+      return;
+    }
+    const title = el('trackTitle').textContent?.trim() || 'Overtone Track';
+    const base = title.replace(/[^a-z0-9-_]+/gi, '_').replace(/^_+|_+$/g, '') || 'lyrics';
+    downloadTextFile(`${base}.lrc`, formatLrc(state.lyricLines, title), 'text/plain;charset=utf-8');
+  });
+  el('btnLyricsExportTxt').addEventListener('click', () => {
+    if (!state.lyricLines.length) {
+      setNotice('No lyrics to export.', 'warn');
+      return;
+    }
+    const title = el('trackTitle').textContent?.trim() || 'Overtone Track';
+    const base = title.replace(/[^a-z0-9-_]+/gi, '_').replace(/^_+|_+$/g, '') || 'lyrics';
+    downloadTextFile(`${base}.txt`, formatPlainLyrics(state.lyricLines), 'text/plain;charset=utf-8');
+  });
+  el('btnLyricsCopy').addEventListener('click', async () => {
+    if (!state.lyricLines.length) {
+      setNotice('No lyrics to copy.', 'warn');
+      return;
+    }
+    const text = formatPlainLyrics(state.lyricLines);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCapStatus('Copied', 'ok');
+    } catch {
+      setNotice('Clipboard access was denied. Use Export .txt instead.', 'warn');
+    }
+  });
+  el('btnLyricsClear').addEventListener('click', async () => {
+    if (state.lyricsSaveTimer) {
+      window.clearTimeout(state.lyricsSaveTimer);
+      state.lyricsSaveTimer = 0;
+    }
+    state.lyricsDirtySave = false;
+    stopLiveCaptions();
+    state.lyricLines = [];
+    renderLyricsList();
+    if (state.lyricsEditorOpen) {
+      el<HTMLTextAreaElement>('lyricsTextarea').value = '';
+    }
+    await saveLyrics([], 'Cleared');
   });
 
   document.querySelectorAll('#playbackModeSwitcher button').forEach((b) => {

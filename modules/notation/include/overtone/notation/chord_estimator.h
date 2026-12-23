@@ -1,11 +1,12 @@
 #ifndef OVT_NOTATION_CHORD_ESTIMATOR_H_
 #define OVT_NOTATION_CHORD_ESTIMATOR_H_
 
-#include "overtone/core/types.h"
 
 #include <array>
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::notation {
 

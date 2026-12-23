@@ -1,7 +1,5 @@
 #include "overtone/separation/hpss_separator.h"
 
-#include "overtone/core/dsp.h"
-
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -9,7 +7,11 @@
 #include <cstring>
 #include <numbers>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
+
+#include "overtone/core/dsp.h"
 
 namespace overtone::separation {
 namespace {
@@ -111,8 +113,9 @@ void TransposeBlocked(const std::vector<float>& src, int rows, int cols,
   }
 }
 
-// Maintains the exact sorted truncated window [max(0, i-half), min(n-1, i+half)]
-// across a contiguous 1D slice using binary search and memmove.
+// Maintains the exact sorted truncated window
+// [max(0, i-half), min(n-1, i+half)] across a contiguous 1D slice using binary
+// search and memmove.
 template <typename EmitFn>
 void RunSlidingMedian1D(const float* src, int n, int kernel,
                         std::vector<float>& window, EmitFn&& emit) {
@@ -427,8 +430,8 @@ float VocalBandWeight(float hz, const HpssConfig& cfg, float w_bass) {
   }
 
   float w_high = 1.0f;
-  const float high_bw =
-      std::min(kVocalHighMaxFadeHz, 0.25f * (cfg.vocal_high_hz - cfg.vocal_low_hz));
+  const float high_bw = std::min(
+      kVocalHighMaxFadeHz, 0.25f * (cfg.vocal_high_hz - cfg.vocal_low_hz));
   const float high_start = cfg.vocal_high_hz - 0.5f * high_bw;
   const float high_end = cfg.vocal_high_hz + 0.5f * high_bw;
   if (high_end <= high_start) {

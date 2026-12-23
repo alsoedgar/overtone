@@ -115,6 +115,11 @@
             <span class="status-dot" aria-hidden="true"></span>
             <span id="stUrlModeLabel">url: --</span>
           </span>
+          <span class="tool-sep" aria-hidden="true"></span>
+          <span class="tool-item is-off" id="stOnnx" title="ONNX execution provider status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="stOnnxLabel">ONNX: --</span>
+          </span>
         </div>
       </div>
 
@@ -135,6 +140,20 @@
       </div>
 
       <div id="sourceCard" class="source-card hidden" role="region" aria-label="Source link details"></div>
+
+      <div id="progressWrap" class="progress-wrap hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Processing progress">
+        <div class="progress-meta">
+          <span id="progressStage" class="progress-stage">Working…</span>
+          <span class="progress-stats mono">
+            <span id="progressPct">0%</span>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <span id="progressTime">0.0s</span>
+          </span>
+        </div>
+        <div class="progress-track" aria-hidden="true">
+          <div id="progressFill" class="progress-fill"></div>
+        </div>
+      </div>
 
       <div id="statusNotice" class="notice hidden" role="status" aria-live="polite">
         <span id="noticeText" class="notice-text"></span>
@@ -396,6 +415,71 @@
           <span class="kbd-item"><kbd>Ctrl+Z</kbd> Undo</span>
           <span class="kbd-item"><kbd>[</kbd><kbd>]</kbd> Loop A/B</span>
         </p>
+      </section>
+
+      <section id="lyricsPanel" class="panel lyrics-panel" aria-label="Lyrics and live captions">
+        <div class="lyrics-head">
+          <div class="lyrics-title-wrap">
+            <h2>Lyrics &amp; Live Captions</h2>
+            <span id="capStatus" class="meta-badge mono">Idle</span>
+            <span id="vocalPhraseCount" class="meta mono">0 vocal phrases</span>
+          </div>
+          <div class="lyrics-controls">
+            <label class="sr-only" for="selCapLang">Caption language</label>
+            <select id="selCapLang" name="capLang" title="Live captions language">
+              <option value="en-US" selected>English (US)</option>
+              <option value="es-ES">Spanish (ES)</option>
+              <option value="fr-FR">French (FR)</option>
+              <option value="de-DE">German (DE)</option>
+              <option value="pt-BR">Portuguese (BR)</option>
+              <option value="it-IT">Italian (IT)</option>
+              <option value="ja-JP">Japanese (JP)</option>
+              <option value="ko-KR">Korean (KR)</option>
+              <option value="zh-CN">Chinese (CN)</option>
+            </select>
+            <button id="btnLiveCaptions" type="button" aria-pressed="false">Live Captions</button>
+            <button id="btnLyricsEdit" type="button" aria-expanded="false">Edit / Align</button>
+            <input id="lrcFileInput" type="file" class="sr-only" accept=".lrc,.txt" />
+            <button id="btnLyricsImport" type="button">Import .lrc</button>
+            <button id="btnLyricsExportLrc" type="button">Export .lrc</button>
+            <button id="btnLyricsExportTxt" type="button">Export .txt</button>
+            <button id="btnLyricsCopy" type="button">Copy</button>
+            <button id="btnLyricsClear" type="button" class="btn-ghost btn-danger">Clear</button>
+          </div>
+        </div>
+
+        <div class="lyrics-stamp-row">
+          <label class="sr-only" for="lyricStampInput">Lyric line to stamp at playhead</label>
+          <input
+            id="lyricStampInput"
+            type="text"
+            placeholder="Type a lyric line and press Enter to stamp at current playhead…"
+          />
+          <button id="btnLyricStamp" type="button" class="btn-primary">Stamp Line</button>
+        </div>
+
+        <div id="capInterim" class="cap-interim hidden" role="status" aria-live="polite"></div>
+
+        <div id="lyricsEditor" class="lyrics-editor hidden" role="region" aria-label="Lyrics editor and alignment">
+          <label class="sr-only" for="lyricsTextarea">Paste plain lyrics or .lrc timestamps</label>
+          <textarea
+            id="lyricsTextarea"
+            class="lyrics-textarea mono"
+            rows="6"
+            placeholder="Paste plain lyrics (one line per phrase) or timestamped .lrc text ([00:12.40]Line text)…"
+          ></textarea>
+          <div class="lyrics-editor-actions">
+            <span class="meta">Plain lines are aligned evenly across detected vocal phrases.</span>
+            <div class="lyrics-editor-buttons">
+              <button id="btnLyricsAlign" type="button">Auto-Align to Vocals</button>
+              <button id="btnLyricsSave" type="button" class="btn-primary">Save</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="lyricsList" class="lyrics-list" role="region" aria-label="Synced lyrics">
+          <p class="lyrics-empty">No lyrics yet. Start Live Captions, stamp a line, import an .lrc file, or paste lyrics to align.</p>
+        </div>
       </section>
 
       <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">

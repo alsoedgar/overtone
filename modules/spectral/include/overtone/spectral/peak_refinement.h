@@ -1,10 +1,11 @@
 #ifndef OVT_SPECTRAL_PEAK_REFINEMENT_H_
 #define OVT_SPECTRAL_PEAK_REFINEMENT_H_
 
-#include "overtone/core/types.h"
 
 #include <cstddef>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::spectral {
 

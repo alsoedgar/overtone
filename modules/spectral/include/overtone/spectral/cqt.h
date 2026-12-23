@@ -1,11 +1,12 @@
 #ifndef OVT_SPECTRAL_CQT_H_
 #define OVT_SPECTRAL_CQT_H_
 
-#include "overtone/core/dsp.h"
-#include "overtone/core/types.h"
 
 #include <complex>
 #include <vector>
+
+#include "overtone/core/dsp.h"
+#include "overtone/core/types.h"
 
 namespace overtone::spectral {
 
@@ -113,8 +114,8 @@ CqtSpectrogram ComputeCqt(const overtone::core::AudioBuffer& audio,
 // Computes one CQT spectrogram per harmonic multiplier on a shared base pitch
 // grid so output frames and bins align directly across harmonic channels.
 std::vector<CqtSpectrogram> ComputeHarmonicCqt(
-    const overtone::core::AudioBuffer& audio, const std::vector<float>& harmonics,
-    const CqtConfig& config = {});
+    const overtone::core::AudioBuffer& audio,
+    const std::vector<float>& harmonics, const CqtConfig& config = {});
 
 }  // namespace overtone::spectral
 

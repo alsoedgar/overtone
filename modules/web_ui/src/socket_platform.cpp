@@ -1,12 +1,13 @@
 #include "overtone/web_ui/socket_platform.h"
 
+#include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <limits>
+#include <string>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
-#include <cerrno>
-#include <chrono>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>

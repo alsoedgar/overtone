@@ -1,10 +1,3 @@
-#include "overtone/ml/layers.h"
-#include "overtone/ml/losses.h"
-#include "overtone/ml/optimizer.h"
-#include "overtone/ml/serialization.h"
-#include "overtone/ml/tensor.h"
-#include "overtone/test/check.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +9,13 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "overtone/ml/layers.h"
+#include "overtone/ml/losses.h"
+#include "overtone/ml/optimizer.h"
+#include "overtone/ml/serialization.h"
+#include "overtone/ml/tensor.h"
+#include "overtone/test/check.h"
 
 using overtone::ml::AdamConfig;
 using overtone::ml::AdamOptimizer;
@@ -354,7 +354,8 @@ OVT_TEST(losses_grad_check) {
   Tensor sat_tgt = Tensor::FromVector(1, 1, 1, 2, {1.0f, 0.0f});
   const float sat_loss = BinaryCrossEntropyLoss(sat_probs, sat_tgt, d_pred);
   OVT_EXPECT_TRUE(std::isfinite(sat_loss));
-  OVT_EXPECT_TRUE(std::isfinite(d_pred.data[0]) && std::isfinite(d_pred.data[1]));
+  OVT_EXPECT_TRUE(std::isfinite(d_pred.data[0]) &&
+                  std::isfinite(d_pred.data[1]));
 
   (void)BinaryCrossEntropyWithLogitsLoss(pred, target, d_pred);
   ExpectGradMatch(
@@ -440,7 +441,8 @@ OVT_TEST(xor_mlp_convergence) {
   OVT_EXPECT_TRUE(loss < 0.05f);
   int correct = 0;
   for (int i = 0; i < 4; ++i) {
-    const float pred_label = probs.data[static_cast<std::size_t>(i)] >= 0.5f ? 1.0f : 0.0f;
+    const float pred_label =
+        probs.data[static_cast<std::size_t>(i)] >= 0.5f ? 1.0f : 0.0f;
     if (pred_label == y.data[static_cast<std::size_t>(i)]) {
       ++correct;
     }
@@ -449,7 +451,8 @@ OVT_TEST(xor_mlp_convergence) {
 }
 
 OVT_TEST(tiny_unet_reconstructs_bar_masks) {
-  // Odd spatial size 7x7 exercises MaxPool flooring and explicit skip alignment.
+  // Odd spatial size 7x7 exercises MaxPool flooring and explicit skip
+  // alignment.
   constexpr int kH = 7;
   constexpr int kW = 7;
 
@@ -475,7 +478,8 @@ OVT_TEST(tiny_unet_reconstructs_bar_masks) {
   AdamOptimizer opt(params, cfg);
 
   auto make_bar_batch = [&](std::uint32_t noise_seed, float noise_amp) {
-    // 4 samples: two horizontal bars and two vertical bars at distinct positions.
+    // 4 samples: two horizontal bars and two vertical bars at distinct
+    // positions.
     Tensor inp(4, 1, kH, kW);
     Tensor tgt(4, 1, kH, kW);
     std::mt19937 rng(noise_seed);
@@ -704,7 +708,8 @@ OVT_TEST(forward_inference_and_in_place_match_forward) {
   // MaxPool2d2x2: even and odd spatial dims.
   MaxPool2d2x2 pool;
   for (const auto& [h, w] : std::vector<std::pair<int, int>>{{4, 6}, {5, 7}}) {
-    const Tensor x = MakeRandomTensor(2, 3, h, w, static_cast<std::uint32_t>(h * 31 + w));
+    const Tensor x =
+        MakeRandomTensor(2, 3, h, w, static_cast<std::uint32_t>(h * 31 + w));
     const Tensor y = pool.Forward(x);
     Tensor out;
     pool.ForwardInference(x, out);

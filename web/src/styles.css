@@ -690,6 +690,99 @@ button.is-recording .rec-dot {
   margin-left: auto;
 }
 
+/* Progress bar */
+
+.progress-wrap {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg);
+  display: grid;
+  gap: 8px;
+}
+
+.progress-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  font-size: 12px;
+}
+
+.progress-stage {
+  color: var(--text);
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.progress-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.progress-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--raised);
+  border: 1px solid var(--hairline);
+  overflow: hidden;
+}
+
+.progress-fill {
+  position: relative;
+  height: 100%;
+  width: 0%;
+  border-radius: 3px;
+  background: var(--accent);
+  transition: width 180ms var(--ease);
+  overflow: hidden;
+}
+
+.progress-fill::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.28) 50%,
+    transparent 100%
+  );
+  transform: translateX(-100%);
+  animation: progress-shimmer 1.4s linear infinite;
+}
+
+.progress-wrap.is-done .progress-fill::after {
+  animation: none;
+  opacity: 0;
+}
+
+.progress-wrap.is-indeterminate .progress-fill {
+  width: 36% !important;
+  animation: progress-indeterminate 1.3s var(--ease) infinite;
+}
+
+@keyframes progress-shimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+
+@keyframes progress-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
+}
+
 /* Inline status notice */
 
 .notice {
@@ -1420,6 +1513,220 @@ button.is-recording .rec-dot {
   color: #d9b672;
 }
 
+/* Lyrics & Live Captions panel */
+
+.lyrics-panel {
+  gap: 10px;
+}
+
+.lyrics-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.lyrics-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.lyrics-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--text);
+}
+
+.lyrics-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lyrics-stamp-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lyrics-stamp-row input[type='text'] {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--bg);
+  border-color: var(--hairline-strong);
+}
+
+.cap-interim {
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(229, 169, 60, 0.45);
+  background: var(--accent-tint);
+  color: var(--text);
+  font-size: 13px;
+  font-style: italic;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cap-interim::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: 0 0 auto;
+  animation: pulse-rec 1.1s var(--ease) infinite;
+}
+
+.lyrics-editor {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg);
+}
+
+.lyrics-textarea {
+  width: 100%;
+  min-height: 120px;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+  caret-color: var(--accent);
+}
+
+.lyrics-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.lyrics-editor-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lyrics-list {
+  display: grid;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+}
+
+.lyrics-empty {
+  margin: 0;
+  padding: 6px 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.lyric-row {
+  width: 100%;
+  height: auto;
+  min-height: 30px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  justify-content: flex-start;
+  align-items: baseline;
+  text-align: left;
+  gap: 12px;
+  white-space: normal;
+  line-height: 1.4;
+}
+
+.lyric-row:hover:not(:disabled) {
+  background: var(--raised);
+  border-color: var(--hairline);
+  color: var(--text);
+}
+
+.lyric-row.is-active {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--paper);
+}
+
+.lyric-time {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex: 0 0 auto;
+  min-width: 62px;
+}
+
+.lyric-row.is-active .lyric-time {
+  color: var(--accent);
+}
+
+.lyric-text {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.vocal-phrase-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.vocal-phrase-pill {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.vocal-phrase-pill:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.meta-badge.is-ok {
+  color: var(--ok);
+  border-color: rgba(76, 195, 138, 0.45);
+}
+
+.meta-badge.is-warn {
+  color: var(--warn);
+  border-color: rgba(229, 169, 60, 0.45);
+}
+
+.meta-badge.is-err {
+  color: var(--err-soft);
+  border-color: rgba(229, 83, 75, 0.5);
+}
+
 /* Score & tab desk */
 
 .score-desk {
@@ -1733,7 +2040,18 @@ kbd {
 
   .tool-status {
     width: 100%;
+    flex-wrap: wrap;
+    height: auto;
+    padding: 6px 10px;
     justify-content: space-between;
+  }
+
+  .lyrics-stamp-row {
+    flex-wrap: wrap;
+  }
+
+  .lyrics-stamp-row input[type='text'] {
+    flex: 1 1 100%;
   }
 }
 

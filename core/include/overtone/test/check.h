@@ -1,12 +1,14 @@
 #ifndef OVT_TEST_CHECK_H_
 #define OVT_TEST_CHECK_H_
 
+
 #include <cmath>
 #include <functional>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace overtone::test {
@@ -61,40 +63,42 @@ inline int RunAll() {
 
 #define OVT_TEST(name)                                                         \
   static void ovt_test_fn_##name();                                            \
-  static ::overtone::test::Registrar ovt_test_reg_##name(#name,                     \
-                                                    &ovt_test_fn_##name);      \
+  static ::overtone::test::Registrar ovt_test_reg_##name(#name,                \
+                                                         &ovt_test_fn_##name); \
   static void ovt_test_fn_##name()
 
-#define OVT_EXPECT_TRUE(cond)                                                  \
-  do {                                                                         \
-    if (!(cond)) {                                                             \
-      ::overtone::test::Fail(#cond, __FILE__, __LINE__);                            \
-    }                                                                          \
+#define OVT_EXPECT_TRUE(cond)                            \
+  do {                                                   \
+    if (!(cond)) {                                       \
+      ::overtone::test::Fail(#cond, __FILE__, __LINE__); \
+    }                                                    \
   } while (0)
 
-#define OVT_EXPECT_EQ(a, b)                                                    \
-  do {                                                                         \
-    const auto ovt_a_ = (a);                                                   \
-    const auto ovt_b_ = (b);                                                   \
-    if (!(ovt_a_ == ovt_b_)) {                                                 \
-      std::ostringstream ovt_oss_;                                             \
-      ovt_oss_ << "got " << ovt_a_ << ", expected " << ovt_b_;                 \
-      ::overtone::test::Fail(#a " == " #b, __FILE__, __LINE__, ovt_oss_.str());     \
-    }                                                                          \
+#define OVT_EXPECT_EQ(a, b)                                    \
+  do {                                                         \
+    const auto ovt_a_ = (a);                                   \
+    const auto ovt_b_ = (b);                                   \
+    if (!(ovt_a_ == ovt_b_)) {                                 \
+      std::ostringstream ovt_oss_;                             \
+      ovt_oss_ << "got " << ovt_a_ << ", expected " << ovt_b_; \
+      ::overtone::test::Fail(#a " == " #b, __FILE__, __LINE__, \
+                             ovt_oss_.str());                  \
+    }                                                          \
   } while (0)
 
-#define OVT_EXPECT_NEAR(a, b, tol)                                             \
-  do {                                                                         \
-    const double ovt_a_ = static_cast<double>(a);                              \
-    const double ovt_b_ = static_cast<double>(b);                              \
-    const double ovt_t_ = static_cast<double>(tol);                            \
-    if (!std::isfinite(ovt_a_) || !std::isfinite(ovt_b_) ||                    \
-        std::abs(ovt_a_ - ovt_b_) > ovt_t_) {                                  \
-      std::ostringstream ovt_oss_;                                             \
-      ovt_oss_ << "got " << ovt_a_ << ", expected " << ovt_b_ << " (+/- "      \
-               << ovt_t_ << ")";                                               \
-      ::overtone::test::Fail(#a " ~= " #b, __FILE__, __LINE__, ovt_oss_.str());     \
-    }                                                                          \
+#define OVT_EXPECT_NEAR(a, b, tol)                                        \
+  do {                                                                    \
+    const double ovt_a_ = static_cast<double>(a);                         \
+    const double ovt_b_ = static_cast<double>(b);                         \
+    const double ovt_t_ = static_cast<double>(tol);                       \
+    if (!std::isfinite(ovt_a_) || !std::isfinite(ovt_b_) ||               \
+        std::abs(ovt_a_ - ovt_b_) > ovt_t_) {                             \
+      std::ostringstream ovt_oss_;                                        \
+      ovt_oss_ << "got " << ovt_a_ << ", expected " << ovt_b_ << " (+/- " \
+               << ovt_t_ << ")";                                          \
+      ::overtone::test::Fail(#a " ~= " #b, __FILE__, __LINE__,            \
+                             ovt_oss_.str());                             \
+    }                                                                     \
   } while (0)
 
 #define OVT_MAIN() \

@@ -1,11 +1,12 @@
 #ifndef OVT_CORE_SYNTH_H_
 #define OVT_CORE_SYNTH_H_
 
-#include "overtone/core/types.h"
 
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::core {
 

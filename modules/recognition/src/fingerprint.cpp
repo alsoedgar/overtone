@@ -1,11 +1,12 @@
 #include "overtone/recognition/fingerprint.h"
 
-#include "overtone/core/dsp.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
+#include <vector>
+
+#include "overtone/core/dsp.h"
 
 namespace overtone::recognition {
 namespace {
@@ -40,7 +41,9 @@ std::vector<float> ComputeAdaptiveScores(const std::vector<float>& mags,
   for (int t = 0; t < num_frames; ++t) {
     const std::size_t row = static_cast<std::size_t>(t) * nb;
     for (int f = 1; f < num_bins; ++f) {
-      const double scaled = static_cast<double>(mags[row + static_cast<std::size_t>(f)]) * inv_max;
+      const double scaled =
+          static_cast<double>(mags[row + static_cast<std::size_t>(f)]) *
+          inv_max;
       log_mags[row + static_cast<std::size_t>(f)] =
           static_cast<float>(std::log1p(scaled));
     }
@@ -54,7 +57,8 @@ std::vector<float> ComputeAdaptiveScores(const std::vector<float>& mags,
     const std::size_t i_prev = static_cast<std::size_t>(t) * stride;
     const std::size_t i_curr = (static_cast<std::size_t>(t) + 1u) * stride;
     for (int f = 1; f < num_bins; ++f) {
-      row_sum += static_cast<double>(log_mags[row + static_cast<std::size_t>(f)]);
+      row_sum +=
+          static_cast<double>(log_mags[row + static_cast<std::size_t>(f)]);
       integral[i_curr + static_cast<std::size_t>(f) + 1u] =
           integral[i_prev + static_cast<std::size_t>(f) + 1u] + row_sum;
     }
@@ -107,8 +111,8 @@ void ValidateFingerprintConfig(const FingerprintConfig& config) {
   if (config.target_sample_rate <= 0) {
     throw std::invalid_argument("target_sample_rate must be positive");
   }
-  if (config.fft_size <= 0 ||
-      !overtone::core::IsPowerOfTwo(static_cast<std::size_t>(config.fft_size))) {
+  if (config.fft_size <= 0 || !overtone::core::IsPowerOfTwo(
+                                  static_cast<std::size_t>(config.fft_size))) {
     throw std::invalid_argument("fft_size must be a positive power of two");
   }
   if (config.hop_size <= 0) {
@@ -126,7 +130,8 @@ void ValidateFingerprintConfig(const FingerprintConfig& config) {
   if (config.fan_value < 0) {
     throw std::invalid_argument("fan_value must be non-negative");
   }
-  if (config.min_time_delta < 0 || config.max_time_delta < config.min_time_delta) {
+  if (config.min_time_delta < 0 ||
+      config.max_time_delta < config.min_time_delta) {
     throw std::invalid_argument("invalid time delta range");
   }
   if (config.max_freq_delta < 0) {
@@ -137,8 +142,8 @@ void ValidateFingerprintConfig(const FingerprintConfig& config) {
   }
 }
 
-std::vector<SpectrogramPeak> ExtractPeaks(const overtone::core::Spectrogram& spec,
-                                          const FingerprintConfig& config) {
+std::vector<SpectrogramPeak> ExtractPeaks(
+    const overtone::core::Spectrogram& spec, const FingerprintConfig& config) {
   ValidateFingerprintConfig(config);
   if (spec.num_frames <= 0 || spec.num_bins <= 1 || spec.data.empty()) {
     return {};
@@ -147,7 +152,8 @@ std::vector<SpectrogramPeak> ExtractPeaks(const overtone::core::Spectrogram& spe
     return {};
   }
 
-  const std::vector<float> mags = overtone::core::ComputeMagnitudeSpectrogram(spec);
+  const std::vector<float> mags =
+      overtone::core::ComputeMagnitudeSpectrogram(spec);
   const int num_bins = spec.num_bins;
   const int num_frames = spec.num_frames;
 
@@ -156,7 +162,8 @@ std::vector<SpectrogramPeak> ExtractPeaks(const overtone::core::Spectrogram& spe
     const std::size_t row =
         static_cast<std::size_t>(t) * static_cast<std::size_t>(num_bins);
     for (int f = 1; f < num_bins; ++f) {
-      global_max = std::max(global_max, mags[row + static_cast<std::size_t>(f)]);
+      global_max =
+          std::max(global_max, mags[row + static_cast<std::size_t>(f)]);
     }
   }
   if (global_max <= kMinAbsoluteMagnitude) {
@@ -181,7 +188,8 @@ std::vector<SpectrogramPeak> ExtractPeaks(const overtone::core::Spectrogram& spe
   std::vector<PeakCandidate> frame_candidates;
   std::vector<PeakCandidate> selected;
 
-  const auto by_score_desc = [](const PeakCandidate& a, const PeakCandidate& b) {
+  const auto by_score_desc = [](const PeakCandidate& a,
+                                const PeakCandidate& b) {
     if (a.score != b.score) return a.score > b.score;
     if (a.peak.magnitude != b.peak.magnitude) {
       return a.peak.magnitude > b.peak.magnitude;
@@ -213,7 +221,8 @@ std::vector<SpectrogramPeak> ExtractPeaks(const overtone::core::Spectrogram& spe
         for (int nf = f_begin; nf <= f_end; ++nf) {
           if (nt == t && nf == f) continue;
           const float neighbor = scores[nrow + static_cast<std::size_t>(nf)];
-          // Break exact plateaus deterministically in favor of the earlier cell.
+          // Break exact plateaus deterministically in favor of the earlier
+          // cell.
           if (neighbor > val ||
               (neighbor == val && (nt < t || (nt == t && nf < f)))) {
             is_max = false;
@@ -223,11 +232,13 @@ std::vector<SpectrogramPeak> ExtractPeaks(const overtone::core::Spectrogram& spe
       }
 
       if (is_max) {
-        frame_candidates.push_back(PeakCandidate{SpectrogramPeak{t, f, mag}, val});
+        frame_candidates.push_back(
+            PeakCandidate{SpectrogramPeak{t, f, mag}, val});
       }
     }
 
-    const std::size_t cap = static_cast<std::size_t>(config.max_peaks_per_frame);
+    const std::size_t cap =
+        static_cast<std::size_t>(config.max_peaks_per_frame);
     selected.clear();
     if (frame_candidates.size() <= cap) {
       selected = frame_candidates;
@@ -259,8 +270,9 @@ std::vector<SpectrogramPeak> ExtractPeaks(const overtone::core::Spectrogram& spe
           frame_candidates.begin(),
           frame_candidates.begin() + static_cast<std::ptrdiff_t>(cap),
           frame_candidates.end(), by_score_desc);
-      selected.assign(frame_candidates.begin(),
-                      frame_candidates.begin() + static_cast<std::ptrdiff_t>(cap));
+      selected.assign(
+          frame_candidates.begin(),
+          frame_candidates.begin() + static_cast<std::ptrdiff_t>(cap));
     }
 
     std::sort(selected.begin(), selected.end(),
@@ -346,7 +358,8 @@ std::vector<HashEntry> PairPeaksIntoHashes(
       // crowd out longer-range constellation pairs.
       for (auto& bucket : buckets) bucket.clear();
       for (const TargetCandidate& cand : candidates) {
-        const int b = ((cand.dt - config.min_time_delta) * num_buckets) / dt_span;
+        const int b =
+            ((cand.dt - config.min_time_delta) * num_buckets) / dt_span;
         buckets[static_cast<std::size_t>(std::clamp(b, 0, num_buckets - 1))]
             .push_back(cand);
       }
@@ -385,8 +398,8 @@ std::vector<HashEntry> PairPeaksIntoHashes(
   return hashes;
 }
 
-std::vector<HashEntry> GenerateFingerprints(const overtone::core::AudioBuffer& audio,
-                                            const FingerprintConfig& config) {
+std::vector<HashEntry> GenerateFingerprints(
+    const overtone::core::AudioBuffer& audio, const FingerprintConfig& config) {
   ValidateFingerprintConfig(config);
   if (audio.empty() || audio.sample_rate <= 0) {
     return {};
@@ -411,8 +424,9 @@ std::vector<HashEntry> GenerateFingerprints(const overtone::core::AudioBuffer& a
     return {};
   }
 
-  const overtone::core::Spectrogram spec = overtone::core::Stft(
-      resampled, config.fft_size, config.hop_size, overtone::core::WindowType::kHann);
+  const overtone::core::Spectrogram spec =
+      overtone::core::Stft(resampled, config.fft_size, config.hop_size,
+                           overtone::core::WindowType::kHann);
   const std::vector<SpectrogramPeak> peaks = ExtractPeaks(spec, config);
   return PairPeaksIntoHashes(peaks, config);
 }

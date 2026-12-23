@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace overtone::ml {
 namespace {
@@ -79,13 +81,13 @@ void ComputeLinearForward(const Tensor& input, const Parameter& weight,
   float* y_data = out.data.data();
 
   for (int ni = 0; ni < input.n; ++ni) {
-    const float* x_row =
-        x_data + static_cast<std::size_t>(ni) * static_cast<std::size_t>(in_features);
-    float* y_row =
-        y_data + static_cast<std::size_t>(ni) * static_cast<std::size_t>(out_features);
+    const float* x_row = x_data + static_cast<std::size_t>(ni) *
+                                      static_cast<std::size_t>(in_features);
+    float* y_row = y_data + static_cast<std::size_t>(ni) *
+                                static_cast<std::size_t>(out_features);
     for (int oi = 0; oi < out_features; ++oi) {
-      const float* w_row =
-          w_data + static_cast<std::size_t>(oi) * static_cast<std::size_t>(in_features);
+      const float* w_row = w_data + static_cast<std::size_t>(oi) *
+                                        static_cast<std::size_t>(in_features);
       float sum = b_data[oi];
       for (int ii = 0; ii < in_features; ++ii) {
         sum += x_row[ii] * w_row[ii];
@@ -153,15 +155,17 @@ void ComputeConv2dForward(const Tensor& input, const Parameter& weight,
       static_cast<std::size_t>(input.h) * static_cast<std::size_t>(input.w);
   const std::size_t out_hw =
       static_cast<std::size_t>(out_h) * static_cast<std::size_t>(out_w);
-  const std::size_t k_sq =
-      static_cast<std::size_t>(kernel_size) * static_cast<std::size_t>(kernel_size);
+  const std::size_t k_sq = static_cast<std::size_t>(kernel_size) *
+                           static_cast<std::size_t>(kernel_size);
   const std::size_t in_ch_sz = static_cast<std::size_t>(in_channels);
   const std::size_t out_ch_sz = static_cast<std::size_t>(out_channels);
 
   if (kernel_size == 1 && stride == 1 && padding == 0) {
     for (int ni = 0; ni < input.n; ++ni) {
-      const float* x_batch = x_data + static_cast<std::size_t>(ni) * in_ch_sz * in_hw;
-      float* y_batch = y_data + static_cast<std::size_t>(ni) * out_ch_sz * out_hw;
+      const float* x_batch =
+          x_data + static_cast<std::size_t>(ni) * in_ch_sz * in_hw;
+      float* y_batch =
+          y_data + static_cast<std::size_t>(ni) * out_ch_sz * out_hw;
       for (int oc = 0; oc < out_channels; ++oc) {
         float* y_plane = y_batch + static_cast<std::size_t>(oc) * out_hw;
         const float* w_oc = w_data + static_cast<std::size_t>(oc) * in_ch_sz;
@@ -186,24 +190,28 @@ void ComputeConv2dForward(const Tensor& input, const Parameter& weight,
     const int in_h = input.h;
     const int in_w = input.w;
     for (int ni = 0; ni < input.n; ++ni) {
-      const float* x_batch = x_data + static_cast<std::size_t>(ni) * in_ch_sz * in_hw;
-      float* y_batch = y_data + static_cast<std::size_t>(ni) * out_ch_sz * out_hw;
+      const float* x_batch =
+          x_data + static_cast<std::size_t>(ni) * in_ch_sz * in_hw;
+      float* y_batch =
+          y_data + static_cast<std::size_t>(ni) * out_ch_sz * out_hw;
       for (int oc = 0; oc < out_channels; ++oc) {
         float* y_plane = y_batch + static_cast<std::size_t>(oc) * out_hw;
         std::fill_n(y_plane, out_hw, b_data[oc]);
-        const float* w_oc = w_data + static_cast<std::size_t>(oc) * in_ch_sz * 9u;
+        const float* w_oc =
+            w_data + static_cast<std::size_t>(oc) * in_ch_sz * 9u;
         for (int ic = 0; ic < in_channels; ++ic) {
           const float* x_plane = x_batch + static_cast<std::size_t>(ic) * in_hw;
           const float* w_plane = w_oc + static_cast<std::size_t>(ic) * 9u;
           for (int oh = 0; oh < in_h; ++oh) {
-            float* y_row = y_plane + static_cast<std::size_t>(oh) * static_cast<std::size_t>(in_w);
+            float* y_row = y_plane + static_cast<std::size_t>(oh) *
+                                         static_cast<std::size_t>(in_w);
             for (int kh = 0; kh < 3; ++kh) {
               const int ih = oh + kh - 1;
               if (ih < 0 || ih >= in_h) {
                 continue;
               }
-              const float* x_row =
-                  x_plane + static_cast<std::size_t>(ih) * static_cast<std::size_t>(in_w);
+              const float* x_row = x_plane + static_cast<std::size_t>(ih) *
+                                                 static_cast<std::size_t>(in_w);
               const float w0 = w_plane[kh * 3 + 0];
               const float w1 = w_plane[kh * 3 + 1];
               const float w2 = w_plane[kh * 3 + 2];
@@ -225,17 +233,20 @@ void ComputeConv2dForward(const Tensor& input, const Parameter& weight,
   }
 
   for (int ni = 0; ni < input.n; ++ni) {
-    const float* x_batch = x_data + static_cast<std::size_t>(ni) * in_ch_sz * in_hw;
+    const float* x_batch =
+        x_data + static_cast<std::size_t>(ni) * in_ch_sz * in_hw;
     float* y_batch = y_data + static_cast<std::size_t>(ni) * out_ch_sz * out_hw;
     for (int oc = 0; oc < out_channels; ++oc) {
       float* y_plane = y_batch + static_cast<std::size_t>(oc) * out_hw;
       std::fill_n(y_plane, out_hw, b_data[oc]);
-      const float* w_oc = w_data + static_cast<std::size_t>(oc) * in_ch_sz * k_sq;
+      const float* w_oc =
+          w_data + static_cast<std::size_t>(oc) * in_ch_sz * k_sq;
       for (int ic = 0; ic < in_channels; ++ic) {
         const float* x_plane = x_batch + static_cast<std::size_t>(ic) * in_hw;
         const float* w_plane = w_oc + static_cast<std::size_t>(ic) * k_sq;
         for (int oh = 0; oh < out_h; ++oh) {
-          float* y_row = y_plane + static_cast<std::size_t>(oh) * static_cast<std::size_t>(out_w);
+          float* y_row = y_plane + static_cast<std::size_t>(oh) *
+                                       static_cast<std::size_t>(out_w);
           const int ih_base = oh * stride - padding;
           for (int kh = 0; kh < kernel_size; ++kh) {
             const int ih = ih_base + kh;
@@ -243,9 +254,11 @@ void ComputeConv2dForward(const Tensor& input, const Parameter& weight,
               continue;
             }
             const float* x_row =
-                x_plane + static_cast<std::size_t>(ih) * static_cast<std::size_t>(input.w);
+                x_plane + static_cast<std::size_t>(ih) *
+                              static_cast<std::size_t>(input.w);
             const float* w_row =
-                w_plane + static_cast<std::size_t>(kh) * static_cast<std::size_t>(kernel_size);
+                w_plane + static_cast<std::size_t>(kh) *
+                              static_cast<std::size_t>(kernel_size);
             for (int kw = 0; kw < kernel_size; ++kw) {
               const auto [ow_lo, ow_hi] =
                   ComputeOutputWidthRange(input.w, out_w, stride, padding, kw);
@@ -326,10 +339,11 @@ void ComputeUpsample2dNearest(const Tensor& input, int target_h, int target_w,
     float* out_plane = out.data.data() + p * out_hw;
     for (int oh = 0; oh < target_h; ++oh) {
       const float* in_row =
-          in_plane + static_cast<std::size_t>(src_h[static_cast<std::size_t>(oh)]) *
-                         static_cast<std::size_t>(input.w);
-      float* out_row =
-          out_plane + static_cast<std::size_t>(oh) * static_cast<std::size_t>(target_w);
+          in_plane +
+          static_cast<std::size_t>(src_h[static_cast<std::size_t>(oh)]) *
+              static_cast<std::size_t>(input.w);
+      float* out_row = out_plane + static_cast<std::size_t>(oh) *
+                                       static_cast<std::size_t>(target_w);
       for (int ow = 0; ow < target_w; ++ow) {
         out_row[ow] = in_row[src_w[static_cast<std::size_t>(ow)]];
       }
@@ -416,19 +430,19 @@ Tensor Linear::Backward(const Tensor& d_out) {
   float* dx_data = d_input.data.data();
 
   for (int ni = 0; ni < cached_n_; ++ni) {
-    const float* x_row =
-        x_data + static_cast<std::size_t>(ni) * static_cast<std::size_t>(in_features_);
-    const float* dy_row =
-        dy_data + static_cast<std::size_t>(ni) * static_cast<std::size_t>(out_features_);
-    float* dx_row =
-        dx_data + static_cast<std::size_t>(ni) * static_cast<std::size_t>(in_features_);
+    const float* x_row = x_data + static_cast<std::size_t>(ni) *
+                                      static_cast<std::size_t>(in_features_);
+    const float* dy_row = dy_data + static_cast<std::size_t>(ni) *
+                                        static_cast<std::size_t>(out_features_);
+    float* dx_row = dx_data + static_cast<std::size_t>(ni) *
+                                  static_cast<std::size_t>(in_features_);
     for (int oi = 0; oi < out_features_; ++oi) {
       const float go = dy_row[oi];
       db_data[oi] += go;
-      const float* w_row =
-          w_data + static_cast<std::size_t>(oi) * static_cast<std::size_t>(in_features_);
-      float* dw_row =
-          dw_data + static_cast<std::size_t>(oi) * static_cast<std::size_t>(in_features_);
+      const float* w_row = w_data + static_cast<std::size_t>(oi) *
+                                        static_cast<std::size_t>(in_features_);
+      float* dw_row = dw_data + static_cast<std::size_t>(oi) *
+                                    static_cast<std::size_t>(in_features_);
       for (int ii = 0; ii < in_features_; ++ii) {
         dw_row[ii] += go * x_row[ii];
         dx_row[ii] += go * w_row[ii];
@@ -449,8 +463,8 @@ Conv2d::Conv2d(int in_channels, int out_channels, int kernel_size, int stride,
       kernel_size_(kernel_size),
       stride_(stride),
       padding_(padding) {
-  if (in_channels <= 0 || out_channels <= 0 || kernel_size <= 0 || stride <= 0 ||
-      padding < 0) {
+  if (in_channels <= 0 || out_channels <= 0 || kernel_size <= 0 ||
+      stride <= 0 || padding < 0) {
     throw std::invalid_argument(
         "Conv2d: channels, kernel_size, and stride must be positive and "
         "padding non-negative.");
@@ -460,7 +474,8 @@ Conv2d::Conv2d(int in_channels, int out_channels, int kernel_size, int stride,
   bias_.name = name_prefix + ".bias";
   bias_.value = Tensor(out_channels, 1, 1, 1);
 
-  const float fan_in = static_cast<float>(in_channels * kernel_size * kernel_size);
+  const float fan_in =
+      static_cast<float>(in_channels * kernel_size * kernel_size);
   InitNormal(weight_.value, std::sqrt(2.0f / fan_in), seed);
 }
 
@@ -490,8 +505,8 @@ void Conv2d::ForwardInference(const Tensor& input, Tensor& out) const {
 }
 
 Tensor Conv2d::Backward(const Tensor& d_out) {
-  CheckCachedShapeMatches(cached_n_, out_channels_, cached_out_h_, cached_out_w_,
-                          d_out, "Conv2d::Backward");
+  CheckCachedShapeMatches(cached_n_, out_channels_, cached_out_h_,
+                          cached_out_w_, d_out, "Conv2d::Backward");
 
   weight_.value.EnsureGrad();
   bias_.value.EnsureGrad();
@@ -506,15 +521,17 @@ Tensor Conv2d::Backward(const Tensor& d_out) {
 
   const std::size_t in_hw =
       static_cast<std::size_t>(cached_h_) * static_cast<std::size_t>(cached_w_);
-  const std::size_t out_hw =
-      static_cast<std::size_t>(cached_out_h_) * static_cast<std::size_t>(cached_out_w_);
-  const std::size_t k_sq =
-      static_cast<std::size_t>(kernel_size_) * static_cast<std::size_t>(kernel_size_);
+  const std::size_t out_hw = static_cast<std::size_t>(cached_out_h_) *
+                             static_cast<std::size_t>(cached_out_w_);
+  const std::size_t k_sq = static_cast<std::size_t>(kernel_size_) *
+                           static_cast<std::size_t>(kernel_size_);
 
-  // Bias gradient is independent of in_channels, so accumulate once per output plane.
+  // Bias gradient is independent of in_channels, so accumulate once per output
+  // plane.
   for (int ni = 0; ni < cached_n_; ++ni) {
     const float* dy_batch =
-        dy_data + static_cast<std::size_t>(ni) * static_cast<std::size_t>(out_channels_) * out_hw;
+        dy_data + static_cast<std::size_t>(ni) *
+                      static_cast<std::size_t>(out_channels_) * out_hw;
     for (int oc = 0; oc < out_channels_; ++oc) {
       const float* dy_plane = dy_batch + static_cast<std::size_t>(oc) * out_hw;
       float sum = 0.0f;
@@ -526,18 +543,23 @@ Tensor Conv2d::Backward(const Tensor& d_out) {
   }
 
   for (int ni = 0; ni < cached_n_; ++ni) {
-    const float* x_batch =
-        x_data + static_cast<std::size_t>(ni) * static_cast<std::size_t>(in_channels_) * in_hw;
-    float* dx_batch =
-        dx_data + static_cast<std::size_t>(ni) * static_cast<std::size_t>(in_channels_) * in_hw;
+    const float* x_batch = x_data + static_cast<std::size_t>(ni) *
+                                        static_cast<std::size_t>(in_channels_) *
+                                        in_hw;
+    float* dx_batch = dx_data + static_cast<std::size_t>(ni) *
+                                    static_cast<std::size_t>(in_channels_) *
+                                    in_hw;
     const float* dy_batch =
-        dy_data + static_cast<std::size_t>(ni) * static_cast<std::size_t>(out_channels_) * out_hw;
+        dy_data + static_cast<std::size_t>(ni) *
+                      static_cast<std::size_t>(out_channels_) * out_hw;
     for (int oc = 0; oc < out_channels_; ++oc) {
       const float* dy_plane = dy_batch + static_cast<std::size_t>(oc) * out_hw;
-      const float* w_oc =
-          w_data + static_cast<std::size_t>(oc) * static_cast<std::size_t>(in_channels_) * k_sq;
-      float* dw_oc =
-          dw_data + static_cast<std::size_t>(oc) * static_cast<std::size_t>(in_channels_) * k_sq;
+      const float* w_oc = w_data + static_cast<std::size_t>(oc) *
+                                       static_cast<std::size_t>(in_channels_) *
+                                       k_sq;
+      float* dw_oc = dw_data + static_cast<std::size_t>(oc) *
+                                   static_cast<std::size_t>(in_channels_) *
+                                   k_sq;
       for (int ic = 0; ic < in_channels_; ++ic) {
         const float* x_plane = x_batch + static_cast<std::size_t>(ic) * in_hw;
         float* dx_plane = dx_batch + static_cast<std::size_t>(ic) * in_hw;
@@ -545,7 +567,8 @@ Tensor Conv2d::Backward(const Tensor& d_out) {
         float* dw_plane = dw_oc + static_cast<std::size_t>(ic) * k_sq;
         for (int oh = 0; oh < cached_out_h_; ++oh) {
           const float* dy_row =
-              dy_plane + static_cast<std::size_t>(oh) * static_cast<std::size_t>(cached_out_w_);
+              dy_plane + static_cast<std::size_t>(oh) *
+                             static_cast<std::size_t>(cached_out_w_);
           const int ih_base = oh * stride_ - padding_;
           for (int kh = 0; kh < kernel_size_; ++kh) {
             const int ih = ih_base + kh;
@@ -553,13 +576,16 @@ Tensor Conv2d::Backward(const Tensor& d_out) {
               continue;
             }
             const float* x_row =
-                x_plane + static_cast<std::size_t>(ih) * static_cast<std::size_t>(cached_w_);
-            float* dx_row =
-                dx_plane + static_cast<std::size_t>(ih) * static_cast<std::size_t>(cached_w_);
+                x_plane + static_cast<std::size_t>(ih) *
+                              static_cast<std::size_t>(cached_w_);
+            float* dx_row = dx_plane + static_cast<std::size_t>(ih) *
+                                           static_cast<std::size_t>(cached_w_);
             const float* w_row =
-                w_plane + static_cast<std::size_t>(kh) * static_cast<std::size_t>(kernel_size_);
+                w_plane + static_cast<std::size_t>(kh) *
+                              static_cast<std::size_t>(kernel_size_);
             float* dw_row =
-                dw_plane + static_cast<std::size_t>(kh) * static_cast<std::size_t>(kernel_size_);
+                dw_plane + static_cast<std::size_t>(kh) *
+                               static_cast<std::size_t>(kernel_size_);
             for (int kw = 0; kw < kernel_size_; ++kw) {
               const auto [ow_lo, ow_hi] = ComputeOutputWidthRange(
                   cached_w_, cached_out_w_, stride_, padding_, kw);
@@ -784,10 +810,10 @@ Tensor Upsample2dNearest::Backward(const Tensor& d_out) {
         cached_in_w_ - 1);
   }
 
-  const std::size_t in_hw =
-      static_cast<std::size_t>(cached_in_h_) * static_cast<std::size_t>(cached_in_w_);
-  const std::size_t out_hw =
-      static_cast<std::size_t>(cached_out_h_) * static_cast<std::size_t>(cached_out_w_);
+  const std::size_t in_hw = static_cast<std::size_t>(cached_in_h_) *
+                            static_cast<std::size_t>(cached_in_w_);
+  const std::size_t out_hw = static_cast<std::size_t>(cached_out_h_) *
+                             static_cast<std::size_t>(cached_out_w_);
 
   for (int ni = 0; ni < cached_n_; ++ni) {
     for (int ci = 0; ci < cached_c_; ++ci) {
@@ -797,11 +823,12 @@ Tensor Upsample2dNearest::Backward(const Tensor& d_out) {
       float* dx_plane = d_input.data.data() + plane_idx * in_hw;
       const float* dy_plane = d_out.data.data() + plane_idx * out_hw;
       for (int oh = 0; oh < cached_out_h_; ++oh) {
-        float* dx_row =
-            dx_plane + static_cast<std::size_t>(src_h[static_cast<std::size_t>(oh)]) *
-                           static_cast<std::size_t>(cached_in_w_);
+        float* dx_row = dx_plane + static_cast<std::size_t>(
+                                       src_h[static_cast<std::size_t>(oh)]) *
+                                       static_cast<std::size_t>(cached_in_w_);
         const float* dy_row =
-            dy_plane + static_cast<std::size_t>(oh) * static_cast<std::size_t>(cached_out_w_);
+            dy_plane + static_cast<std::size_t>(oh) *
+                           static_cast<std::size_t>(cached_out_w_);
         for (int ow = 0; ow < cached_out_w_; ++ow) {
           dx_row[src_w[static_cast<std::size_t>(ow)]] += dy_row[ow];
         }
@@ -854,7 +881,8 @@ void SplitChannelsGrad(const Tensor& d_out, int ch_a, Tensor& d_a,
   const std::size_t block_out = block_a + block_b;
 
   for (int ni = 0; ni < d_out.n; ++ni) {
-    const float* src = d_out.data.data() + static_cast<std::size_t>(ni) * block_out;
+    const float* src =
+        d_out.data.data() + static_cast<std::size_t>(ni) * block_out;
     std::copy_n(src, block_a,
                 d_a.data.data() + static_cast<std::size_t>(ni) * block_a);
     std::copy_n(src + block_a, block_b,

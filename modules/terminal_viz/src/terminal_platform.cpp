@@ -1,9 +1,8 @@
-#include <cstddef>
-
 #include "overtone/terminal_viz/terminal_platform.h"
 
 #include <atomic>
 #include <csignal>
+#include <cstddef>
 #include <cstdlib>
 #include <iostream>
 #include <string>

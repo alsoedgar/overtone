@@ -1,12 +1,13 @@
 #ifndef OVT_CNN_TRANSCRIBER_DATASET_H_
 #define OVT_CNN_TRANSCRIBER_DATASET_H_
 
-#include "overtone/cnn_transcriber/cqt_cnn.h"
-#include "overtone/core/types.h"
-#include "overtone/spectral/cqt.h"
 
 #include <cstdint>
 #include <vector>
+
+#include "overtone/cnn_transcriber/cqt_cnn.h"
+#include "overtone/core/types.h"
+#include "overtone/spectral/cqt.h"
 
 namespace overtone::cnn_transcriber {
 

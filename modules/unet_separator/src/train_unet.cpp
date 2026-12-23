@@ -1,9 +1,3 @@
-#include "dataset.h"
-#include "overtone/core/dsp.h"
-#include "overtone/ml/losses.h"
-#include "overtone/ml/optimizer.h"
-#include "overtone/unet_separator/spectral_unet.h"
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -16,6 +10,12 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#include "dataset.h"
+#include "overtone/core/dsp.h"
+#include "overtone/ml/losses.h"
+#include "overtone/ml/optimizer.h"
+#include "overtone/unet_separator/spectral_unet.h"
 
 namespace {
 
@@ -126,7 +126,8 @@ ParseStatus ParseArgs(int argc, char** argv, TrainArgs& args) {
 }
 
 // Computes MSE against ideal ratio masks, optionally weighted per TF bin by
-// (0.1 + mag_weight * input_mag) so active harmonic and transient bins dominate.
+// (0.1 + mag_weight * input_mag) so active harmonic and transient bins
+// dominate.
 float WeightedMaskMseLoss(const Tensor& pred, const Tensor& target,
                           const Tensor& input_mag, float mag_weight,
                           Tensor& d_pred) {
@@ -223,8 +224,9 @@ std::array<double, kNumStems> EvaluateOracleIrmSdr(
   for (const SyntheticClip& clip : clips) {
     const std::size_t orig_frames = clip.mix.num_frames();
     const overtone::core::AudioBuffer mix_pad = pad_audio(clip.mix);
-    const overtone::core::Spectrogram mix_spec = overtone::core::Stft(
-        mix_pad, config.fft_size, config.hop_size, overtone::core::WindowType::kHann);
+    const overtone::core::Spectrogram mix_spec =
+        overtone::core::Stft(mix_pad, config.fft_size, config.hop_size,
+                             overtone::core::WindowType::kHann);
     const int nf = mix_spec.num_frames;
     const int nb = mix_spec.num_bins;
     const int fb = config.freq_bins;
@@ -248,24 +250,26 @@ std::array<double, kNumStems> EvaluateOracleIrmSdr(
     };
     const std::size_t band_plane =
         static_cast<std::size_t>(nf) * static_cast<std::size_t>(fb);
-    std::vector<float> band_masks(static_cast<std::size_t>(kNumStems) * band_plane,
-                                  0.25f);
+    std::vector<float> band_masks(
+        static_cast<std::size_t>(kNumStems) * band_plane, 0.25f);
     for (std::size_t i = 0; i < band_plane; ++i) {
       const float tot = sp[0][i] + sp[1][i] + sp[2][i] + sp[3][i];
       if (tot > config.eps) {
         const float inv = 1.0f / tot;
         for (int s = 0; s < kNumStems; ++s) {
-          band_masks[static_cast<std::size_t>(s) * band_plane + i] = sp[s][i] * inv;
+          band_masks[static_cast<std::size_t>(s) * band_plane + i] =
+              sp[s][i] * inv;
         }
       }
     }
     const std::vector<float> full_masks =
-        overtone::unet_separator::ExpandAndNormalizeBandMasks(band_masks, nf, mapping,
-                                                         config.eps);
+        overtone::unet_separator::ExpandAndNormalizeBandMasks(
+            band_masks, nf, mapping, config.eps);
     const std::size_t stft_plane =
         static_cast<std::size_t>(nf) * static_cast<std::size_t>(nb);
     const overtone::core::AudioBuffer* refs[kNumStems] = {
-        &clip.stems.vocals, &clip.stems.bass, &clip.stems.drums, &clip.stems.other};
+        &clip.stems.vocals, &clip.stems.bass, &clip.stems.drums,
+        &clip.stems.other};
     for (int s = 0; s < kNumStems; ++s) {
       overtone::core::Spectrogram mspec = mix_spec;
       const std::size_t off = static_cast<std::size_t>(s) * stft_plane;

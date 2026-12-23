@@ -1,15 +1,16 @@
 #ifndef OVT_CNN_TRANSCRIBER_CQT_CNN_H_
 #define OVT_CNN_TRANSCRIBER_CQT_CNN_H_
 
-#include "overtone/core/types.h"
-#include "overtone/ml/layers.h"
-#include "overtone/ml/tensor.h"
-#include "overtone/spectral/cqt.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
+#include "overtone/ml/layers.h"
+#include "overtone/ml/tensor.h"
+#include "overtone/spectral/cqt.h"
 
 namespace overtone::cnn_transcriber {
 
@@ -83,11 +84,12 @@ overtone::ml::Tensor BuildContextBatch(const CqtFeatureSet& features,
                                   int context_frames);
 
 // Computes positive-weighted binary cross-entropy loss directly on raw logits
-// by delegating unweighted BCE evaluation to overtone::ml and weighting gradients
-// for sparse positive targets.
+// by delegating unweighted BCE evaluation to overtone::ml and weighting
+// gradients for sparse positive targets.
 float WeightedBceWithLogitsLoss(const overtone::ml::Tensor& logits,
                                 const overtone::ml::Tensor& target,
-                                overtone::ml::Tensor& d_logits, float pos_weight);
+                                overtone::ml::Tensor& d_logits,
+                                float pos_weight);
 
 float Sigmoid(float x);
 

@@ -1,12 +1,13 @@
 #ifndef OVT_UNET_SEPARATOR_DATASET_H_
 #define OVT_UNET_SEPARATOR_DATASET_H_
 
-#include "overtone/core/types.h"
-#include "overtone/ml/tensor.h"
-#include "overtone/unet_separator/spectral_unet.h"
 
 #include <cstdint>
 #include <vector>
+
+#include "overtone/core/types.h"
+#include "overtone/ml/tensor.h"
+#include "overtone/unet_separator/spectral_unet.h"
 
 namespace overtone::unet_separator {
 
@@ -17,7 +18,8 @@ struct SyntheticClip {
 
 struct SpectralPatchSample {
   overtone::ml::Tensor input;   // [1, 1, freq_bins, patch_frames]
-  overtone::ml::Tensor target;  // [1, 4, freq_bins, patch_frames] ideal ratio masks
+  overtone::ml::Tensor
+      target;  // [1, 4, freq_bins, patch_frames] ideal ratio masks
 };
 
 // Generates a deterministic synthetic 4-stem clip where mix == sum(stems):

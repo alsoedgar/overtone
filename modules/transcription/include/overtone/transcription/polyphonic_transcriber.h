@@ -1,10 +1,11 @@
 #ifndef OVT_TRANSCRIPTION_POLYPHONIC_TRANSCRIBER_H_
 #define OVT_TRANSCRIPTION_POLYPHONIC_TRANSCRIBER_H_
 
-#include "overtone/core/types.h"
 
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::transcription {
 

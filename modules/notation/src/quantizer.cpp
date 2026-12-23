@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 namespace overtone::notation {
@@ -19,7 +20,8 @@ double SecToBeat(double time_sec, const std::vector<double>& beats_sec,
            (time_sec - beats_sec.back()) / beat_dur;
   }
 
-  const auto it = std::upper_bound(beats_sec.begin(), beats_sec.end(), time_sec);
+  const auto it =
+      std::upper_bound(beats_sec.begin(), beats_sec.end(), time_sec);
   const std::size_t i =
       static_cast<std::size_t>(std::distance(beats_sec.begin(), it) - 1);
   const double seg = beats_sec[i + 1] - beats_sec[i];
@@ -68,8 +70,10 @@ QuantizedScore QuantizeNotes(
   };
 
   for (const auto& note : notes) {
-    if (!std::isfinite(note.start_sec) || !std::isfinite(note.end_sec)) continue;
-    const double start_beat = SecToBeat(note.start_sec, sorted_beats, score.bpm);
+    if (!std::isfinite(note.start_sec) || !std::isfinite(note.end_sec))
+      continue;
+    const double start_beat =
+        SecToBeat(note.start_sec, sorted_beats, score.bpm);
     const double end_beat = SecToBeat(note.end_sec, sorted_beats, score.bpm);
 
     const int raw_start = static_cast<int>(

@@ -90,6 +90,10 @@ export interface PipelineInfo {
   separator?: string;
   transcriber?: string;
   provider?: string;
+  separator_provider?: string;
+  transcriber_provider?: string;
+  separator_fallback_from?: string;
+  transcriber_fallback_from?: string;
   gpu_device_name?: string;
   note_count?: number;
   active_stems_count?: number;
@@ -206,6 +210,8 @@ export interface ServerStatus {
   onnx_transcribe_available?: boolean;
   onnx_transcribe_model_found?: boolean;
   onnx_provider?: string;
+  onnx_candidate_provider?: string;
+  onnx_cpu_forced?: boolean;
   onnx_providers?: string[];
   onnx_gpu_available?: boolean;
   gpu_device_name?: string;
@@ -213,6 +219,7 @@ export interface ServerStatus {
 }
 
 export interface TrackSummary {
+  spotify_url?: string;
   id: string;
   title: string;
   artist?: string;
@@ -283,6 +290,8 @@ export interface ImportUrlResponse {
   onnx_transcribe_available?: boolean;
   onnx_transcribe_model_found?: boolean;
   onnx_provider?: string;
+  onnx_candidate_provider?: string;
+  onnx_cpu_forced?: boolean;
   onnx_providers?: string[];
   onnx_gpu_available?: boolean;
   gpu_device_name?: string;

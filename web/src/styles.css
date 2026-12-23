@@ -2135,28 +2135,6 @@ button.is-recording .rec-dot {
   word-break: break-word;
 }
 
-.vocal-phrase-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 4px;
-}
-
-.vocal-phrase-pill {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--hairline-strong);
-  background: var(--surface);
-  color: var(--text-secondary);
-  font-size: 11px;
-}
-
-.vocal-phrase-pill:hover:not(:disabled) {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
 .meta-badge.is-ok {
   color: var(--ok);
   border-color: color-mix(in srgb, var(--ok) 45%, var(--hairline));

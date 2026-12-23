@@ -22,13 +22,19 @@ import argparse
 import inspect
 import pathlib
 import random
-from typing import Dict, List, Optional, Sequence, Tuple
+from contextlib import ExitStack
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
+
+if __package__:
+    from .training_audio import crop_start, output_frames, read_crop, remix_batch, resolve_splits
+else:
+    from training_audio import crop_start, output_frames, read_crop, remix_batch, resolve_splits
 
 try:
     import soundfile as sf
@@ -177,6 +183,8 @@ class StemFolderDataset(Dataset):
         stem_names: Tuple[str, ...],
         augment: bool,
         tracks: Optional[Sequence[pathlib.Path]] = None,
+        crops_per_track: int = 1,
+        allow_missing_stems: bool = False,
     ) -> None:
         if tracks is not None:
             self.tracks = list(tracks)
@@ -189,75 +197,49 @@ class StemFolderDataset(Dataset):
         self.stem_names = stem_names
         self.augment = augment
 
-    def __len__(self) -> int:
-        return len(self.tracks)
+        self.allow_missing_stems = allow_missing_stems
+        self.examples = []
+        for track in self.tracks:
+            count = crops_per_track
+            if not augment:
+                if sf is None:
+                    raise ImportError("soundfile is required to load WAV datasets")
+                n = output_frames(sf.info(track / "mixture.wav"), sample_rate)
+                count = min(count, max(1, n // chunk_samples))
+            self.examples.extend((track, i, count) for i in range(count))
 
-    def _read_stereo(self, path: pathlib.Path) -> np.ndarray:
-        if sf is None:
-            raise ImportError("soundfile is required to load WAV datasets")
-        audio, sr = sf.read(path, dtype="float32", always_2d=True)
-        audio = audio.T  # [ch, n]
-        if audio.shape[0] == 1:
-            audio = np.repeat(audio, 2, axis=0)
-        elif audio.shape[0] > 2:
-            audio = audio[:2]
-        if sr != self.sample_rate:
-            ratio = self.sample_rate / float(sr)
-            new_len = max(1, int(round(audio.shape[1] * ratio)))
-            idx = np.linspace(0, audio.shape[1] - 1, new_len)
-            audio = np.vstack(
-                [np.interp(idx, np.arange(audio.shape[1]), ch) for ch in audio]
-            ).astype(np.float32)
-        return np.ascontiguousarray(audio, dtype=np.float32)
+    def __len__(self) -> int:
+        return len(self.examples)
 
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        tdir = self.tracks[index]
-        mix = self._read_stereo(tdir / "mixture.wav")
-        loaded: Dict[str, Optional[np.ndarray]] = {}
-        lengths = [mix.shape[1]]
-        for name in self.stem_names:
-            wav_path = tdir / f"{name}.wav"
-            if wav_path.exists():
-                stem_audio = self._read_stereo(wav_path)
-                loaded[name] = stem_audio
-                lengths.append(stem_audio.shape[1])
-            elif name in OPTIONAL_STEMS:
-                loaded[name] = None
-            else:
-                raise FileNotFoundError(
-                    f"Missing required stem '{wav_path}' in track folder {tdir}"
-                )
-
-        length = min(lengths)
-        stems = [
-            loaded[name]
-            if loaded[name] is not None
-            else np.zeros((2, length), dtype=np.float32)
-            for name in self.stem_names
-        ]
-
-        if length >= self.chunk_samples:
-            start = (
-                random.randint(0, length - self.chunk_samples)
-                if self.augment
-                else 0
+        if sf is None:
+            raise ImportError("soundfile is required to load WAV datasets")
+        tdir, crop, count = self.examples[index]
+        with ExitStack() as stack:
+            sources = []
+            for name in ("mixture", *self.stem_names):
+                path = tdir / f"{name}.wav"
+                if not path.is_file():
+                    if self.allow_missing_stems and name in OPTIONAL_STEMS:
+                        sources.append(None)
+                        continue
+                    raise FileNotFoundError(
+                        f"Missing {path}. Use --stems 4 for four-stem datasets."
+                    )
+                sources.append(stack.enter_context(sf.SoundFile(path)))
+            length = min(
+                output_frames(source, self.sample_rate)
+                for source in sources if source is not None
             )
-            end = start + self.chunk_samples
-            mix = mix[:, start:end]
-            stems = [s[:, start:end] for s in stems]
-        else:
-            pad = self.chunk_samples - length
-            mix = np.pad(mix[:, :length], ((0, 0), (0, pad)))
-            stems = [np.pad(s[:, :length], ((0, 0), (0, pad))) for s in stems]
-
-        if self.augment and random.random() < 0.5:
-            mix = mix[::-1].copy()
-            stems = [s[::-1].copy() for s in stems]
-        if self.augment:
-            gain = random.uniform(0.7, 1.2)
-            mix = mix * gain
-            stems = [s * gain for s in stems]
-        return torch.from_numpy(mix), torch.from_numpy(np.stack(stems, axis=0))
+            start = crop_start(
+                length, self.chunk_samples, crop, count, training=self.augment
+            )
+            size = min(length, self.chunk_samples)
+            audio = np.zeros((len(sources), 2, self.chunk_samples), dtype=np.float32)
+            for row, source in enumerate(sources):
+                if source is not None:
+                    audio[row, :, :size] = read_crop(source, self.sample_rate, start, size)
+        return torch.from_numpy(audio[0]), torch.from_numpy(audio[1:])
 
 
 class SyntheticStemDataset(Dataset):
@@ -269,7 +251,9 @@ class SyntheticStemDataset(Dataset):
         sample_rate: int,
         chunk_samples: int,
         num_stems: int,
+        index_offset: int = 0,
     ) -> None:
+        self.index_offset = index_offset
         self.num_items = num_items
         self.sample_rate = sample_rate
         self.chunk_samples = chunk_samples
@@ -280,12 +264,13 @@ class SyntheticStemDataset(Dataset):
         return self.num_items
 
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        index += self.index_offset
         t = np.arange(self.chunk_samples, dtype=np.float32) / float(
             self.sample_rate
         )
         stems: List[np.ndarray] = []
         for s in range(self.num_stems):
-            f0 = self._freqs[s % len(self._freqs)] * (1.0 + 0.03 * (index % 3))
+            f0 = self._freqs[s % len(self._freqs)] * (1.0 + 0.03 * index)
             phase_l = 0.2 * s
             phase_r = 0.2 * s + 0.35
             amp = 0.12 if s != 0 else 0.15
@@ -468,7 +453,10 @@ class DualBranchSeparator(nn.Module):
         residual = torch.tanh(self.residual_head(feat)).reshape(
             b, self.num_stems, 2, -1
         )
-        return masks * time.unsqueeze(1) + self.residual_scale * residual
+        estimate = masks * time.unsqueeze(1) + self.residual_scale * residual
+        # Differentiable least-squares projection onto sum(stems) == mix.
+        error = time.unsqueeze(1) - estimate.sum(dim=1, keepdim=True)
+        return estimate + error / self.num_stems
 
 
 def export_and_verify(
@@ -529,20 +517,11 @@ def export_and_verify(
             raise RuntimeError(
                 f"ONNX output contains non-finite values for shape {expected_shape}"
             )
+        np.testing.assert_allclose(stems.sum(axis=1), time_np, atol=1e-5, rtol=1e-5)
+        with torch.no_grad():
+            expected = model(torch.from_numpy(time_np), torch.from_numpy(freq_np)).numpy()
+        np.testing.assert_allclose(stems, expected, atol=1e-4, rtol=1e-3)
         print(f"Verified ORT inference: time={time_np.shape} freq={freq_np.shape} -> stems={stems.shape}")
-
-
-def resolve_splits(
-    data_root: pathlib.Path,
-) -> Tuple[pathlib.Path, Optional[pathlib.Path]]:
-    train_dir = data_root / "train"
-    if train_dir.is_dir():
-        for name in ("test", "val", "valid"):
-            cand = data_root / name
-            if cand.is_dir():
-                return train_dir, cand
-        return train_dir, None
-    return data_root, None
 
 
 def main() -> None:
@@ -554,6 +533,22 @@ def main() -> None:
     parser.add_argument("--stems", type=int, choices=(4, 6), default=4)
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument(
+        "--crops-per-track", type=int, default=4,
+        help="Random segments per training track per epoch.",
+    )
+    parser.add_argument(
+        "--val-crops", type=int, default=3,
+        help="Maximum number of evenly spaced validation segments per track.",
+    )
+    parser.add_argument(
+        "--remix-probability", type=float, default=0.75,
+        help="Probability of varying source levels, missing parts and batch combinations.",
+    )
+    parser.add_argument(
+        "--allow-missing-stems", action="store_true",
+        help="Only for recordings where missing guitar or piano is truly silent.",
+    )
     parser.add_argument("--sample-rate", type=int, default=DEFAULT_SAMPLE_RATE)
     parser.add_argument("--segment-samples", type=int, default=DEFAULT_SEGMENT_SAMPLES)
     parser.add_argument("--chunk-sec", type=float, default=None)
@@ -576,7 +571,7 @@ def main() -> None:
         "--val-split",
         type=float,
         default=0.15,
-        help="Deterministic holdout fraction when no explicit val/test folder exists.",
+        help="Deterministic holdout fraction when no explicit validation folder exists.",
     )
     parser.add_argument(
         "--resume",
@@ -594,6 +589,10 @@ def main() -> None:
 
     if not args.synthetic_smoke and args.data_root is None:
         parser.error("--data-root is required unless --synthetic-smoke is set")
+    if min(args.crops_per_track, args.val_crops, args.epochs, args.batch_size, args.sample_rate) < 1:
+        parser.error("Epochs, batch size, sample rate and crop counts must be positive")
+    if not 0 <= args.remix_probability <= 1:
+        parser.error("--remix-probability must be between 0 and 1")
     if args.lambda_spec < 0.0:
         parser.error("--lambda-spec must be non-negative")
     if not (0.0 <= args.val_split < 1.0):
@@ -622,6 +621,7 @@ def main() -> None:
         )
         val_ds: Optional[Dataset] = SyntheticStemDataset(
             num_items=1,
+            index_offset=max(2, args.batch_size),
             sample_rate=args.sample_rate,
             chunk_samples=smoke_len,
             num_stems=args.stems,
@@ -634,6 +634,11 @@ def main() -> None:
         if val_dir is not None:
             train_tracks = list_track_dirs(train_dir)
             val_tracks = list_track_dirs(val_dir)
+            if not val_tracks:
+                raise SystemExit(f"Empty validation split in {val_dir}")
+            train_ids = {track.name.casefold() for track in train_tracks}
+            if any(track.name.casefold() in train_ids for track in val_tracks):
+                raise SystemExit("Overlapping track names in train and validation folders")
             split_desc = f"explicit ({val_dir.name})"
         else:
             all_tracks = list_track_dirs(train_dir)
@@ -650,6 +655,8 @@ def main() -> None:
             stem_names,
             augment=True,
             tracks=train_tracks,
+            crops_per_track=args.crops_per_track,
+            allow_missing_stems=args.allow_missing_stems,
         )
         val_ds = (
             StemFolderDataset(
@@ -659,13 +666,16 @@ def main() -> None:
                 stem_names,
                 augment=False,
                 tracks=val_tracks,
+                crops_per_track=args.val_crops,
+                allow_missing_stems=args.allow_missing_stems,
             )
             if val_tracks
             else None
         )
         print(
             f"Loaded {len(train_tracks) + len(val_tracks)} tracks ({split_desc}): "
-            f"train={len(train_tracks)} val={len(val_tracks)}"
+            f"train={len(train_tracks)} val={len(val_tracks)} "
+            f"training_crops={len(train_ds)} validation_crops={len(val_ds) if val_ds else 0}"
         )
         epochs = args.epochs
         export_samples = chunk_samples
@@ -686,6 +696,7 @@ def main() -> None:
 
     start_epoch = 0
     best_sdr = -1e9
+    best_weights = None
     if args.resume is not None:
         if not args.resume.exists():
             raise SystemExit(f"Resume checkpoint not found: {args.resume}")
@@ -707,7 +718,13 @@ def main() -> None:
             if "scheduler" in payload:
                 sched.load_state_dict(payload["scheduler"])
             start_epoch = int(payload.get("epoch", 0))
-            best_sdr = float(payload.get("best_sdr", -1e9))
+            # Older checkpoints used a different split and SDR average. Never
+            # select unrelated weights left at the new output path.
+            candidate = args.resume.with_name(args.resume.name.removesuffix(".last.pt") + ".pt")
+            if (payload.get("selection") == "macro_stem_v1"
+                    and args.resume.name.endswith(".last.pt") and candidate.is_file()):
+                best_weights = candidate
+                best_sdr = float(payload["best_sdr"])
             print(
                 f"Resumed checkpoint {args.resume} at epoch {start_epoch} "
                 f"(best_sdr={best_sdr:.2f} dB)"
@@ -723,10 +740,14 @@ def main() -> None:
         print(f"Checkpoint already at epoch {start_epoch} >= target {epochs}; exporting.")
     for epoch in range(start_epoch + 1, epochs + 1):
         model.train()
+        remix_rng = np.random.default_rng([args.seed, epoch])
         total_loss = 0.0
         total_l1 = 0.0
         total_spec = 0.0
         for mix, stems in train_loader:
+            if remix_rng.random() < args.remix_probability:
+                mixed, targets = remix_batch(stems.numpy(), remix_rng)
+                mix, stems = torch.from_numpy(mixed), torch.from_numpy(targets)
             mix = mix.to(device)
             stems = stems.to(device)
             freq = compute_external_stft(mix, N_FFT, HOP_LENGTH)
@@ -740,7 +761,7 @@ def main() -> None:
                 loss = l1_loss
             opt.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             opt.step()
             total_loss += float(loss.item())
             total_l1 += float(l1_loss.item())
@@ -758,7 +779,9 @@ def main() -> None:
         )
         if val_loader is not None:
             model.eval()
-            sdrs: List[float] = []
+            per_stem: List[List[float]] = [[] for _ in stem_names]
+            silent_energy = 0.0
+            silent_samples = 0
             with torch.no_grad():
                 for mix, stems in val_loader:
                     mix_d = mix.to(device)
@@ -767,21 +790,36 @@ def main() -> None:
                     for s in range(args.stems):
                         sdr = compute_sdr_db(stems[0, s], pred[0, s])
                         if sdr is not None:
-                            sdrs.append(sdr)
-            if sdrs:
-                mean_sdr = float(np.mean(sdrs))
+                            per_stem[s].append(sdr)
+                        else:
+                            silent_energy += float(pred[0, s].square().sum().item())
+                            silent_samples += pred[0, s].numel()
+            # Give a less frequent instrument the same weight as a common one.
+            scores = {
+                name: float(np.mean(values))
+                for name, values in zip(stem_names, per_stem) if values
+            }
+            if scores:
+                mean_sdr = float(np.mean(list(scores.values())))
                 marker = ""
                 if mean_sdr >= best_sdr:
                     best_sdr = mean_sdr
                     torch.save(model.state_dict(), ckpt)
+                    best_weights = ckpt
                     marker = " *"
-                print(f"{loss_msg} val_sdr={mean_sdr:.2f} dB{marker}")
+                details = " ".join(f"{k}={v:.2f}" for k, v in scores.items())
+                if silent_samples:
+                    leakage = 10 * np.log10(max(1e-12, silent_energy / silent_samples))
+                    details += f" silent_leakage={leakage:.2f} dBFS"
+                print(f"{loss_msg} val_sdr={mean_sdr:.2f} dB{marker} {details}")
             else:
                 print(loss_msg)
                 torch.save(model.state_dict(), ckpt)
+                best_weights = ckpt
         else:
             print(loss_msg)
             torch.save(model.state_dict(), ckpt)
+            best_weights = ckpt
 
         torch.save(
             {
@@ -790,16 +828,15 @@ def main() -> None:
                 "scheduler": sched.state_dict(),
                 "epoch": epoch,
                 "best_sdr": best_sdr,
+                "selection": "macro_stem_v1",
                 "num_stems": args.stems,
                 "base_channels": args.base_channels,
             },
             last_ckpt,
         )
 
-    if ckpt.exists() and start_epoch < epochs:
-        model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
-    elif ckpt.exists() and args.resume is None:
-        model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
+    if best_weights is not None:
+        model.load_state_dict(torch.load(best_weights, map_location="cpu", weights_only=True))
 
     export_and_verify(model, args.out_onnx, export_samples, args.stems)
     print(

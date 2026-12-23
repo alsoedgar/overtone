@@ -70,6 +70,9 @@ OVT_TEST(LiveAnalyzerHandlesEmptyBuffer) {
   empty.sample_rate = 16000;
   empty.channels = 1;
   overtone::analysis::LiveAnalyzer analyzer(empty);
+  OVT_EXPECT_EQ(analyzer.active_onnx_provider(), std::string("none"));
+  OVT_EXPECT_EQ(analyzer.separator_provider(), std::string("none"));
+  OVT_EXPECT_EQ(analyzer.transcriber_provider(), std::string("none"));
   const auto snap = analyzer.AnalyzeFrame(0.0, 0);
   OVT_EXPECT_EQ(snap.decomposition.stems.size(), std::size_t{4});
   OVT_EXPECT_EQ(snap.rms, 0.0f);
@@ -103,12 +106,20 @@ OVT_TEST(FullScoreToJsonAndRenderMidiBytes) {
   OVT_EXPECT_EQ(analyzer.mix().channels, 2);
   OVT_EXPECT_EQ(analyzer.mix().num_frames(), mono.num_frames());
   OVT_EXPECT_EQ(analyzer.title(), std::string("Editable \"Score\""));
+  OVT_EXPECT_EQ(analyzer.active_onnx_provider(), std::string("none"));
+  OVT_EXPECT_EQ(analyzer.separator_provider(), std::string("CPU"));
+  OVT_EXPECT_EQ(analyzer.transcriber_provider(), std::string("CPU"));
   OVT_EXPECT_EQ(analyzer.config().instrument, std::string("guitar"));
   OVT_EXPECT_EQ(analyzer.max_fret(), analyzer.tuning().max_fret);
 
   const std::string json = overtone::analysis::FullScoreToJson(analyzer);
   const std::vector<std::string> required_keys = {
       "\"title\":\"Editable \\\"Score\\\"\"",
+      "\"provider\":\"none\"",
+      "\"separator_provider\":\"CPU\"",
+      "\"transcriber_provider\":\"CPU\"",
+      "\"separator_fallback_from\":\"none\"",
+      "\"transcriber_fallback_from\":\"none\"",
       "\"separator_name\":",
       "\"transcriber_name\":",
       "\"fallback_note\":",

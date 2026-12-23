@@ -5,10 +5,10 @@ demos and baseline testing, while competitive separation and transcription
 models are trained offline with PyTorch and exported to ONNX for C++ inference
 via `-DOVERTONE_USE_ONNXRUNTIME=ON`.
 
-> **CLI Note:** `cli/src/main.cpp` exposes `hpss`/`unet` separators and
-> `yin`/`poly`/`cnn` transcribers (`*.ovtmlw`). `OnnxDemucsSeparator` and
-> `OnnxBasicPitchTranscriber` are library backends in `ovt_separation` and
-> `ovt_transcription`.
+Use `--backend onnx --model PATH` with `separate` or `transcribe` in an ONNX
+build. The native [U-Net](../../modules/unet_separator/README.md) and
+[pitch CNN](../../modules/cnn_transcriber/README.md) trainers need no Python
+packages.
 
 ## Setup (Windows PowerShell)
 
@@ -65,9 +65,42 @@ static `F.interpolate` sizes).
 
 Supports MUSDB18-HQ, MUSDB18-7-WAV, or any folder layout:
 `<data_root>/{train,test}/<track>/{mixture,drums,bass,other,vocals[,guitar,piano]}.wav`
-(or flat `<data_root>/<track>/...`). In `--stems 6` mode, absent `guitar.wav` or
-`piano.wav` tracks are filled with silent zero tensors and skipped during SDR
-averaging.
+(or flat `<data_root>/<track>/...`). Use `--stems 4` for
+[MUSDB18](https://sigsep.github.io/datasets/musdb.html). Guitar and piano
+can be part of `other` in these tracks. A six-stem recording needs distinct
+targets, with both instruments excluded from `other`. Only use
+`--allow-missing-stems` when a missing guitar or piano file means that part
+is genuinely silent. The loader fills those missing parts with zeros.
+
+### Training and validation
+
+Both trainers use `train/` and optionally `val/`, `valid/` or `validation/`.
+Without a validation folder, a seeded split holds out 15% of training tracks
+when possible. Reserve the official `test/` folder for final evaluation.
+Pass the dataset root containing `train/`, and give each recording a distinct
+name across splits. Keep all versions of one performance together.
+
+By default, `--crops-per-track 4` samples four regions of each training
+track per epoch. Use `--crops-per-track 1` for a quicker iteration.
+`--val-crops 3` checks up to three evenly spaced segments per held-out
+recording. The loaders seek directly to those windows and use the same
+windowed sinc filter as C++ when resampling. Run preprocessing tests with
+`python -m unittest ml.training.test_training_audio` from the project root.
+
+The separator remixes 75% of batches by default. These batches vary levels,
+polarity and stereo orientation, sometimes combine sources from different
+tracks, and sometimes mute one active source, including vocals. The summed
+targets form the input. This draws on the
+[Demucs augmentation recipe, section 5.3](https://arxiv.org/pdf/1911.13254).
+Set `--remix-probability 0` to compare against the original recordings with
+the same split, seed and epoch count.
+
+The best checkpoint maximizes validation SDR averaged equally across active
+stem types. The log reports the per-stem scores and, when silent targets are
+available, leakage in dBFS. Lower leakage and higher SDR are desirable.
+Use a fresh output name for a new split or experiment. Compare exported
+candidates on independent tracks before changing the active model. The
+synthetic smoke commands only check training and export mechanics.
 
 ```powershell
 # 4-stem (matches OnnxDemucsSeparator default [drums, bass, other, vocals])
@@ -99,9 +132,10 @@ exact externalized-STFT I/O signature:
 > external-STFT models (`time` + `freq`), with 4-stem or 6-stem output
 > (6-stem keeps `guitar` and `piano` as separate stems on `StemSet`).
 
-Every export automatically runs `onnx.checker.check_model` and an `onnxruntime`
-CPU inference check at both nominal and alternate non-multiple lengths to
-confirm exact output shape, dynamic axes, and finite values.
+The output uses a [mixture consistency projection](https://arxiv.org/abs/1811.08521)
+so the separated waveforms sum back to the input. Every separator export
+checks the graph, ONNX Runtime output shape and finite values, agreement
+with PyTorch, and mixture reconstruction at two input lengths.
 
 ## Polyphonic Transcriber (`train_transcriber_onnx.py`)
 
@@ -111,7 +145,10 @@ a fixed Hann-windowed real/imag `Conv1d` DFT filterbank (`stride=256`, zero
 complex ops), harmonic log-frequency projection, a frequency-preserving 2D CNN,
 and residual dilated temporal `Conv2d` blocks. `AudioMidiDataset` samples random
 `43844`-sample (~1.99 s at `22050 Hz`) crops across each full recording with
-light gain jitter and optional additive noise augmentation.
+light gain jitter and optional additive noise augmentation. MIDI note-off
+events are matched by channel and pitch. The labeler tracks
+[CC64 sustain](https://midi.org/midi-1-0-control-change-messages) until
+pedal release or the next attack of that note.
 
 ```powershell
 # Full 88-key range (MIDI 21-108, matches BasicPitchConfig defaults)

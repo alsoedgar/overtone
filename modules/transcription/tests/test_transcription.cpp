@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "overtone/core/onnx_ep.h"
 #include "overtone/core/synth.h"
 #include "overtone/test/check.h"
 #include "overtone/transcription/basic_pitch_decoder.h"
@@ -243,19 +244,18 @@ OVT_TEST(BasicPitchDecoderParsesSyntheticTensors) {
   const OnnxBasicPitchTranscriber unloaded("nonexistent.onnx", cfg);
   OVT_EXPECT_TRUE(unloaded.ActiveProvider() == "none");
 
-  if (!OnnxBasicPitchTranscriber::IsAvailable()) {
-    bool threw = false;
-    try {
-      const OnnxBasicPitchTranscriber onnx("nonexistent.onnx", cfg);
-      AudioBuffer buf;
-      buf.sample_rate = 22050;
-      buf.samples.assign(2205, 0.0f);
-      (void)onnx.Transcribe(buf);
-    } catch (const std::runtime_error&) {
-      threw = true;
-    }
-    OVT_EXPECT_TRUE(threw);
+  OVT_EXPECT_EQ(unloaded.FallbackProvider(), "none");
+  bool threw = false;
+  try {
+    AudioBuffer buf;
+    buf.sample_rate = 22050;
+    buf.samples.assign(2205, 0.0f);
+    (void)unloaded.Transcribe(buf);
+  } catch (const overtone::core::OnnxModelError& error) {
+    threw = !error.is_separator();
   }
+  OVT_EXPECT_TRUE(threw);
+  OVT_EXPECT_EQ(unloaded.ActiveProvider(), "none");
 }
 
 OVT_TEST(MidiWriterProducesValidSmfFormat0) {

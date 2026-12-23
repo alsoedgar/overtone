@@ -447,18 +447,31 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
                   std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"curl_available\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"onnx_available\":false") != std::string::npos);
+#ifdef OVT_USE_ONNXRUNTIME
+  OVT_EXPECT_TRUE(status.find("\"onnx_compiled\":true") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"onnx_providers\":[\"") != std::string::npos);
+#else
   OVT_EXPECT_TRUE(status.find("\"onnx_compiled\":false") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"onnx_providers\":[]") != std::string::npos);
+#endif
   OVT_EXPECT_TRUE(
       status.find("\"onnx_sep_model_found\":false") != std::string::npos);
   OVT_EXPECT_TRUE(
       status.find("\"onnx_transcribe_model_found\":false") !=
       std::string::npos);
-  OVT_EXPECT_TRUE(status.find("\"onnx_providers\":[]") != std::string::npos);
   OVT_EXPECT_TRUE(
       status.find("\"onnx_sep_available\":false") != std::string::npos);
   OVT_EXPECT_TRUE(
       status.find("\"onnx_transcribe_available\":false") != std::string::npos);
-  OVT_EXPECT_TRUE(status.find("\"onnx_provider\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"onnx_provider\":\"none\"") !=
+                  std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"onnx_candidate_provider\":") !=
+                  std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"onnx_cpu_forced\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"separator_provider\":\"CPU\"") !=
+                  std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"transcriber_provider\":\"CPU\"") !=
+                  std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"onnx_gpu_available\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"supported_providers\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"active_track_id\":") != std::string::npos);
@@ -575,6 +588,10 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(score.find("\"stem_presence\":") != std::string::npos);
   OVT_EXPECT_TRUE(score.find("\"detected_stems\":") != std::string::npos);
   OVT_EXPECT_TRUE(score.find("\"pipeline_info\":") != std::string::npos);
+  OVT_EXPECT_TRUE(score.find("\"separator_provider\":\"CPU\"") !=
+                  std::string::npos);
+  OVT_EXPECT_TRUE(score.find("\"transcriber_provider\":\"CPU\"") !=
+                  std::string::npos);
 
   const std::string xml = SendGet(port, "/api/score.musicxml");
   OVT_EXPECT_TRUE(xml.find("200 OK") != std::string::npos);
@@ -606,6 +623,31 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const std::string not_mod =
       SendGet(port, "/api/audio?stem=mix", "If-None-Match: \"1-mix\"\r\n");
   OVT_EXPECT_TRUE(not_mod.find("304 Not Modified") != std::string::npos);
+
+  // Uncached and cached ranges must match the same bytes of the full file.
+  const auto audio_body = [](const std::string& response) {
+    return response.substr(response.find("\r\n\r\n") + 4);
+  };
+  const auto pcm_window = SendGet(port, "/api/audio?stem=mix&g=1",
+                                  "Range: bytes=45-118\r\n");
+  const auto range_head = SendLoopbackRequest(
+      port, "HEAD /api/audio?stem=mix&g=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Range: bytes=45-118\r\nConnection: close\r\n\r\n");
+  OVT_EXPECT_TRUE(range_head.find("206 Partial Content") != std::string::npos);
+  OVT_EXPECT_TRUE(range_head.find("Content-Length: 74") != std::string::npos);
+  OVT_EXPECT_TRUE(audio_body(range_head).empty());
+  const auto whole = SendGet(port, "/api/audio?stem=mix&g=1",
+                             "Range: bytes=0-43\r\nIf-Range: \"old\"\r\n");
+  OVT_EXPECT_TRUE(whole.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(audio_body(whole).size() >= 119);
+  OVT_EXPECT_TRUE(audio_body(pcm_window) == audio_body(whole).substr(45, 74));
+  const auto cached = SendGet(port, "/api/audio?stem=mix&g=1",
+                              "Range: bytes=45-118\r\n");
+  OVT_EXPECT_TRUE(audio_body(cached) == audio_body(pcm_window));
+  const auto old_track = SendGet(port, "/api/audio?stem=mix&g=0",
+                                 "Range: bytes=0-43\r\n");
+  OVT_EXPECT_TRUE(old_track.find("409 Conflict") != std::string::npos);
+  OVT_EXPECT_TRUE(audio_body(old_track).empty());
 
   // Control CSRF + validation.
   const std::string ctrl_csrf = SendPost(
@@ -843,6 +885,11 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(tracks_one.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(tracks_one.find("my_riff") == std::string::npos);
 
+  // Keep the selected backend even after clearing the last loaded track.
+  const std::string use_yin =
+      SendPost(port, "/api/reanalyze", "{\"transcriber\":\"yin\"}");
+  OVT_EXPECT_TRUE(use_yin.find("200 OK") != std::string::npos);
+
   // /api/clear resets session cleanly and requires CSRF header.
   const std::string clear_no_csrf =
       SendLoopbackRequest(port,
@@ -854,9 +901,18 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const std::string cleared = SendPost(port, "/api/clear", "{}");
   OVT_EXPECT_TRUE(cleared.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(cleared.find("No track loaded") != std::string::npos);
+  OVT_EXPECT_TRUE(cleared.find("\"transcriber_provider\":\"none\"") !=
+                  std::string::npos);
   const std::string lyrics_after_clear = SendGet(port, "/api/lyrics");
   OVT_EXPECT_TRUE(lyrics_after_clear.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(lyrics_after_clear.find("\"lines\":[]") != std::string::npos);
+  const auto inherited = SendPost(port, "/api/upload?filename=inherited.wav",
+                                  wav_body, "audio/wav", true);
+  OVT_EXPECT_TRUE(inherited.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(inherited.find("\"transcriber\":\"yin\"") !=
+                  std::string::npos);
+  OVT_EXPECT_TRUE(inherited.find("\"transcriber_provider\":\"CPU\"") !=
+                  std::string::npos);
 
   const std::string nf = SendGet(port, "/../../etc/passwd");
   OVT_EXPECT_TRUE(nf.find("404 Not Found") != std::string::npos);

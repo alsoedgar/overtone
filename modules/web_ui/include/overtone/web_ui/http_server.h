@@ -165,9 +165,6 @@ class WebServer {
   std::shared_ptr<overtone::analysis::LiveAnalyzer> GetActiveAnalyzer(
       std::uint64_t* out_rev = nullptr, std::string* out_id = nullptr,
       TrackMeta* out_meta = nullptr);
-  WavBytesPtr GetOrEncodeStemWav(const std::string& stem);
-  std::uint64_t EstimateStemWavBytes(const std::string& stem,
-                                     std::uint64_t* out_rev);
   std::string BuildStatusJson(
       std::uint64_t rev,
       const overtone::analysis::LiveAnalyzer& analyzer,
@@ -180,8 +177,7 @@ class WebServer {
   void ReplaceSession(std::shared_ptr<overtone::analysis::LiveAnalyzer> next,
                       bool preserve_lyrics = false);
   std::string CurrentSnapshotJson();
-  std::string DefaultSeparatorBackend() const;
-  std::string DefaultTranscriberBackend() const;
+  void ApplyPipelineDefaults(std::string* separator, std::string* transcriber);
   std::string ResolveModelPath(const std::string& backend,
                                bool is_separator) const;
   bool ValidatePipelineSelection(const std::string& instrument,

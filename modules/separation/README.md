@@ -14,7 +14,7 @@ Implements the `overtone::core::Separator` interface with two backends:
 
 ### Signal Flow & Invariants
 
-1. **STFT analysis**: Periodic Hann window (`fft_size = 2048`, `hop_size = 512`), analyzed per channel via `overtone::core::Stft`.
+1. **STFT analysis** uses a periodic Hann window (`fft_size = 2048`, `hop_size = 512`) per channel. A half-window prefix puts the first sample at the center of the first frame. Synthesis crops the prefix to preserve the original timing, including abrupt attacks at sample zero.
 2. **Joint magnitude estimate**: For multichannel inputs, computes $\sqrt{\frac{1}{C}\sum_c |X_c|^2}$ so out-of-phase stereo material retains full energy in the median filter estimates.
 3. **Median filtering**: Horizontal median across time (`harmonic_kernel = 17`) yields $H$, and vertical median across frequency (`percussive_kernel = 17`) yields $P$, using `overtone::core::ComputeMedian` with a single reusable scratch buffer and truncated boundary windows.
 4. **Wiener soft masks** ($p = 2.0$):
@@ -23,14 +23,14 @@ Implements the `overtone::core::Separator` interface with two backends:
 5. **4-stem routing** (preserving exact partition of unity before ISTFT):
    - `drums`: $m_p \cdot X$
    - `bass`: $m_h \cdot w_{\text{bass}}(f) \cdot X$ (raised-cosine crossover from `bass_low_hz = 250` to `bass_high_hz = 360`)
-   - `vocals`: $m_h \cdot w_{\text{vocal}}(f) \cdot w_{\text{center}}(t, f) \cdot X$ (mid-band `250–4000 Hz`; for stereo inputs weighted by Wiener mid/side ratio $\frac{|M|^2}{|M|^2 + |S|^2}$)
+   - `vocals` applies the harmonic mid-band mask (`250-4000 Hz`) and a stereo center weight based on smoothed mid/side power. Mono inputs use `mono_vocal_weight` (default 0.6).
    - `other`: $m_h \cdot \bigl((1 - w_{\text{bass}}(f)) - w_{\text{vocal}}(f) w_{\text{center}}(t, f)\bigr) \cdot X$
 
-Because ISTFT is linear over identical analysis/synthesis windows, the four stems sum back to `Istft(Stft(mix))` to floating-point precision.
+The fourth mask is the complement of the first three. Overtone computes it by subtracting the three reconstructed tracks from the original mix, saving an inverse transform per channel. The harmonic/percussive pair uses the same shortcut.
 
 ### Pragmatic Limitations vs. Neural Stem Separation
 
-- **Overlapping mid-band harmonic instruments**: Lead vocals, guitars, keys, brass, and strings share the `250–4000 Hz` band. Mono mixes route all mid-band harmonic content to `vocals`, and stereo center-panned guitars/pianos also leak into `vocals`.
+- **Overlapping mid-band harmonic instruments**: Lead vocals, guitars, keys, brass, and strings share the `250-4000 Hz` band. Mono and center-panned instruments can leak into vocals.
 - **Harmonic/percussive ambiguity**: Heavy vocal vibrato or fast arpeggios can bleed into `drums`, while pitched kick/tom fundamentals and sustained cymbal washes can leak into `bass` or `other`.
 - **Bass upper harmonics**: Overtones above `360 Hz` route into `vocals` or `other` rather than staying attached to the `bass` fundamental.
 - **No timbre modeling**: Unlike HTDemucs, HPSS cannot recognize voice vs. guitar timbre or undo reverb/masking between overlapping sources.
@@ -62,4 +62,17 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-When enabled, `ovt_separation` links `ovt_onnxruntime` (defining `OVT_USE_ONNXRUNTIME=1`), `OnnxDemucsSeparator::IsAvailable()` returns `true`, and `OnnxDemucsSeparator` initializes `Ort::Env` / `Ort::Session` with `overtone::core::ResampleAudio`, `Stft`, and `Istft` handling externalized transforms. Finish wiring the output-tensor post-processing/overlap-add loop to match the exact output signature emitted by your exported graph revision.
+The [bundled setup's six-part model](https://huggingface.co/StemSplitio/htdemucs-6s-onnx) accepts a waveform directly. Guitar and piano stay separate. The native runtime crossfades predictions in place and stops when the whole song has been covered. The last overlapping segment ends at the final sample to maximize context.
+
+After converting back to the original sample rate, Overtone assigns the unexplained difference between the estimates and the recording to **Other**. This [mixture consistency](https://arxiv.org/abs/1811.08521) correction preserves the model's named instrument and vocal levels. Other can contain missed instruments, vocals or resampling artifacts. The float tracks sum to the input within rounding error. WAV playback adds PCM quantization and can clip peaks above full scale.
+
+### Check a local ONNX model
+
+Add `-DOVERTONE_BUILD_TESTS=ON -DOVERTONE_TEST_DEMUCS_MODEL=/absolute/path/to/model.onnx` when configuring an ONNX build, then run the following commands.
+
+```bash
+cmake --build build --config Release --target test_stem_mix
+ctest --test-dir build -C Release -R separation_model_test -V
+```
+
+The test generates a repeatable 48 kHz stereo clip with bass, drums, a left-panned lead and no singing. It measures the summed waveform error, separate bass and drum signal-to-distortion ratios, and false vocal energy. A low reconstruction error only verifies that the parts add up. Use recordings with independent reference tracks to assess isolation on real songs.

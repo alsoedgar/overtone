@@ -380,6 +380,18 @@ std::string SnapshotToJson(const AnalysisSnapshot& s) {
   return out.str();
 }
 
+void AppendPipelineProviders(std::ostream& out, const LiveAnalyzer& analyzer) {
+  out << "\"provider\":\"" << EscapeJsonString(analyzer.active_onnx_provider())
+      << "\",\"separator_provider\":\""
+      << EscapeJsonString(analyzer.separator_provider())
+      << "\",\"transcriber_provider\":\""
+      << EscapeJsonString(analyzer.transcriber_provider())
+      << "\",\"separator_fallback_from\":\""
+      << EscapeJsonString(analyzer.separator_fallback_from())
+      << "\",\"transcriber_fallback_from\":\""
+      << EscapeJsonString(analyzer.transcriber_fallback_from()) << '"';
+}
+
 std::string FullScoreToJson(const LiveAnalyzer& analyzer) {
   std::vector<overtone::notation::QuantizedNote> quantized_notes;
   for (const auto& measure : analyzer.score().measures) {
@@ -491,9 +503,6 @@ std::string FullScoreToJson(const LiveAnalyzer& analyzer) {
   out << ']';
   const int sample_rate =
       analyzer.mix().sample_rate > 0 ? analyzer.mix().sample_rate : 16000;
-  const std::string provider = analyzer.active_onnx_provider().empty()
-                                   ? std::string("none")
-                                   : analyzer.active_onnx_provider();
   out << ",\"pipeline_info\":{\"fft_size\":" << analyzer.config().fft_size
       << ",\"hop_size\":" << analyzer.config().hop_size
       << ",\"sample_rate\":" << sample_rate
@@ -501,8 +510,8 @@ std::string FullScoreToJson(const LiveAnalyzer& analyzer) {
   AppendQuoted(out, analyzer.separator_name());
   out << ",\"transcriber\":";
   AppendQuoted(out, analyzer.transcriber_name());
-  out << ",\"provider\":";
-  AppendQuoted(out, provider);
+  out << ',';
+  AppendPipelineProviders(out, analyzer);
   out << ",\"note_count\":" << notes.size() << "}}";
   return out.str();
 }

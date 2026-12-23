@@ -1,0 +1,96 @@
+#include <cmath>
+#include <cstddef>
+#include <iostream>
+
+#include "overtone/core/synth.h"
+#include "overtone/core/types.h"
+#include "overtone/separation/onnx_demucs_separator.h"
+#include "overtone/test/check.h"
+
+namespace {
+
+using overtone::core::AudioBuffer;
+using overtone::core::SynthNotes;
+using overtone::separation::OnnxDemucsSeparator;
+
+const char* model_path = nullptr;
+
+double Square(double x) { return x * x; }
+
+// Do not treat reconstruction accuracy as isolation accuracy. The former
+// checks sample alignment, while the latter requires known source tracks.
+OVT_TEST(onnx_reconstruction_and_synthetic_isolation) {
+  constexpr int kRate = 48000;
+  constexpr double kDuration = 5.31;
+  const auto bass = SynthNotes({{0, 1.2, 38, 0.31f, 4},
+                                {1.2, 2.4, 40, 0.34f, 5},
+                                {2.4, 3.6, 45, 0.31f, 3},
+                                {3.6, 4.8, 43, 0.22f, 3}},
+                               kRate, kDuration);
+  const auto lead = SynthNotes({{0, 0.85, 68, 0.19f, 6},
+                                {1.2, 2.4, 71, 0.2f, 6},
+                                {2.4, 3.1, 67, 0.25f, 3},
+                                {3.6, 4.8, 64, 0.2f, 3}},
+                               kRate, kDuration);
+  AudioBuffer drums;
+  drums.sample_rate = kRate;
+  drums.samples.resize(bass.num_frames());
+  for (double t = 0.01; t < 5.2; t += 0.6) {
+    overtone::core::AddDrumHit(drums, t, "kick", 0.4f);
+    overtone::core::AddDrumHit(drums, t + 0.3, "snare", 0.29f);
+    overtone::core::AddDrumHit(drums, t + 0.15, "hihat", 0.13f);
+  }
+  AudioBuffer mix;
+  mix.sample_rate = kRate;
+  mix.channels = 2;
+  mix.samples.resize(bass.num_frames() * 2);
+  for (std::size_t i = 0; i < mix.num_frames(); ++i) {
+    mix.at(i, 0) = drums.at(i) + bass.at(i) + lead.at(i);
+    mix.at(i, 1) = drums.at(i) + bass.at(i);
+  }
+  mix.at(0, 0) = mix.at(0, 1) = 0.55f;
+
+  const auto stems = OnnxDemucsSeparator(model_path).Separate(mix);
+  const bool six = !stems.guitar.empty();
+  OVT_EXPECT_EQ(six, !stems.piano.empty());
+  for (const auto* track : {&stems.vocals, &stems.bass, &stems.drums,
+                            &stems.other, &stems.guitar, &stems.piano}) {
+    if (!six && (track == &stems.guitar || track == &stems.piano)) continue;
+    OVT_EXPECT_EQ(track->sample_rate, kRate);
+    OVT_EXPECT_EQ(track->channels, 2);
+    OVT_EXPECT_EQ(track->samples.size(), mix.samples.size());
+  }
+
+  double mix_power = 0, error = 0, vocal_power = 0;
+  double bass_power = 0, bass_error = 0, drum_power = 0, drum_error = 0;
+  for (std::size_t i = 0; i < mix.samples.size(); ++i) {
+    double sum = stems.bass.samples[i] + stems.drums.samples[i] +
+                 stems.vocals.samples[i] + stems.other.samples[i];
+    if (six) sum += stems.guitar.samples[i] + stems.piano.samples[i];
+    mix_power += Square(mix.samples[i]);
+    error += Square(mix.samples[i] - sum);
+    bass_power += Square(bass.at(i / 2));
+    drum_power += Square(drums.at(i / 2));
+    bass_error += Square(stems.bass.samples[i] - bass.at(i / 2));
+    drum_error += Square(stems.drums.samples[i] - drums.at(i / 2));
+    vocal_power += Square(stems.vocals.samples[i]);
+  }
+  const double residual = std::sqrt(error / mix_power);
+  std::cout << "Relative mix RMS error " << residual << "\nBass SDR "
+            << 10 * std::log10(bass_power / bass_error) << " dB\nDrum SDR "
+            << 10 * std::log10(drum_power / drum_error)
+            << " dB\nFalse vocal level relative to mix "
+            << 10 * std::log10(vocal_power / mix_power) << " dB\n";
+  OVT_EXPECT_TRUE(residual < 1e-6);
+  OVT_EXPECT_TRUE(bass_error < bass_power);
+  OVT_EXPECT_TRUE(drum_error < drum_power);
+  OVT_EXPECT_TRUE(vocal_power < 0.01 * mix_power);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 2) return 2;
+  model_path = argv[1];
+  return overtone::test::RunAll();
+}

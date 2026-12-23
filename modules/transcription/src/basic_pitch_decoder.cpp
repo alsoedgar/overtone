@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -16,6 +15,7 @@
 
 #include "overtone/core/dsp.h"
 #include "overtone/core/onnx_ep.h"
+#include "overtone/core/onnx_session.h"
 
 #ifdef OVT_USE_ONNXRUNTIME
 #include <onnxruntime_cxx_api.h>
@@ -267,10 +267,7 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
 
 struct OnnxBasicPitchTranscriber::Impl {
 #ifdef OVT_USE_ONNXRUNTIME
-  Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "ovt_basic_pitch"};
-  Ort::Session session{nullptr};
-  std::string active_provider = "CPU";
-  mutable std::mutex run_mutex;
+  overtone::core::OnnxSession runtime;
   std::string input_name;
   std::vector<std::string> output_names;
   std::size_t note_idx = 0;
@@ -280,6 +277,7 @@ struct OnnxBasicPitchTranscriber::Impl {
   static std::shared_ptr<Impl> GetCached(const std::string& model_path,
                                          const BasicPitchConfig& config) {
     const std::string key =
+        (overtone::core::IsOnnxCpuForced() ? "cpu:" : "auto:") +
         model_path + "|" + std::to_string(config.num_pitches) + "|" +
         std::to_string(config.contour_bins_per_semitone);
     static std::mutex cache_mutex;
@@ -292,43 +290,19 @@ struct OnnxBasicPitchTranscriber::Impl {
     return created;
   }
 
-  explicit Impl(const std::string& model_path, const BasicPitchConfig& config) {
-    std::string attempted_provider = "CPU";
-    try {
-      Ort::SessionOptions opts;
-      overtone::core::ConfigureOnnxSessionOptions(&opts, false,
-                                                  &attempted_provider);
-#ifdef _WIN32
-      const std::wstring wide_path =
-          std::filesystem::path(model_path).wstring();
-      session = Ort::Session(env, wide_path.c_str(), opts);
-#else
-      session = Ort::Session(env, model_path.c_str(), opts);
-#endif
-      active_provider = attempted_provider;
-    } catch (...) {
-      if (attempted_provider == "CPU") throw;
-      Ort::SessionOptions cpu_opts;
-      overtone::core::ConfigureOnnxSessionOptions(&cpu_opts, true,
-                                                  &active_provider);
-#ifdef _WIN32
-      const std::wstring wide_path =
-          std::filesystem::path(model_path).wstring();
-      session = Ort::Session(env, wide_path.c_str(), cpu_opts);
-#else
-      session = Ort::Session(env, model_path.c_str(), cpu_opts);
-#endif
-    }
+  explicit Impl(const std::string& model_path, const BasicPitchConfig& config)
+      : runtime("ovt_basic_pitch", model_path) {
+    const auto& session = runtime.Metadata();
     Ort::AllocatorWithDefaultOptions allocator;
     if (session.GetInputCount() < 1) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(false,
           "Basic Pitch ONNX model must expose at least 1 input");
     }
     input_name = session.GetInputNameAllocated(0, allocator).get();
 
     const std::size_t num_outputs = session.GetOutputCount();
     if (num_outputs < 3) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(false,
           "Basic Pitch ONNX model must expose 3 outputs "
           "(note, onset, contour)");
     }
@@ -401,7 +375,7 @@ struct OnnxBasicPitchTranscriber::Impl {
     }
     if (note_idx == onset_idx || note_idx == contour_idx ||
         onset_idx == contour_idx) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(false,
           "Basic Pitch ONNX output head indices must be distinct");
     }
   }
@@ -449,17 +423,18 @@ bool OnnxBasicPitchTranscriber::IsGpuAvailable() {
 
 std::string OnnxBasicPitchTranscriber::ActiveProvider() const {
 #ifdef OVT_USE_ONNXRUNTIME
-  {
-    std::lock_guard<std::mutex> lock(impl_mutex_);
-    if (impl_) {
-      std::lock_guard<std::mutex> run_lock(impl_->run_mutex);
-      return impl_->active_provider;
-    }
-  }
-  return "none";
-#else
-  return "none";
+  std::lock_guard<std::mutex> lock(impl_mutex_);
+  if (impl_) return impl_->runtime.ActiveProvider();
 #endif
+  return "none";
+}
+
+std::string OnnxBasicPitchTranscriber::FallbackProvider() const {
+#ifdef OVT_USE_ONNXRUNTIME
+  std::lock_guard<std::mutex> lock(impl_mutex_);
+  if (impl_) return impl_->runtime.FallbackProvider();
+#endif
+  return "none";
 }
 
 std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
@@ -471,18 +446,18 @@ std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
 std::vector<overtone::core::NoteEvent>
 OnnxBasicPitchTranscriber::TranscribeWithProgress(
     const overtone::core::AudioBuffer& audio, const std::string& instrument,
-    const std::function<void(int done, int total)>& on_progress) const {
+    const std::function<void(int done, int total)>& on_progress) const try {
 #ifndef OVT_USE_ONNXRUNTIME
   (void)audio;
   (void)instrument;
   (void)on_progress;
-  throw std::runtime_error(
+  throw overtone::core::OnnxModelError(false,
       "OnnxBasicPitchTranscriber is disabled; rebuild with "
       "-DOVERTONE_USE_ONNXRUNTIME=ON and -DONNXRUNTIME_ROOT=<path>");
 #else
   if (model_path_.empty() || !std::filesystem::exists(model_path_)) {
-    throw std::runtime_error("Basic Pitch ONNX model not found: " +
-                             model_path_);
+    throw overtone::core::OnnxModelError(false,
+        "Basic Pitch ONNX model not found: " + model_path_);
   }
   if (audio.empty() || audio.sample_rate <= 0) return {};
 
@@ -558,44 +533,17 @@ OnnxBasicPitchTranscriber::TranscribeWithProgress(
     Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
         mem_info, win.data(), win.size(), win_shape.data(), win_shape.size());
 
-    std::vector<Ort::Value> outputs;
-    {
-      std::lock_guard<std::mutex> run_lock(impl->run_mutex);
-      try {
-        outputs = impl->session.Run(
-            Ort::RunOptions{nullptr}, input_names.data(), &input_tensor,
-            input_names.size(), output_names.data(), output_names.size());
-      } catch (const Ort::Exception& error) {
-        if (impl->active_provider == "CPU") throw;
-        std::cerr << "ONNX " << impl->active_provider
-                  << " inference failed; retrying on CPU: " << error.what()
-                  << '\n';
-        Ort::SessionOptions cpu_opts;
-        std::string cpu_provider;
-        overtone::core::ConfigureOnnxSessionOptions(&cpu_opts, true,
-                                                    &cpu_provider);
-#ifdef _WIN32
-        const std::wstring wide_path =
-            std::filesystem::path(model_path_).wstring();
-        Ort::Session cpu_session(impl->env, wide_path.c_str(), cpu_opts);
-#else
-        Ort::Session cpu_session(impl->env, model_path_.c_str(), cpu_opts);
-#endif
-        impl->session = std::move(cpu_session);
-        impl->active_provider = cpu_provider;
-        outputs = impl->session.Run(
-            Ort::RunOptions{nullptr}, input_names.data(), &input_tensor,
-            input_names.size(), output_names.data(), output_names.size());
-      }
-    }
+    auto outputs = impl->runtime.Run(
+        input_names.data(), &input_tensor, input_names.size(),
+        output_names.data(), output_names.size());
     if (outputs.size() <= max_output_idx) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(false,
           "Basic Pitch ONNX session returned fewer outputs than expected");
     }
     const auto note_info = outputs[note_idx].GetTensorTypeAndShapeInfo();
     const auto note_shape = note_info.GetShape();
     if (note_shape.size() < 2 || note_shape[note_shape.size() - 2] <= 0) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(false,
           "Unexpected Basic Pitch note output tensor shape");
     }
     const std::size_t w_frames =
@@ -624,7 +572,7 @@ OnnxBasicPitchTranscriber::TranscribeWithProgress(
       if (w_note_ptr == nullptr || w_onset_ptr == nullptr ||
           w_note_size < f_end * num_pitches ||
           w_onset_size < f_end * num_pitches) {
-        throw std::runtime_error(
+        throw overtone::core::OnnxModelError(false,
             "Basic Pitch ONNX note/onset tensor smaller than expected shape");
       }
       merged.note.insert(merged.note.end(), w_note_ptr + f_off * num_pitches,
@@ -645,6 +593,12 @@ OnnxBasicPitchTranscriber::TranscribeWithProgress(
   }
   return DecodeBasicPitchOutputs(merged, config_, instrument);
 #endif
+#ifdef OVT_USE_ONNXRUNTIME
+} catch (const Ort::Exception& error) {
+  throw overtone::core::OnnxModelError(false, error.what());
+#endif
+} catch (const std::filesystem::filesystem_error& error) {
+  throw overtone::core::OnnxModelError(false, error.what());
 }
 
 }  // namespace overtone::transcription

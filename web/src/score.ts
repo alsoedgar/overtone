@@ -8,6 +8,7 @@ import {
   type BendPhrase,
   Dot,
   Formatter,
+  GhostNote,
   Renderer,
   Stave,
   StaveConnector,
@@ -16,6 +17,7 @@ import {
   TabStave,
   Voice,
 } from 'vexflow';
+import { renderScoreView as renderCompact } from './compactScore';
 import {
   decomposeRestTicks,
   getInstrumentTransposition,
@@ -33,8 +35,8 @@ function readFontStack(el: HTMLElement): { sans: string; mono: string; ink: stri
   const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
   const sans = cs?.getPropertyValue('--font-sans').trim() || 'system-ui, -apple-system, sans-serif';
   const mono = cs?.getPropertyValue('--font-mono').trim() || 'ui-monospace, Consolas, monospace';
-  const ink = cs?.getPropertyValue('--ink').trim() || '#1a1816';
-  const accent = cs?.getPropertyValue('--warn').trim() || '#85560c';
+  const ink = cs?.getPropertyValue('--paper-ink').trim() || '#1a1816';
+  const accent = '#85560c';
   return { sans, mono, ink, accent };
 }
 
@@ -48,7 +50,17 @@ function getChordTick(score: ScoreData, ch: ChordInfo): number {
   return 0;
 }
 
-export function renderScoreView(
+export function renderScoreView(...args: Parameters<typeof renderCompact>): RenderedScoreMetrics {
+  try {
+    return engrave(...args);
+  } catch (error) {
+    // A single malformed beat must not leave the remaining song blank.
+    console.warn('Using proportional notation for this score.', error);
+    return renderCompact(...args);
+  }
+}
+
+function engrave(
   container: HTMLElement,
   score: ScoreData,
   view: ScoreViewMode,
@@ -136,12 +148,26 @@ export function renderScoreView(
   const height = view === 'both' ? 350 : 210;
 
   const fonts = readFontStack(container);
-  const renderer = new Renderer(container as HTMLDivElement, Renderer.Backends.SVG);
-  renderer.resize(totalWidth, height);
-  const ctx = renderer.getContext();
-  ctx.setFont(fonts.sans, 11);
-  ctx.setFillStyle(fonts.ink);
-  ctx.setStrokeStyle(fonts.ink);
+  // Keep individual SVGs small. Multi-minute recordings easily span tens
+  // of thousands of pixels and can exceed browser surface limits.
+  const strip = document.createElement('div');
+  strip.className = 'score-strip';
+  container.append(strip);
+  const chunkSize = 4;
+  function makeChunk(left: number, measure: number) {
+    const section = document.createElement('div');
+    strip.append(section);
+    const right = measureStarts[measure + chunkSize] ?? totalWidth;
+    const renderer = new Renderer(section, Renderer.Backends.SVG);
+    renderer.resize(right - left, height);
+    const context = renderer.getContext();
+    context.setFont(fonts.sans, 11);
+    context.setFillStyle(fonts.ink);
+    context.setStrokeStyle(fonts.ink);
+    return context;
+  }
+  let chunkLeft = 0;
+  let ctx = makeChunk(0, 0);
 
   if (safeCapo > 0) {
     ctx.save();
@@ -167,7 +193,11 @@ export function renderScoreView(
 
   for (let m = 0; m < totalMeasures; m++) {
     const mw = measureWidths[m];
-    const x = measureStarts[m];
+    if (m > 0 && m % chunkSize === 0) {
+      chunkLeft = measureStarts[m];
+      ctx = makeChunk(chunkLeft, m);
+    }
+    const x = measureStarts[m] - chunkLeft;
     const measureStartTick = m * measTicks;
     const entries = (byMeasure.get(m) ?? [])
       .slice()
@@ -199,6 +229,9 @@ export function renderScoreView(
       tabStave.setContext(ctx).draw();
     }
     if (stave && tabStave && m === 0) {
+      const commonStart = Math.max(stave.getNoteStartX(), tabStave.getNoteStartX());
+      stave.setNoteStartX(commonStart);
+      tabStave.setNoteStartX(commonStart);
       new StaveConnector(stave, tabStave)
         .setType('singleLeft')
         .setContext(ctx)
@@ -246,7 +279,7 @@ export function renderScoreView(
     }
 
     const vfNotes: StaveNote[] = [];
-    const vfTabs: VfTabNote[] = [];
+    const vfTabs: Array<VfTabNote | GhostNote> = [];
     const noteToGroupIdx: Array<{ isRest: boolean; groupIdx: number }> = [];
     const groupIndices: number[][] = [];
     const groupOobFrets: boolean[][] = [];
@@ -265,14 +298,8 @@ export function renderScoreView(
         vfNotes.push(rn);
       }
       if (tabStave) {
-        const tn = new VfTabNote({
-          positions: [],
-          duration: `${restDur.base}r`,
-          dots: restDur.dots,
-        });
-        // VexFlow TabNote cannot draw empty positions reliably as a rest; insert ghost spacer note.
-        tn.setGhost(true);
-        vfTabs.push(tn);
+        // An empty TabNote still needs a string position during formatting.
+        vfTabs.push(new GhostNote({ duration: restDur.base, dots: restDur.dots }));
       }
       noteToGroupIdx.push({ isRest: true, groupIdx: -1 });
     };
@@ -408,7 +435,7 @@ export function renderScoreView(
         if (!meta || meta.isRest) return;
         const absX = item.getAbsoluteX();
         if (Number.isFinite(absX)) {
-          tickAnchors.push({ tick: groupTicks[meta.groupIdx], x: absX });
+          tickAnchors.push({ tick: groupTicks[meta.groupIdx], x: chunkLeft + absX });
         }
       });
 
@@ -426,6 +453,7 @@ export function renderScoreView(
           const oobs = groupOobFrets[gi];
           const bends = groupBends[gi];
           el.classList.add('vf-note-hit');
+          el.setAttribute('data-notes', idxs.join(' '));
           if (idxs.includes(selectedIdx)) el.classList.add('is-sel');
           el.setAttribute('tabindex', '0');
           el.setAttribute('role', 'button');

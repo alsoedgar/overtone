@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "overtone/core/dsp.h"
+#include "overtone/core/onnx_ep.h"
 #include "overtone/core/synth.h"
 #include "overtone/core/types.h"
 #include "overtone/separation/hpss_separator.h"
@@ -94,6 +95,30 @@ AudioBuffer MakeStereoTone(double freq_hz, double duration_sec, int sample_rate,
 }
 
 }  // namespace
+
+OVT_TEST(hpss_preserves_abrupt_starts_and_short_clip_boundaries) {
+  const HpssSeparator sep;
+  for (const int frames : {1, 36, 1024, 2048, 4097}) {
+    AudioBuffer mix;
+    mix.sample_rate = 44100;
+    mix.channels = 2;
+    mix.samples.assign(2 * frames, 0.0f);
+    mix.samples.front() = 0.75f;
+    mix.samples.back() = -0.5f;
+    const auto stems = sep.Separate(mix);
+    OVT_EXPECT_TRUE(RelativeResidualRms(mix, SumStems(stems)) < 1e-6);
+    const auto hp = sep.SeparateHarmonicPercussive(mix);
+    for (std::size_t i = 0; i < mix.samples.size(); ++i) {
+      OVT_EXPECT_NEAR(hp.harmonic.samples[i] + hp.percussive.samples[i],
+                      mix.samples[i], 1e-6);
+    }
+    // A zero at the edge of the analysis window can discard the attack
+    // entirely or amplify individual masked estimates during synthesis.
+    OVT_EXPECT_TRUE(stems.drums.PeakAbs() > 0.1f);
+    OVT_EXPECT_TRUE(stems.drums.PeakAbs() < 1.0f);
+    OVT_EXPECT_TRUE(stems.vocals.PeakAbs() < 1.0f);
+  }
+}
 
 OVT_TEST(empty_short_and_silent_buffers) {
   const HpssSeparator sep;
@@ -611,6 +636,19 @@ OVT_TEST(onnx_demucs_availability_matches_build_flag) {
   }
   OVT_EXPECT_TRUE(threw);
 #endif
+}
+
+OVT_TEST(missing_model_identifies_the_separator_stage) {
+  const OnnxDemucsSeparator unloaded("");
+  OVT_EXPECT_EQ(unloaded.FallbackProvider(), "none");
+  bool rejected = false;
+  try {
+    (void)unloaded.Separate(AudioBuffer{});
+  } catch (const overtone::core::OnnxModelError& error) {
+    rejected = error.is_separator();
+  }
+  OVT_EXPECT_TRUE(rejected);
+  OVT_EXPECT_EQ(unloaded.ActiveProvider(), "none");
 }
 
 OVT_MAIN()

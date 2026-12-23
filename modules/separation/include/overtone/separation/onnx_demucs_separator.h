@@ -35,6 +35,8 @@ class OnnxDemucsSeparator : public overtone::core::Separator {
 
   std::string Name() const override;
   std::string ActiveProvider() const;
+  // Provider skipped or replaced on failure, or "none" when no fallback ran.
+  std::string FallbackProvider() const;
   overtone::core::StemSet Separate(
       const overtone::core::AudioBuffer& mix) const override;
   overtone::core::StemSet SeparateWithProgress(

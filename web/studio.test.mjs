@@ -16,13 +16,190 @@ const [
   scoreTiming,
   synth,
   pianoRoll,
+  pcm,
+  { StemMixer },
+  { describeDevices },
 ] = await Promise.all([
   server.ssrLoadModule('/src/api.ts'),
   server.ssrLoadModule('/src/captions.ts'),
   server.ssrLoadModule('/src/scoreTiming.ts'),
   server.ssrLoadModule('/src/synth.ts'),
   server.ssrLoadModule('/src/pianoRoll.ts'),
+  server.ssrLoadModule('/src/pcm.ts'),
+  server.ssrLoadModule('/src/stemMixer.ts'),
+  server.ssrLoadModule('/src/devices.ts'),
 ]).finally(() => server.close());
+
+test('available GPU hardware never labels native or idle sessions as accelerated', () => {
+  const ready = {
+    onnx_available: true,
+    onnx_compiled: true,
+    onnx_gpu_available: true,
+    onnx_providers: ['DmlExecutionProvider', 'CPUExecutionProvider'],
+    gpu_device_name: 'Example adapter',
+    onnx_candidate_provider: 'DML',
+  };
+  const native = describeDevices({ ...ready, pipeline_info: {
+    provider: 'none', separator_provider: 'CPU', transcriber_provider: 'CPU',
+  } });
+  assert.equal(native.summary, 'CPU');
+  assert.equal(native.tool, 'ONNX ready');
+  assert.equal(native.separatorGpu, false);
+  assert.match(native.details, /preference DirectML/);
+  assert.equal(describeDevices(ready).summary, 'Idle');
+  assert.equal(describeDevices({ onnx_compiled: false }).tool, 'ONNX off');
+});
+
+test('a forced CPU session overrides the advertised provider list without a failure warning', () => {
+  const devices = describeDevices({
+    onnx_compiled: true, onnx_cpu_forced: true, onnx_providers: ['CUDAExecutionProvider'],
+    pipeline_info: { provider: 'CPU', separator_provider: 'CPU', transcriber_provider: 'CPU' },
+  });
+  assert.equal(devices.tool, 'ONNX CPU');
+  assert.equal(devices.tone, 'is-ok');
+  assert.match(devices.details, /CPU selected by OVERTONE_ONNX_DEVICE/);
+  assert.doesNotMatch(devices.details, /CUDA|failed/);
+});
+
+test('a GPU transcriber does not change the device of a CPU separator', () => {
+  const devices = describeDevices({ pipeline_info: {
+    provider: 'CUDA', separator_provider: 'CPU', transcriber_provider: 'CUDA',
+  } });
+  assert.equal(devices.tool, 'ONNX CUDA');
+  assert.equal(devices.separatorLabel, 'CPU');
+  assert.equal(devices.separatorGpu, false);
+  assert.equal(devices.summary, 'Stems CPU · Notes CUDA');
+});
+
+test('mixed sessions show which model recovered from a device failure', () => {
+  const devices = describeDevices({ pipeline_info: {
+    provider: 'mixed', separator_provider: 'DML', transcriber_provider: 'CPU',
+    separator_fallback_from: 'none', transcriber_fallback_from: 'DML',
+  } });
+  assert.equal(devices.separatorGpu, true);
+  assert.equal(devices.tone, 'is-warn');
+  assert.equal(devices.tool, 'ONNX DirectML / CPU fallback');
+  assert.equal(devices.details, 'Stems DirectML · Notes CPU (after DirectML failed)');
+});
+
+test('browser WAV upload keeps opposing stereo channels and fits ten minutes', async () => {
+  const left = Float32Array.of(0.75, -1);
+  const right = Float32Array.of(-0.75, 1);
+  const wav = new DataView(await pcm.encodeWavPcm16([[left, right]], 2, 44100).arrayBuffer());
+  assert.equal(wav.getUint16(22, true), 2);
+  assert.equal(wav.getUint32(28, true), 44100 * 4);
+  assert.equal(wav.getUint16(32, true), 4);
+  assert.equal(wav.getUint32(40, true), 8);
+  assert.deepEqual([44, 46, 48, 50].map(i => wav.getInt16(i, true)), [24575, -24576, -32768, 32767]);
+  assert.equal(pcm.uploadRate(180, 2), 44100);
+  assert.equal(pcm.uploadRate(600, 1), 44100);
+  for (const seconds of [380, 381, 500, 550, 600]) {
+    assert.ok(pcm.uploadRate(seconds, 2) * seconds * 4 + pcm.HEADER_BYTES <= pcm.MAX_UPLOAD);
+  }
+});
+
+function mixerFixture() {
+  const sources = [];
+  const gains = [];
+  const ctx = {
+    currentTime: 10,
+    createGain() {
+      const gain = { value: 0, setValueAtTime() {}, cancelScheduledValues() {},
+        linearRampToValueAtTime(value, end) { this.value = value; this.end = end; } };
+      gains.push(gain);
+      return { gain, connect() {}, disconnect() {} };
+    },
+    createBuffer(channels, frames, rate) {
+      const pcm = Array.from({ length: channels }, () => new Float32Array(frames));
+      return { duration: frames / rate, getChannelData: ch => pcm[ch] };
+    },
+    createBufferSource() {
+      const source = {
+        playbackRate: {}, connect() {}, disconnect() {},
+        start(when, skip) { this.when = when; this.skip = skip; },
+        stop() { this.stopped = true; },
+      };
+      sources.push(source);
+      return source;
+    },
+    close() {},
+  };
+  const audio = { currentTime: 2, duration: 21, playbackRate: 1.25, paused: false, readyState: 4 };
+  const errors = [];
+  const mixer = new StemMixer(ctx, audio, 7, () => {}, () => errors.push('failed'));
+  return { ctx, audio, errors, gains, mixer, sources };
+}
+
+test('mixer streams only audible ranges with a shared clock, exact mute and seek cancellation', async t => {
+  const { ctx, audio, errors, gains, mixer, sources } = mixerFixture();
+  const frames = 8000 * audio.duration;
+  const left = new Float32Array(frames).fill(0.5);
+  const right = new Float32Array(frames).fill(-0.5);
+  const file = await pcm.encodeWavPcm16([[left, right]], frames, 8000).arrayBuffer();
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    const stem = new URL(url, 'http://localhost').searchParams.get('stem');
+    const [a, b] = opts.headers.Range.slice(6).split('-').map(Number);
+    requests.push({ stem, signal: opts.signal });
+    return new Response(file.slice(a, b + 1), { status: 206, headers: {
+      'content-range': 'bytes ' + a + '-' + b + '/' + file.byteLength,
+      etag: '"7-' + stem + '"',
+    } });
+  });
+  mixer.setVolume('vocals', 0);
+  mixer.setVolume('bass', 0.8);
+  mixer.setVolume('drums', 1);
+  mixer.sync();
+  ctx.currentTime += 0.2;
+  audio.currentTime += 0.25;
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 6); // Two headers, two windows per part.
+  assert.ok(requests.every(r => r.stem !== 'vocals'));
+  assert.equal(sources.length, 4);
+  assert.equal(sources[0].when, sources[1].when);
+  assert.equal(sources[0].skip, sources[1].skip);
+  assert.ok(Math.abs(sources[0].skip - (2 + (sources[0].when - 10) * 1.25)) < 1e-8);
+  assert.equal(sources[2].when, 10 + (8 - 2) / 1.25);
+  assert.equal(sources[2].skip, 0);
+  assert.equal(sources[0].buffer.getChannelData(1)[0], -0.5);
+  mixer.setVolume('bass', 0);
+  assert.equal(gains[1].value, 0);
+  assert.equal(gains[1].end, ctx.currentTime + 0.01);
+  audio.currentTime = 19;
+  mixer.sync();
+  assert.ok(sources.every(s => s.stopped));
+  mixer.stop();
+  assert.ok(requests.at(-1).signal.aborted);
+  await new Promise(setImmediate);
+  assert.equal(sources.length, 4);
+  mixer.sync();
+  await new Promise(setImmediate);
+  assert.equal(sources.length, 5);
+  assert.equal(sources[4].buffer.duration, 5);
+  const count = requests.length;
+  mixer.stop();
+  audio.currentTime = 17;
+  audio.playbackRate = 0.75;
+  mixer.sync();
+  assert.equal(requests.length, count);
+  assert.equal(sources[5].buffer, sources[4].buffer);
+  assert.equal(sources[5].playbackRate.value, 0.75);
+  assert.deepEqual(errors, []);
+  mixer.close();
+});
+
+test('mixer rejects stale song ranges before playing them', async t => {
+  const { errors, mixer, sources } = mixerFixture();
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array(44), {
+    status: 206, headers: { etag: '"6-vocals"', 'content-range': 'bytes 0-43/44' },
+  }));
+  mixer.setVolume('vocals', 1);
+  mixer.sync();
+  await new Promise(setImmediate);
+  assert.equal(errors.length, 1);
+  assert.equal(sources.length, 0);
+  mixer.close();
+});
 
 const cues = [
   { time_sec: 1, end_sec: 2, text: 'First' },

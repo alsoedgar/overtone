@@ -21,6 +21,9 @@ constexpr float kFloatWienerSafeThreshold = 1e-24f;
 constexpr double kFlatnessFloor = 1e-12;
 constexpr float kSilencePeakThreshold = 1e-12f;
 constexpr float kMidSidePowerEpsilon = 1e-24f;
+// Least-squares fit on stereo vocal/accompaniment pairs. See
+// ml/benchmarks/stereo_mask.py for training and held-out validation.
+constexpr float kNarrowMaskWeight = 0.228206f;
 constexpr float kVocalLowMinFadeHz = 100.0f;
 constexpr float kVocalHighMaxFadeHz = 400.0f;
 constexpr int kTransposeBlock = 16;
@@ -245,14 +248,16 @@ AudioBuffer MakeZeroBuffer(int sample_rate, int channels, std::size_t frames) {
 }
 
 AudioBuffer InterleaveChannels(const std::vector<AudioBuffer>& channels,
-                               int sample_rate, std::size_t num_frames) {
+                               int sample_rate, std::size_t num_frames,
+                               std::size_t offset) {
   const int num_ch = static_cast<int>(channels.size());
   AudioBuffer out = MakeZeroBuffer(sample_rate, num_ch, num_frames);
   for (int ch = 0; ch < num_ch; ++ch) {
     const auto& src = channels[static_cast<std::size_t>(ch)].samples;
-    const std::size_t copy_n = std::min(num_frames, src.size());
+    if (offset >= src.size()) continue;
+    const std::size_t copy_n = std::min(num_frames, src.size() - offset);
     for (std::size_t i = 0; i < copy_n; ++i) {
-      out.at(i, ch) = src[i];
+      out.at(i, ch) = src[offset + i];
     }
   }
   return out;
@@ -300,7 +305,18 @@ HpssAnalysis AnalyzeHpss(const AudioBuffer& mix, const HpssConfig& cfg,
   const int num_ch = mix.channels;
   result.specs.reserve(static_cast<std::size_t>(num_ch));
   for (int ch = 0; ch < num_ch; ++ch) {
-    const AudioBuffer ch_buf = (num_ch == 1) ? mix : mix.Channel(ch);
+    // The periodic Hann window is zero at sample zero. Center the first
+    // analysis window on the first real sample and crop after synthesis.
+    const std::size_t offset = static_cast<std::size_t>(cfg.fft_size / 2);
+    const std::size_t frames = mix.num_frames();
+    // Shorter inputs otherwise use just one frame, leaving their last
+    // samples near a window zero when they fill half the FFT.
+    const std::size_t padded =
+        std::max(offset + frames, static_cast<std::size_t>(cfg.fft_size) + 1);
+    AudioBuffer ch_buf = MakeZeroBuffer(mix.sample_rate, 1, padded);
+    for (std::size_t i = 0; i < frames; ++i) {
+      ch_buf.samples[offset + i] = mix.at(i, ch);
+    }
     result.specs.push_back(
         Stft(ch_buf, cfg.fft_size, cfg.hop_size, WindowType::kHann));
   }
@@ -484,7 +500,8 @@ HpssDiagnostics RunSeparate(const AudioBuffer& mix, const HpssConfig& cfg,
 
   // Synthesize one stem at a time per channel so peak memory holds only the
   // input spectrograms plus one temporary masked spectrogram instead of 5x.
-  const int expected_frames = static_cast<int>(frames);
+  const std::size_t offset = static_cast<std::size_t>(cfg.fft_size / 2);
+  const int expected_frames = static_cast<int>(frames + offset);
   const std::size_t total_bins =
       static_cast<std::size_t>(num_frames) * bins_sz;
   std::vector<float> center_w;
@@ -507,8 +524,7 @@ HpssDiagnostics RunSeparate(const AudioBuffer& mix, const HpssConfig& cfg,
       for (int b = 0; b < num_bins; ++b) {
         const std::size_t bs = static_cast<std::size_t>(b);
         const std::size_t idx = row + bs;
-        // 3-frame temporal smoothing reduces bin-to-bin phase chatter while
-        // quadratic center focus suppresses panned guitar/key bleed in vocals.
+        // Smooth the powers before computing the normalized cross energy.
         const auto [mp_p, tp_p] = mid_total_power(row_prev + bs);
         const auto [mp_c, tp_c] = mid_total_power(idx);
         const auto [mp_n, tp_n] = mid_total_power(row_next + bs);
@@ -517,8 +533,13 @@ HpssDiagnostics RunSeparate(const AudioBuffer& mix, const HpssConfig& cfg,
         float cw = 0.5f;
         if (std::isfinite(mid_pow) && std::isfinite(total_pow) &&
             total_pow > kMidSidePowerEpsilon) {
-          const float ratio = std::clamp(mid_pow / total_pow, 0.0f, 1.0f);
-          cw = ratio * ratio;
+          // A hard-panned signal has equal mid and side power. Its
+          // contribution to the centered vocal should be zero.
+          const float center =
+              std::clamp(2.0f * mid_pow / total_pow - 1.0f, 0.0f, 1.0f);
+          const float broad = center * center;
+          const float fourth = broad * broad;
+          cw = broad + kNarrowMaskWeight * (fourth * fourth - broad);
         }
         center_w[idx] = cw;
       }
@@ -528,12 +549,11 @@ HpssDiagnostics RunSeparate(const AudioBuffer& mix, const HpssConfig& cfg,
   std::vector<AudioBuffer> vocal_ch(static_cast<std::size_t>(num_ch));
   std::vector<AudioBuffer> bass_ch(static_cast<std::size_t>(num_ch));
   std::vector<AudioBuffer> drum_ch(static_cast<std::size_t>(num_ch));
-  std::vector<AudioBuffer> other_ch(static_cast<std::size_t>(num_ch));
   Spectrogram tmp = MakeEmptyLike(hpss.specs[0]);
   for (int ch = 0; ch < num_ch; ++ch) {
     const std::size_t c = static_cast<std::size_t>(ch);
     const auto& src = hpss.specs[c];
-    for (int stem_idx = 0; stem_idx < 4; ++stem_idx) {
+    for (int stem_idx = 0; stem_idx < 3; ++stem_idx) {
       for (int f = 0; f < num_frames; ++f) {
         const std::size_t row = static_cast<std::size_t>(f) * bins_sz;
         for (int b = 0; b < num_bins; ++b) {
@@ -548,10 +568,8 @@ HpssDiagnostics RunSeparate(const AudioBuffer& mix, const HpssConfig& cfg,
             scale = mh * wv;
           } else if (stem_idx == 1) {
             scale = mh * wb;
-          } else if (stem_idx == 2) {
-            scale = 1.0f - mh;
           } else {
-            scale = mh * std::max(0.0f, (1.0f - wb) - wv);
+            scale = 1.0f - mh;
           }
           tmp.data[idx] = src.data[idx] * scale;
         }
@@ -560,18 +578,24 @@ HpssDiagnostics RunSeparate(const AudioBuffer& mix, const HpssConfig& cfg,
         vocal_ch[c] = Istft(tmp, expected_frames, WindowType::kHann);
       } else if (stem_idx == 1) {
         bass_ch[c] = Istft(tmp, expected_frames, WindowType::kHann);
-      } else if (stem_idx == 2) {
-        drum_ch[c] = Istft(tmp, expected_frames, WindowType::kHann);
       } else {
-        other_ch[c] = Istft(tmp, expected_frames, WindowType::kHann);
+        drum_ch[c] = Istft(tmp, expected_frames, WindowType::kHann);
       }
     }
   }
 
-  diag.stems.vocals = InterleaveChannels(vocal_ch, mix.sample_rate, frames);
-  diag.stems.bass = InterleaveChannels(bass_ch, mix.sample_rate, frames);
-  diag.stems.drums = InterleaveChannels(drum_ch, mix.sample_rate, frames);
-  diag.stems.other = InterleaveChannels(other_ch, mix.sample_rate, frames);
+  auto& stems = diag.stems;
+  stems.vocals = InterleaveChannels(vocal_ch, mix.sample_rate, frames, offset);
+  stems.bass = InterleaveChannels(bass_ch, mix.sample_rate, frames, offset);
+  stems.drums = InterleaveChannels(drum_ch, mix.sample_rate, frames, offset);
+  // The fourth mask is the complement of the first three. Subtraction
+  // saves one inverse transform per channel and preserves the original mix.
+  stems.other = MakeZeroBuffer(mix.sample_rate, mix.channels, frames);
+  for (std::size_t i = 0; i < stems.other.samples.size(); ++i) {
+    const float estimated = stems.vocals.samples[i] + stems.bass.samples[i] +
+                            stems.drums.samples[i];
+    stems.other.samples[i] = mix.samples[i] - estimated;
+  }
 
   if (compute_stats) {
     diag.harmonic_energy = static_cast<float>(hpss.harmonic_energy);
@@ -619,28 +643,26 @@ HpssResult HpssSeparator::SeparateHarmonicPercussive(
 
   const HpssAnalysis hpss = AnalyzeHpss(mix, config_, false, false);
   const int num_ch = mix.channels;
-  const int expected_frames = static_cast<int>(frames);
+  const std::size_t offset = static_cast<std::size_t>(config_.fft_size / 2);
+  const int expected_frames = static_cast<int>(frames + offset);
   std::vector<AudioBuffer> harm_ch(static_cast<std::size_t>(num_ch));
-  std::vector<AudioBuffer> perc_ch(static_cast<std::size_t>(num_ch));
 
   for (int ch = 0; ch < num_ch; ++ch) {
     const auto& src = hpss.specs[static_cast<std::size_t>(ch)];
     Spectrogram h_spec = MakeEmptyLike(src);
-    Spectrogram p_spec = MakeEmptyLike(src);
     for (std::size_t i = 0; i < src.data.size(); ++i) {
       const float mh = hpss.mask_h[i];
-      const float mp = 1.0f - mh;
       h_spec.data[i] = src.data[i] * mh;
-      p_spec.data[i] = src.data[i] * mp;
     }
     harm_ch[static_cast<std::size_t>(ch)] =
         Istft(h_spec, expected_frames, WindowType::kHann);
-    perc_ch[static_cast<std::size_t>(ch)] =
-        Istft(p_spec, expected_frames, WindowType::kHann);
   }
 
-  out.harmonic = InterleaveChannels(harm_ch, mix.sample_rate, frames);
-  out.percussive = InterleaveChannels(perc_ch, mix.sample_rate, frames);
+  out.harmonic = InterleaveChannels(harm_ch, mix.sample_rate, frames, offset);
+  out.percussive = MakeZeroBuffer(mix.sample_rate, mix.channels, frames);
+  for (std::size_t i = 0; i < out.percussive.samples.size(); ++i) {
+    out.percussive.samples[i] = mix.samples[i] - out.harmonic.samples[i];
+  }
   return out;
 }
 

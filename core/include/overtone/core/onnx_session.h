@@ -1,0 +1,140 @@
+#ifndef OVT_CORE_ONNX_SESSION_H_
+#define OVT_CORE_ONNX_SESSION_H_
+
+#ifdef OVT_USE_ONNXRUNTIME
+#include <onnxruntime_cxx_api.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "overtone/core/onnx_ep.h"
+
+namespace overtone::core {
+
+// Both audio models share the same device policy. DirectML requires sequential
+// execution, disabled memory patterns and one Run call per session at a time.
+class OnnxSession {
+ public:
+  OnnxSession(const char* name, const std::string& model_path,
+              bool is_separator = false)
+      : env_(ORT_LOGGING_LEVEL_WARNING, name),
+        path_(model_path),
+        is_separator_(is_separator),
+        selection_(onnx_ep_detail::FailedProviders()) {
+    const bool cpu_only = IsOnnxCpuForced();
+    const auto registered = cpu_only ? std::vector<std::string>{}
+                                     : GetOnnxAvailableProviders();
+    selection_.Initialize(registered, cpu_only,
+                          [this](const std::string& ep) { Open(ep); });
+  }
+
+  // Read once during model setup, before publishing to the shared cache.
+  const Ort::Session& Metadata() const { return session_; }
+
+  std::string ActiveProvider() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return selection_.active();
+  }
+
+  std::string FallbackProvider() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return selection_.fallback();
+  }
+
+  std::vector<Ort::Value> Run(const char* const* input_names,
+                              const Ort::Value* inputs, std::size_t input_count,
+                              const char* const* output_names,
+                              std::size_t output_count) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return selection_.Execute(
+        [this](const std::string& ep) { Open(ep); }, [&] {
+          auto result = session_.Run(Ort::RunOptions{nullptr}, input_names,
+                                     inputs, input_count, output_names,
+                                     output_count);
+          // Some drivers can return NaNs without raising an ORT error.
+          // Retry this window before writing a corrupt stem or note track.
+          for (const auto& output : result) {
+            const auto info = output.GetTensorTypeAndShapeInfo();
+            const auto size = info.GetElementCount();
+            if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+                size == 0) {
+              throw Ort::Exception("Expected a nonempty float output",
+                                   ORT_INVALID_GRAPH);
+            }
+            const float* data = output.GetTensorData<float>();
+            if (!data || !std::all_of(data, data + size, [](float x) {
+                  return std::isfinite(x);
+                })) {
+              throw Ort::Exception("Non-finite ONNX output", ORT_EP_FAIL);
+            }
+          }
+          return result;
+        });
+  }
+
+ private:
+  static Ort::SessionOptions Options() {
+    Ort::SessionOptions opts;
+    opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    const auto hw = std::thread::hardware_concurrency();
+    opts.SetIntraOpNumThreads(hw ? static_cast<int>(std::min(hw, 16u)) : 4);
+    opts.SetInterOpNumThreads(1);
+    return opts;
+  }
+
+  Ort::SessionOptions DirectMlOptions() const {
+    auto opts = Options();
+    opts.DisableMemPattern();
+    opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    // One fused Demucs dispatch can exceed the Windows GPU timeout. Keep
+    // kernels separate for long waveform models without changing Basic Pitch.
+    if (is_separator_) {
+      opts.AddConfigEntry("ep.dml.disable_graph_fusion", "1");
+    }
+    return opts;
+  }
+
+  void Open(const std::string& provider) {
+    auto opts = Options();
+    if (provider == "CUDA") {
+      opts.AppendExecutionProvider_CUDA(OrtCUDAProviderOptions{});
+    } else if (provider == "DML") {
+      opts = DirectMlOptions();
+      try {
+        opts.AppendExecutionProvider(
+            "DML", {{"performance_preference", "high_performance"}});
+      } catch (const Ort::Exception& error) {
+        // Older runtimes and Windows builds may lack DXCore enumeration.
+        std::cerr << "ONNX DML using default adapter: " << error.what()
+                  << '\n';
+        opts = DirectMlOptions();
+        opts.AppendExecutionProvider("DML", {});
+      }
+    } else if (provider == "ROCM") {
+      opts.AppendExecutionProvider_ROCM(OrtROCMProviderOptions{});
+    } else if (provider == "CoreML") {
+      opts.AppendExecutionProvider("CoreML", {});
+    }
+    session_ = Ort::Session(env_, path_.c_str(), opts);
+  }
+
+  Ort::Env env_;
+  std::filesystem::path path_;
+  const bool is_separator_;
+  Ort::Session session_{nullptr};
+  onnx_ep_detail::ProviderSelection selection_;
+  mutable std::mutex mutex_;
+};
+
+}  // namespace overtone::core
+#endif  // OVT_USE_ONNXRUNTIME
+
+#endif  // OVT_CORE_ONNX_SESSION_H_

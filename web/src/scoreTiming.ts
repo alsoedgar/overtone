@@ -208,12 +208,16 @@ export function tickToSec(score: ScoreData, tick: number): number {
 }
 
 export function secToTick(score: ScoreData, sec: number): number {
+  return Math.round(playbackTick(score, sec));
+}
+
+export function playbackTick(score: ScoreData, sec: number): number {
   const s = Math.max(0, Number(sec) || 0);
   const div = Math.max(1, score.divisions || 4);
   const bpm = score.tempo_bpm > 0 ? score.tempo_bpm : 120;
   const beatDur = 60 / bpm;
   const beats = score.beats_sec;
-  if (!beats || beats.length < 2) return Math.max(0, Math.round(s * (div / beatDur)));
+  if (!beats || beats.length < 2) return s * (div / beatDur);
   let beat = 0;
   if (s <= beats[0]) beat = (s - beats[0]) / beatDur;
   else if (s >= beats[beats.length - 1]) {
@@ -229,7 +233,7 @@ export function secToTick(score: ScoreData, sec: number): number {
     const seg = beats[lo + 1] - beats[lo];
     beat = seg > 1e-9 ? lo + (s - beats[lo]) / seg : lo;
   }
-  return Math.max(0, Math.round(beat * div));
+  return Math.max(0, beat * div);
 }
 
 export function resolveNoteBends(
@@ -303,4 +307,26 @@ export interface RenderedScoreMetrics {
   tickAnchors?: Array<{ tick: number; x: number }>;
   keySpec?: string;
   capo?: number;
+}
+
+// Use the actual engraving positions. Dense measures are wider than silent
+// ones, and the first staff reserves additional room for the key signature.
+export function scorePosition(metrics: RenderedScoreMetrics, tick: number): number {
+  const { ticksPerMeasure, totalMeasures, startX, measureWidth, tickAnchors = [] } = metrics;
+  const m = Math.min(totalMeasures - 1, Math.floor(tick / ticksPerMeasure));
+  const origin = metrics.measureStarts?.[m] ?? startX + m * measureWidth;
+  const end = origin + (metrics.measureWidths?.[m] ?? measureWidth);
+  let left = { tick: m * ticksPerMeasure, x: m === 0 ? startX : origin };
+  let right = { tick: (m + 1) * ticksPerMeasure, x: end };
+  let lo = 0;
+  let hi = tickAnchors.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (tickAnchors[mid].tick <= tick) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo && tickAnchors[lo - 1].tick >= left.tick) left = tickAnchors[lo - 1];
+  if (lo < tickAnchors.length && tickAnchors[lo].tick <= right.tick) right = tickAnchors[lo];
+  const t = Math.min(1, (tick - left.tick) / (right.tick - left.tick));
+  return left.x + (right.x - left.x) * t;
 }

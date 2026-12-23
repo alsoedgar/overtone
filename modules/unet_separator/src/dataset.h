@@ -28,7 +28,8 @@ struct SpectralPatchSample {
 //   drums:  kick/snare/hi-hat hits
 //   other:  upper-mid polyphonic chord pad
 SyntheticClip GenerateSyntheticClip(std::uint32_t seed, int sample_rate = 16000,
-                                    double duration_sec = 1.6);
+                                    double duration_sec = 1.6,
+                                    bool augment = false);
 
 // Extracts normalized log-magnitude inputs and exact power-domain ideal ratio
 // masks from a list of synthetic clips.

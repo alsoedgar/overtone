@@ -6,6 +6,8 @@ param(
     [switch]$Offline,
     [switch]$WithCaptions,
     [switch]$WithOnnx,
+    [ValidateSet('auto', 'cpu')]
+    [string]$Device,
     [switch]$BuildFromSource,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
@@ -351,7 +353,11 @@ function Ensure-OnnxEnv {
 }
 
 Push-Location $RepoRoot
+$previousDevice = $env:OVERTONE_ONNX_DEVICE
 try {
+    if ($Device) {
+        $env:OVERTONE_ONNX_DEVICE = $Device.ToLowerInvariant()
+    }
     Ensure-OnnxEnv
     $exe = $null
     if ($BuildFromSource) {
@@ -401,5 +407,6 @@ try {
     & $exe @serveArgs
     exit $LASTEXITCODE
 } finally {
+    $env:OVERTONE_ONNX_DEVICE = $previousDevice
     Pop-Location
 }

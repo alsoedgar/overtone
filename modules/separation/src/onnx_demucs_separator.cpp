@@ -1,12 +1,14 @@
 #include "overtone/separation/onnx_demucs_separator.h"
 
 #include <cmath>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "overtone/core/onnx_ep.h"
+#include "overtone/core/onnx_session.h"
 
 #ifdef OVT_USE_ONNXRUNTIME
 #include <onnxruntime_cxx_api.h>
@@ -16,9 +18,6 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
-#include <initializer_list>
-#include <iostream>
 #include <limits>
 #include <numbers>
 #include <unordered_map>
@@ -31,10 +30,7 @@ namespace overtone::separation {
 
 struct OnnxDemucsSeparator::Impl {
 #ifdef OVT_USE_ONNXRUNTIME
-  Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "ovt_demucs"};
-  Ort::Session session{nullptr};
-  std::string active_provider = "CPU";
-  mutable std::mutex run_mutex;
+  overtone::core::OnnxSession runtime;
   std::vector<std::string> input_names;
   std::vector<std::vector<std::int64_t>> input_shapes;
   std::vector<std::string> output_names;
@@ -43,40 +39,18 @@ struct OnnxDemucsSeparator::Impl {
     static std::mutex cache_mutex;
     static std::unordered_map<std::string, std::shared_ptr<Impl>> cache;
     std::lock_guard<std::mutex> lock(cache_mutex);
-    auto it = cache.find(model_path);
+    const std::string key =
+        (overtone::core::IsOnnxCpuForced() ? "cpu:" : "auto:") + model_path;
+    auto it = cache.find(key);
     if (it != cache.end()) return it->second;
     auto created = std::make_shared<Impl>(model_path);
-    cache.emplace(model_path, created);
+    cache.emplace(key, created);
     return created;
   }
 
-  explicit Impl(const std::string& model_path) {
-    std::string attempted_provider = "CPU";
-    try {
-      Ort::SessionOptions opts;
-      overtone::core::ConfigureOnnxSessionOptions(&opts, false,
-                                                  &attempted_provider);
-#ifdef _WIN32
-      const std::wstring wide_path =
-          std::filesystem::path(model_path).wstring();
-      session = Ort::Session(env, wide_path.c_str(), opts);
-#else
-      session = Ort::Session(env, model_path.c_str(), opts);
-#endif
-      active_provider = attempted_provider;
-    } catch (...) {
-      if (attempted_provider == "CPU") throw;
-      Ort::SessionOptions cpu_opts;
-      overtone::core::ConfigureOnnxSessionOptions(&cpu_opts, true,
-                                                  &active_provider);
-#ifdef _WIN32
-      const std::wstring wide_path =
-          std::filesystem::path(model_path).wstring();
-      session = Ort::Session(env, wide_path.c_str(), cpu_opts);
-#else
-      session = Ort::Session(env, model_path.c_str(), cpu_opts);
-#endif
-    }
+  explicit Impl(const std::string& model_path)
+      : runtime("ovt_demucs", model_path, true) {
+    const auto& session = runtime.Metadata();
     Ort::AllocatorWithDefaultOptions allocator;
     const std::size_t num_inputs = session.GetInputCount();
     input_names.reserve(num_inputs);
@@ -156,17 +130,18 @@ std::string OnnxDemucsSeparator::Name() const { return "HTDemucs-ONNX"; }
 
 std::string OnnxDemucsSeparator::ActiveProvider() const {
 #ifdef OVT_USE_ONNXRUNTIME
-  {
-    std::lock_guard<std::mutex> lock(impl_mutex_);
-    if (impl_) {
-      std::lock_guard<std::mutex> run_lock(impl_->run_mutex);
-      return impl_->active_provider;
-    }
-  }
-  return "none";
-#else
-  return "none";
+  std::lock_guard<std::mutex> lock(impl_mutex_);
+  if (impl_) return impl_->runtime.ActiveProvider();
 #endif
+  return "none";
+}
+
+std::string OnnxDemucsSeparator::FallbackProvider() const {
+#ifdef OVT_USE_ONNXRUNTIME
+  std::lock_guard<std::mutex> lock(impl_mutex_);
+  if (impl_) return impl_->runtime.FallbackProvider();
+#endif
+  return "none";
 }
 
 overtone::core::StemSet OnnxDemucsSeparator::Separate(
@@ -176,10 +151,11 @@ overtone::core::StemSet OnnxDemucsSeparator::Separate(
 
 overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
     const overtone::core::AudioBuffer& mix,
-    const std::function<void(int done, int total)>& on_progress) const {
+    const std::function<void(int done, int total)>& on_progress) const try {
 #ifdef OVT_USE_ONNXRUNTIME
   if (model_path_.empty()) {
-    throw std::runtime_error("OnnxDemucsSeparator requires a valid model path");
+    throw overtone::core::OnnxModelError(true,
+                                         "Missing separator model path");
   }
   std::shared_ptr<Impl> impl;
   {
@@ -201,7 +177,7 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
   // Output layout supported: [1, S, 2, T] (stereo) or [1, S, T] (mono):
   //   - S = 4: [drums, bass, other, vocals]
   //   - S = 6 (htdemucs_6s): [drums, bass, other, vocals, guitar, piano]
-  //     (guitar and piano are summed into stems.other to preserve energy).
+  //     (guitar and piano stay separate for independent mixer controls).
   overtone::core::StemSet stems;
   if (mix.empty()) {
     stems.vocals.sample_rate = mix.sample_rate;
@@ -221,7 +197,7 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
 
   const std::size_t num_inputs = impl->input_names.size();
   if ((num_inputs != 1 && num_inputs != 2) || impl->output_names.empty()) {
-    throw std::runtime_error(
+    throw overtone::core::OnnxModelError(true,
         "Loaded ONNX graph does not match a supported HTDemucs signature "
         "(expected 1 waveform input [1,2,T] or 2 external-STFT inputs "
         "[1,2,T] + [1,4,B,F], and at least 1 stem output)");
@@ -238,7 +214,7 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
     if (time_model_shape.size() != 3 ||
         (time_model_shape[0] > 0 && time_model_shape[0] != 1) ||
         (time_model_shape[1] > 0 && time_model_shape[1] != 2)) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(true,
           "ONNX waveform separator input must have shape [1,2,T]");
     }
     in_ptrs.push_back(impl->input_names[0].c_str());
@@ -257,26 +233,26 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
       }
     }
     if (!found_time || !found_freq) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(true,
           "Loaded ONNX graph does not match expected external-STFT I/O "
           "signature (requires 3D time [1,2,T] and 4D freq [1,4,B,F] inputs)");
     }
     const auto& time_model_shape = impl->input_shapes[time_idx];
     if ((time_model_shape[0] > 0 && time_model_shape[0] != 1) ||
         (time_model_shape[1] > 0 && time_model_shape[1] != 2)) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(true,
           "ONNX separator time input must have shape [1,2,T]");
     }
     const auto& freq_model_shape = impl->input_shapes[freq_idx];
     if ((freq_model_shape[0] > 0 && freq_model_shape[0] != 1) ||
         (freq_model_shape[1] > 0 && freq_model_shape[1] != 4)) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(true,
           "ONNX separator freq input must have shape [1,4,B,F]");
     }
     if (freq_model_shape[2] > 0) {
       if (freq_model_shape[2] != kDefaultFreqBins &&
           freq_model_shape[2] != kDefaultFreqBins + 1) {
-        throw std::runtime_error(
+        throw overtone::core::OnnxModelError(true,
             "ONNX separator freq input bin count is incompatible with 4096-pt "
             "Hann STFT (expected 2048, or 2049 with Nyquist)");
       }
@@ -290,10 +266,12 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
   out_ptrs.reserve(impl->output_names.size());
   for (const auto& name : impl->output_names) out_ptrs.push_back(name.c_str());
 
-  const overtone::core::AudioBuffer working =
-      (mix.sample_rate == config_.sample_rate)
-          ? mix
-          : overtone::core::ResampleAudio(mix, config_.sample_rate);
+  overtone::core::AudioBuffer resampled;
+  if (mix.sample_rate != config_.sample_rate) {
+    resampled = overtone::core::ResampleAudio(mix, config_.sample_rate);
+  }
+  const auto& working =
+      mix.sample_rate == config_.sample_rate ? mix : resampled;
   const std::size_t in_frames = working.num_frames();
   const std::int64_t model_seg_len = impl->input_shapes[time_idx][2];
   const std::size_t seg_len =
@@ -319,9 +297,14 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
   Ort::MemoryInfo mem_info =
       Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-  // Flat overlap-add accumulator: [(frame * num_stems + stem) * 2 + ch].
+  // Overlap-add directly into each stem. Avoid keeping a second copy of all
+  // six stereo tracks while constructing the result.
+  const std::array<overtone::core::AudioBuffer*, 6> tracks = {
+      &stems.drums, &stems.bass, &stems.other,
+      &stems.vocals, &stems.guitar, &stems.piano};
+  constexpr std::size_t kOther = 2;
+  const int channels = (mix.channels == 1) ? 1 : 2;
   std::size_t num_stems = 0;
-  std::vector<float> accum;
   std::vector<float> win(seg_len, 1.0f);
   if (seg_len > 2) {
     const std::size_t overlap_len = (seg_len > step) ? (seg_len - step) : 0u;
@@ -360,10 +343,17 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
   const std::array<std::int64_t, 4> freq_shape = {
       1, 4, expected_bins, static_cast<std::int64_t>(stft_frames)};
   const std::size_t plane = bins_sz * stft_frames;
-  const int total_segs = static_cast<int>((in_frames + step - 1u) / step);
-  int seg_idx = 0;
+  // Stop once the previous segment covered the song. When crossfading, end
+  // the last segment on the last sample to give it real context on the left.
+  const std::size_t last_start =
+      in_frames > seg_len ? in_frames - seg_len : 0;
+  const int total_segs =
+      1 + static_cast<int>((last_start + step - 1u) / step);
 
-  for (std::size_t start = 0; start < in_frames; start += step, ++seg_idx) {
+  for (int seg_idx = 0; seg_idx < total_segs; ++seg_idx) {
+    const std::size_t nominal = static_cast<std::size_t>(seg_idx) * step;
+    const std::size_t start =
+        step < seg_len ? std::min(nominal, last_start) : nominal;
     for (std::size_t i = 0; i < seg_len; ++i) {
       time_input[i] = stereo_at(start + i, 0);
       time_input[seg_len + i] = stereo_at(start + i, 1);
@@ -404,33 +394,11 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
           freq_shape.size()));
     }
 
-    std::vector<Ort::Value> outputs;
-    {
-      std::lock_guard<std::mutex> run_lock(impl->run_mutex);
-      try {
-        outputs = impl->session.Run(Ort::RunOptions{nullptr}, in_ptrs.data(),
-                                    inputs.data(), inputs.size(),
-                                    out_ptrs.data(), out_ptrs.size());
-      } catch (const Ort::Exception& error) {
-        if (impl->active_provider == "CPU") throw;
-        std::cerr << "ONNX " << impl->active_provider
-                  << " inference failed; retrying on CPU: " << error.what()
-                  << '\n';
-        Ort::SessionOptions cpu_opts;
-        std::string cpu_provider;
-        overtone::core::ConfigureOnnxSessionOptions(&cpu_opts, true,
-                                                    &cpu_provider);
-        const auto path = std::filesystem::path(model_path_);
-        Ort::Session cpu_session(impl->env, path.c_str(), cpu_opts);
-        impl->session = std::move(cpu_session);
-        impl->active_provider = cpu_provider;
-        outputs = impl->session.Run(Ort::RunOptions{nullptr}, in_ptrs.data(),
-                                    inputs.data(), inputs.size(),
-                                    out_ptrs.data(), out_ptrs.size());
-      }
-    }
+    auto outputs = impl->runtime.Run(in_ptrs.data(), inputs.data(),
+                                     inputs.size(), out_ptrs.data(),
+                                     out_ptrs.size());
     if (outputs.empty()) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(true,
           "OnnxDemucsSeparator ONNX session returned no outputs");
     }
     const auto out_info = outputs[0].GetTensorTypeAndShapeInfo();
@@ -443,53 +411,61 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
         supported_stem_count && out_shape.size() == 4 && out_shape[2] == 2;
     const bool is_mono_out = supported_stem_count && out_shape.size() == 3;
     if (!is_stereo_out && !is_mono_out) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(true,
           "Unexpected ONNX separator output shape (expected [1,4,2,T], "
           "[1,4,T], [1,6,2,T], or [1,6,T])");
     }
     const std::size_t out_stems = static_cast<std::size_t>(out_shape[1]);
     const std::int64_t raw_out_t = out_shape.back();
     if (raw_out_t <= 0) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(true,
           "ONNX separator output tensor has non-positive time dimension");
     }
     const std::size_t out_t = static_cast<std::size_t>(raw_out_t);
     const std::size_t out_channels = is_stereo_out ? 2u : 1u;
     if (out_t > std::numeric_limits<std::size_t>::max() /
                     (out_stems * out_channels)) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(true,
           "ONNX separator output tensor dimensions overflow size_t");
     }
     const std::size_t expected_elems = out_stems * out_channels * out_t;
     if (out_info.GetElementCount() < expected_elems || out_ptr == nullptr) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(true,
           "ONNX separator output tensor smaller than declared shape");
     }
     if (num_stems == 0) {
       num_stems = out_stems;
-      accum.assign(in_frames * num_stems * 2u, 0.0f);
+      for (std::size_t s = 0; s < num_stems; ++s) {
+        tracks[s]->sample_rate = config_.sample_rate;
+        tracks[s]->channels = channels;
+        if (s != kOther) tracks[s]->samples.assign(in_frames * channels, 0.0f);
+      }
     } else if (out_stems != num_stems) {
-      throw std::runtime_error(
+      throw overtone::core::OnnxModelError(true,
           "ONNX separator stem count changed between segments");
     }
 
-    const std::size_t valid =
-        std::min({out_t, seg_len, in_frames - start});
+    const std::size_t valid = std::min(seg_len, in_frames - start);
+    if (out_t < valid) {
+      throw overtone::core::OnnxModelError(true,
+          "ONNX separator output is shorter than its input segment");
+    }
     for (std::size_t i = 0; i < valid; ++i) {
-      const float w = win[i];
-      const std::size_t frame_idx = start + i;
-      weight_sum[frame_idx] += w;
-      for (std::size_t s = 0; s < num_stems; ++s) {
-        const std::size_t base = (frame_idx * num_stems + s) * 2u;
-        if (is_stereo_out) {
-          const float l = finite_or_zero(out_ptr[(s * 2u) * out_t + i]);
-          const float r = finite_or_zero(out_ptr[(s * 2u + 1u) * out_t + i]);
-          accum[base] += l * w;
-          accum[base + 1u] += r * w;
+      weight_sum[start + i] += win[i];
+    }
+    for (std::size_t s = 0; s < num_stems; ++s) {
+      if (s == kOther) continue;
+      const float* left = out_ptr + s * out_channels * out_t;
+      const float* right = is_stereo_out ? left + out_t : left;
+      auto& samples = tracks[s]->samples;
+      for (std::size_t i = 0; i < valid; ++i) {
+        const float l = finite_or_zero(left[i]);
+        const float r = finite_or_zero(right[i]);
+        if (channels == 1) {
+          samples[start + i] += 0.5f * (l + r) * win[i];
         } else {
-          const float v = finite_or_zero(out_ptr[s * out_t + i]) * w;
-          accum[base] += v;
-          accum[base + 1u] += v;
+          samples[2 * (start + i)] += l * win[i];
+          samples[2 * (start + i) + 1] += r * win[i];
         }
       }
     }
@@ -499,87 +475,61 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
   }
 
   if (num_stems != 4u && num_stems != 6u) {
-    throw std::runtime_error(
+    throw overtone::core::OnnxModelError(true,
         "ONNX separator produced no valid stem outputs");
   }
 
-  auto build_stem = [&](std::initializer_list<std::size_t> demucs_indices) {
-    overtone::core::AudioBuffer buf;
-    buf.sample_rate = config_.sample_rate;
-    buf.channels = (mix.channels == 1) ? 1 : 2;
-    buf.samples.resize(in_frames * static_cast<std::size_t>(buf.channels));
+  // A Hann fade can start well below 1e-8 for long segments. Keep every
+  // positive weight or the first samples of the song will disappear.
+  for (float& w : weight_sum) {
+    w = w > 0.0f ? 1.0f / w : 0.0f;
+  }
+  for (std::size_t s = 0; s < num_stems; ++s) {
+    if (s == kOther) continue;
+    auto& track = *tracks[s];
     for (std::size_t i = 0; i < in_frames; ++i) {
-      const float inv = (weight_sum[i] > 1e-8f) ? (1.0f / weight_sum[i]) : 0.0f;
-      float l = 0.0f;
-      float r = 0.0f;
-      for (const std::size_t stem_idx : demucs_indices) {
-        const std::size_t base = (i * num_stems + stem_idx) * 2u;
-        l += accum[base];
-        r += accum[base + 1u];
-      }
-      l = finite_or_zero(l * inv);
-      r = finite_or_zero(r * inv);
-      if (buf.channels == 1) {
-        buf.samples[i] = 0.5f * (l + r);
-      } else {
-        buf.samples[i * 2u] = l;
-        buf.samples[i * 2u + 1u] = r;
+      for (int ch = 0; ch < channels; ++ch) {
+        float& sample = track.at(i, ch);
+        sample = finite_or_zero(sample * weight_sum[i]);
       }
     }
-    if (buf.sample_rate != mix.sample_rate) {
-      buf = overtone::core::ResampleAudio(buf, mix.sample_rate);
+    if (track.sample_rate != mix.sample_rate) {
+      track = overtone::core::ResampleAudio(track, mix.sample_rate);
+      // Round-trip conversion can add or remove a frame.
+      track.samples.resize(mix.num_frames() * channels, 0.0f);
     }
-    const std::size_t out_frames = buf.num_frames();
-    const std::size_t ch_count = static_cast<std::size_t>(buf.channels);
-    if (out_frames > 0 && ch_count > 0) {
-      constexpr double kDcThreshold = 1e-4;
-      constexpr float kPeakCeiling = 0.999f;
-      float peak = 0.0f;
-      for (std::size_t ch = 0; ch < ch_count; ++ch) {
-        double sum = 0.0;
-        for (std::size_t i = 0; i < out_frames; ++i) {
-          const std::size_t idx = i * ch_count + ch;
-          const float s = finite_or_zero(buf.samples[idx]);
-          buf.samples[idx] = s;
-          sum += static_cast<double>(s);
-        }
-        const double mean = sum / static_cast<double>(out_frames);
-        const float dc =
-            (std::abs(mean) > kDcThreshold) ? static_cast<float>(mean) : 0.0f;
-        for (std::size_t i = 0; i < out_frames; ++i) {
-          const std::size_t idx = i * ch_count + ch;
-          const float s = buf.samples[idx] - dc;
-          buf.samples[idx] = s;
-          const float a = std::abs(s);
-          if (a > peak) peak = a;
-        }
+  }
+  // Enforce mixture consistency by assigning the model's residual to Other.
+  // Algebraically this is Other + (mix - sum of all estimates), so there is
+  // no need to store or resample the raw Other estimate. Distributing the
+  // residual equally also puts unwanted sound into quiet or absent sources.
+  stems.other.sample_rate = mix.sample_rate;
+  stems.other.samples.resize(mix.num_frames() * channels);
+  for (std::size_t i = 0; i < mix.num_frames(); ++i) {
+    for (int ch = 0; ch < channels; ++ch) {
+      float sum = stems.drums.at(i, ch) + stems.bass.at(i, ch) +
+                  stems.vocals.at(i, ch);
+      if (num_stems == 6) {
+        sum += stems.guitar.at(i, ch) + stems.piano.at(i, ch);
       }
-      if (peak > kPeakCeiling && std::isfinite(peak)) {
-        const float gain = kPeakCeiling / peak;
-        for (float& s : buf.samples) {
-          s *= gain;
-        }
-      }
+      stems.other.at(i, ch) = finite_or_zero(mix.at(i, ch) - sum);
     }
-    return buf;
-  };
-  stems.drums = build_stem({0});
-  stems.bass = build_stem({1});
-  stems.other = build_stem({2});
-  stems.vocals = build_stem({3});
-  if (num_stems == 6u) {
-    stems.guitar = build_stem({4});
-    stems.piano = build_stem({5});
   }
   return stems;
 #else
   (void)mix;
   (void)on_progress;
-  throw std::runtime_error(
+  throw overtone::core::OnnxModelError(true,
       "OnnxDemucsSeparator is disabled in this build. Rebuild with "
       "-DOVERTONE_USE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=<path> and supply "
       "an HTDemucs model exported via demucs-onnx.");
 #endif
+#ifdef OVT_USE_ONNXRUNTIME
+} catch (const Ort::Exception& error) {
+  throw overtone::core::OnnxModelError(true, error.what());
+#endif
+} catch (const std::filesystem::filesystem_error& error) {
+  throw overtone::core::OnnxModelError(true, error.what());
 }
 
 }  // namespace overtone::separation

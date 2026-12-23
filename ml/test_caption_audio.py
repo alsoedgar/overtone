@@ -1,11 +1,13 @@
 """Caption timing tests that don't require a model or audio dependencies."""
 
 import io
+import os
 from contextlib import redirect_stderr
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
-from ml.caption_audio import caption_lines, transcribe_audio
+from ml.caption_audio import caption_lines, cuda_ready, run_caption_model, transcribe_audio
 
 
 def word(text, start, end):
@@ -14,6 +16,55 @@ def word(text, start, end):
 
 def lines(*words):
     return list(caption_lines([SimpleNamespace(words=words)]))
+
+
+@patch.dict(os.environ, {"OVERTONE_ONNX_DEVICE": "auto"})
+class CaptionDeviceTest(unittest.TestCase):
+    def test_force_cpu_skips_driver(self):
+        os.environ["OVERTONE_ONNX_DEVICE"] = "CpU"
+        runtime = Mock()
+        self.assertFalse(cuda_ready(runtime))
+        runtime.get_cuda_device_count.assert_not_called()
+
+    def test_missing_runtime_or_libraries(self):
+        runtime = Mock()
+        runtime.get_cuda_device_count.return_value = 0
+        self.assertFalse(cuda_ready(runtime))
+        runtime.get_cuda_device_count.return_value = 1
+        runtime.get_supported_compute_types.return_value = {"float16"}
+        self.assertFalse(cuda_ready(runtime, Mock(side_effect=OSError())))
+        self.assertTrue(cuda_ready(runtime, Mock()))
+        runtime.get_cuda_device_count.side_effect = RuntimeError()
+        self.assertFalse(cuda_ready(runtime))
+
+    def test_late_gpu_failure_rewinds_audio_and_discards_partial_cues(self):
+        calls = []
+
+        def decode(device):
+            if device == "cuda":
+                yield SimpleNamespace(words=[word("partial", 0, 0.2)])
+                raise RuntimeError("GPU unavailable")
+            yield SimpleNamespace(words=[word("complete", 0, 1)])
+
+        def factory(name, *, device, compute_type, local_files_only):
+            def transcribe(audio, **options):
+                calls.append((device, compute_type, audio.read()))
+                return decode(device), None
+
+            self.assertTrue(local_files_only)
+            return SimpleNamespace(model=SimpleNamespace(is_multilingual=False),
+                                   transcribe=transcribe)
+
+        with redirect_stderr(io.StringIO()):
+            cues = run_caption_model(factory, "tiny.en", io.BytesIO(b"wav"), "en", True)
+        self.assertEqual(calls, [("cuda", "float16", b"wav"), ("cpu", "int8", b"wav")])
+        self.assertEqual([cue["text"] for cue in cues], ["complete"])
+
+    def test_terminal_error_is_not_retried_forever(self):
+        factory = Mock(side_effect=RuntimeError("invalid model"))
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "invalid model"):
+            run_caption_model(factory, "bad", io.BytesIO(), "en", True)
+        self.assertEqual(factory.call_count, 2)
 
 
 class CaptionTimingTest(unittest.TestCase):

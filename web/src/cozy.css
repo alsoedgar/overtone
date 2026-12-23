@@ -176,7 +176,32 @@ body.playing .mascot .reel { animation: spin 7s linear infinite; }
 
 .workbench { margin: 6px 0; }
 .workbench h2 { font-size: 26px; letter-spacing: -0.02em; margin-bottom: 14px; }
-#studioTools { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: clamp(12px, 1.4vw, 20px); }
+#studioTools { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 12px; }
+#studioTools [data-view="karaoke"] { background: var(--tool-3); }
+#studioTools [data-view="learn"] { background: var(--tool-1); }
+.remember-audio {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.source-actions select { max-width: 100%; }
+body:not(.has-track):has(#sourceCard[data-spotify-url]:not(.hidden)) :is(.track-header, .transport) {
+  display: none;
+}
+body:has(#learn:not([hidden])):not(.has-track) :is(.track-header, .transport) {
+  display: none;
+}
+.topbar nav { overflow-x: auto; }
+@media (max-width: 1390px) {
+  body:not(.at-home) .topbar { flex-wrap: wrap; gap: 8px; padding-block: 10px; }
+  .topbar nav { order: 3; width: 100%; justify-content: space-between; }
+}
+@media (min-width: 761px) and (max-width: 1150px) {
+  #studioTools { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 #studioTools button {
   display: grid;
   align-content: center;
@@ -344,7 +369,7 @@ button.is-recording { color: var(--err-soft); }
   .mascot svg { max-height: 180px; }
   #studioTools { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   #studioTools button { grid-column: span 2; }
-  #studioTools button:nth-last-child(-n+2) { grid-column: span 3; }
+  #studioTools button:last-child { grid-column: span 6; }
   .track-header { padding: 10px; }
   .track-heading button[data-drawer] { font-size: 18px; }
   .at-home .workspace { padding-top: 18px; }

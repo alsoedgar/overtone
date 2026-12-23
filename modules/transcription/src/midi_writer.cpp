@@ -15,6 +15,26 @@ namespace {
 
 constexpr uint32_t kMaxMidiTick = 0x0FFFFFFFu;
 
+// General MIDI programs are zero based on the wire. Reserve a channel for
+// each sound so a vocal pitch bend cannot also detune the piano or bass.
+constexpr std::array<uint8_t, 6> kPrograms = {
+    0,   // Acoustic grand
+    25,  // Steel-string acoustic guitar
+    33,  // Fingered electric bass
+    53,  // Voice oohs
+    24,  // Nylon strings (ukulele approximation)
+    0,   // Unclassified harmony
+};
+
+uint8_t InstrumentChannel(const std::string& name) {
+  if (name == "piano") return 0;
+  if (name == "guitar" || name == "dropd") return 1;
+  if (name == "bass") return 2;
+  if (name == "vocals") return 3;
+  if (name == "ukulele") return 4;
+  return 5;
+}
+
 uint32_t ToClampedTick(double raw_tick) {
   if (!std::isfinite(raw_tick) || raw_tick <= 0.0) return 0u;
   if (raw_tick >= static_cast<double>(kMaxMidiTick)) return kMaxMidiTick;
@@ -82,8 +102,8 @@ std::vector<uint8_t> RenderMidiBytes(
         "RenderMidiBytes: pitch_bend_range_semitones must be positive");
   }
 
-  const uint8_t ch = static_cast<uint8_t>(options.channel & 0x0Fu);
-  const uint8_t program = static_cast<uint8_t>(options.program & 0x7Fu);
+  const uint8_t default_ch = static_cast<uint8_t>(options.channel & 0x0Fu);
+  std::array<bool, 16> used_channels{};
   const double ticks_per_sec =
       (options.bpm / 60.0) * static_cast<double>(options.ticks_per_quarter);
   if (!std::isfinite(ticks_per_sec) || ticks_per_sec <= 0.0) {
@@ -93,11 +113,10 @@ std::vector<uint8_t> RenderMidiBytes(
 
   std::vector<MidiEvent> events;
   events.reserve(notes.size() * 2);
-  bool any_pitch_bends = false;
 
   // Track active pitch-bend count so releasing one note does not flatten
   // another bent note still sounding on the same channel.
-  std::vector<std::pair<uint32_t, int>> bend_spans;
+  std::array<std::vector<std::pair<uint32_t, int>>, 16> spans_by_channel;
   for (const auto& note : notes) {
     if (!std::isfinite(note.start_sec) || !std::isfinite(note.end_sec) ||
         note.end_sec <= note.start_sec) {
@@ -105,6 +124,10 @@ std::vector<uint8_t> RenderMidiBytes(
     }
     const uint32_t start_tick = ToClampedTick(note.start_sec * ticks_per_sec);
     if (start_tick >= kMaxMidiTick) continue;
+    const uint8_t ch = options.use_instrument_programs
+                           ? InstrumentChannel(note.instrument)
+                           : default_ch;
+    used_channels[ch] = true;
     const uint32_t raw_end = ToClampedTick(note.end_sec * ticks_per_sec);
     const uint32_t end_tick =
         std::min<uint32_t>(kMaxMidiTick, std::max(start_tick + 1u, raw_end));
@@ -129,7 +152,9 @@ std::vector<uint8_t> RenderMidiBytes(
       for (const auto& pb : note.pitch_bends) {
         if (!std::isfinite(pb.time_sec) || !std::isfinite(pb.cents)) continue;
         const uint32_t raw_bend = ToClampedTick(pb.time_sec * ticks_per_sec);
-        const uint32_t bend_tick = std::clamp(raw_bend, start_tick, end_tick);
+        // Reset must remain the last pitch event for this note.
+        const uint32_t bend_tick =
+            std::clamp(raw_bend, start_tick, end_tick - 1u);
         const double norm = std::clamp(pb.cents / max_cents, -1.0, 1.0);
         const uint16_t val14 = static_cast<uint16_t>(std::clamp<std::int64_t>(
             std::llround(8192.0 + norm * 8191.0), 0, 16383));
@@ -137,13 +162,15 @@ std::vector<uint8_t> RenderMidiBytes(
         emitted_bend = true;
       }
       if (emitted_bend) {
-        any_pitch_bends = true;
-        bend_spans.emplace_back(start_tick, +1);
-        bend_spans.emplace_back(end_tick, -1);
+        spans_by_channel[ch].emplace_back(start_tick, +1);
+        spans_by_channel[ch].emplace_back(end_tick, -1);
       }
     }
   }
-  if (!bend_spans.empty()) {
+  if (events.empty()) used_channels[default_ch] = true;
+  for (uint8_t ch = 0; ch < spans_by_channel.size(); ++ch) {
+    auto& bend_spans = spans_by_channel[ch];
+    if (bend_spans.empty()) continue;
     std::stable_sort(bend_spans.begin(), bend_spans.end(),
                      [](const auto& a, const auto& b) {
                        if (a.first != b.first) return a.first < b.first;
@@ -181,7 +208,11 @@ std::vector<uint8_t> RenderMidiBytes(
   track.push_back(static_cast<uint8_t>(us_per_quarter & 0xFFu));
 
   // Emit RPN 0,0 pitch-bend sensitivity when non-default range is used.
-  if (any_pitch_bends && options.pitch_bend_range_semitones != 2) {
+  for (uint8_t ch = 0; ch < spans_by_channel.size(); ++ch) {
+    if (spans_by_channel[ch].empty() ||
+        options.pitch_bend_range_semitones == 2) {
+      continue;
+    }
     const uint8_t cc_status = static_cast<uint8_t>(0xB0u | ch);
     const uint8_t semi = static_cast<uint8_t>(
         std::clamp(options.pitch_bend_range_semitones, 1, 127));
@@ -195,10 +226,15 @@ std::vector<uint8_t> RenderMidiBytes(
     }
   }
 
-  // Program Change at tick 0.
-  AppendVlq(track, 0);
-  track.push_back(static_cast<uint8_t>(0xC0u | ch));
-  track.push_back(program);
+  // Program Change at tick 0, before the first notes on each channel.
+  for (uint8_t ch = 0; ch < used_channels.size(); ++ch) {
+    if (!used_channels[ch]) continue;
+    AppendVlq(track, 0);
+    track.push_back(static_cast<uint8_t>(0xC0u | ch));
+    track.push_back(options.use_instrument_programs && ch < kPrograms.size()
+                        ? kPrograms[ch]
+                        : static_cast<uint8_t>(options.program & 0x7Fu));
+  }
 
   uint32_t prev_tick = 0;
   for (const auto& ev : events) {

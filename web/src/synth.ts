@@ -8,6 +8,7 @@ export interface SynthPlaybackOptions {
   score: ScoreData;
   instrument: string;
   instrumentFilter?: string;
+  useTabs?: boolean;
   refA4: number;
   startSec: number;
   speed: number;
@@ -59,6 +60,11 @@ export function filterScoreNotes(notes: ScoreNoteEvent[], filter: string): Score
 
 const kLookaheadSec = 0.25;
 
+function normalizedVelocity(raw?: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) return .7;
+  return clamp(raw > 1 ? raw / 127 : raw, .025, 1);
+}
+
 // Builds a mono Karplus-Strong plucked string buffer with damping.
 function buildPluckBuffer(
   ctx: AudioContext,
@@ -70,7 +76,9 @@ function buildPluckBuffer(
   const total = Math.max(256, Math.floor(sr * Math.min(durSec + 0.25, 4.5)));
   const buf = ctx.createBuffer(1, total, sr);
   const out = buf.getChannelData(0);
-  const period = Math.max(2, Math.round(sr / Math.max(40, freqHz)));
+  // Averaging the current and following sample advances the loop by half
+  // a sample. Compensate for this when choosing the string length.
+  const period = Math.max(2, Math.round(sr / Math.max(40, freqHz) + .5));
   const delay = new Float32Array(period);
   // Seed with deterministic filtered noise burst so repeated previews match.
   let seed = (Math.round(freqHz * 100) ^ 0x9e3779b9) >>> 0;
@@ -127,6 +135,13 @@ export class ScoreSynthEngine {
   private startedAtTrack = 0;
   private scheduledUpTo = -1;
   private sortedNotes: ScheduledNoteItem[] = [];
+  private pianoTone = 'grand';
+  private articulation = 'auto';
+
+  setExpression(pianoTone: string, articulation: string): void {
+    this.pianoTone = pianoTone;
+    this.articulation = articulation;
+  }
 
   get isPlaying(): boolean {
     return this.active;
@@ -137,7 +152,14 @@ export class ScoreSynthEngine {
       this.ctx = new AudioContext();
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = 0.85;
-      this.masterGain.connect(this.ctx.destination);
+      // Preserve soft notes while taming the peaks of dense chords.
+      const compressor = this.ctx.createDynamicsCompressor();
+      compressor.threshold.value = -12;
+      compressor.knee.value = 8;
+      compressor.ratio.value = 5;
+      compressor.attack.value = .004;
+      compressor.release.value = .14;
+      this.masterGain.connect(compressor).connect(this.ctx.destination);
     }
     return this.ctx;
   }
@@ -165,7 +187,7 @@ export class ScoreSynthEngine {
     this.stop();
     const filterNorm = normalizeSynthInstrument(opts.instrumentFilter);
     const useScoreNotes =
-      Boolean(opts.instrumentFilter) && Array.isArray(opts.score.notes) && opts.score.notes.length > 0;
+      !opts.useTabs && Array.isArray(opts.score.notes) && opts.score.notes.length > 0;
 
     if (!useScoreNotes && !opts.score.tab_notes.length) {
       if (!opts.score.notes?.length) {
@@ -195,12 +217,7 @@ export class ScoreSynthEngine {
         .map((n) => {
           const t0 = Math.max(0, Number(n.start_sec) || 0);
           const rawEnd = Number(n.end_sec);
-          const t1 = Math.max(t0 + 0.08, Number.isFinite(rawEnd) ? rawEnd : t0 + 0.25);
-          const velRaw = Number(n.velocity);
-          const vel =
-            Number.isFinite(velRaw) && velRaw > 1
-              ? clamp(velRaw / 127, 0.15, 1.0)
-              : clamp(Number.isFinite(velRaw) ? velRaw : 0.75, 0.15, 1.0);
+          const t1 = Math.max(t0 + 0.025, Number.isFinite(rawEnd) ? rawEnd : t0 + 0.25);
           const tagInst = normalizeSynthInstrument(n.instrument);
           const voice =
             filterNorm && filterNorm !== 'all'
@@ -210,7 +227,7 @@ export class ScoreSynthEngine {
                 : opts.instrument;
           return {
             midi_pitch: n.midi_pitch,
-            velocity: vel,
+            velocity: normalizedVelocity(n.velocity),
             t0,
             t1,
             bends: Array.isArray(n.pitch_bends) ? n.pitch_bends : [],
@@ -223,10 +240,10 @@ export class ScoreSynthEngine {
       this.sortedNotes = opts.score.tab_notes
         .map((note) => {
           const t0 = tickToSec(opts.score, note.tick);
-          const t1 = Math.max(t0 + 0.1, tickToSec(opts.score, note.tick + note.duration_ticks));
+          const t1 = Math.max(t0 + 0.025, tickToSec(opts.score, note.tick + note.duration_ticks));
           return {
             midi_pitch: note.midi_pitch,
-            velocity: note.velocity,
+            velocity: normalizedVelocity(note.velocity),
             t0,
             t1,
             bends: resolveNoteBends(opts.score, note),
@@ -265,13 +282,15 @@ export class ScoreSynthEngine {
         trackNow = curOpts.loopA;
       }
 
-      const horizon = trackNow + kLookaheadSec * rate;
+      const loopEnd = curOpts.loopOn && curOpts.loopB !== null && curOpts.loopA !== null &&
+        curOpts.loopB > curOpts.loopA ? curOpts.loopB : Infinity;
+      const horizon = Math.min(loopEnd, trackNow + kLookaheadSec * rate);
       for (const item of this.sortedNotes) {
         if (item.t0 <= this.scheduledUpTo) continue;
-        if (item.t0 > horizon) break;
+        if (item.t0 > horizon || item.t0 >= loopEnd) break;
         if (item.t0 < this.startedAtTrack - 0.02) continue;
         const when = this.startedAtCtx + Math.max(0, (item.t0 - this.startedAtTrack) / rate);
-        const dur = Math.max(0.08, (item.t1 - item.t0) / rate);
+        const dur = Math.max(0.025, (Math.min(item.t1, loopEnd) - item.t0) / rate);
         this.scheduleNote(
           this.ctx,
           item.midi_pitch,
@@ -317,7 +336,13 @@ export class ScoreSynthEngine {
     const dest = this.masterGain;
     if (!dest) return;
     const freq = midiToHz(midi, refA4);
-    const vel = clamp(velocity || 0.7, 0.15, 1.0);
+    const vel = velocity;
+    // Use performed note lengths for the default gate. A short key press
+    // damps quickly; a held key can ring after the initial strike.
+    const short = this.articulation === 'staccato';
+    const held = this.articulation === 'sustained';
+    const gate = short ? Math.max(.025, Math.min(.17, dur * .52)) : dur;
+    const release = short ? .032 : held ? .68 : clamp(dur * .35, .045, .24);
     const kind =
       instrument === 'full' || instrument === 'all'
         ? midi < 48
@@ -328,23 +353,26 @@ export class ScoreSynthEngine {
         : instrument;
 
     if (kind === 'guitar' || kind === 'dropd' || kind === 'ukulele') {
-      const bright = kind === 'ukulele' ? 0.65 : 0.42;
+      const bright = (kind === 'ukulele' ? .44 : .23) + vel * .38;
       const src = ctx.createBufferSource();
-      src.buffer = buildPluckBuffer(ctx, freq, dur, bright);
+      src.buffer = buildPluckBuffer(ctx, freq, gate + release, bright);
+      const period = Math.round(ctx.sampleRate / Math.max(40, freq) + .5);
+      src.playbackRate.value = (period - .5) * freq / ctx.sampleRate;
       schedulePitchBends(src.detune, bends, noteStartSec, when, speed);
       const body = ctx.createBiquadFilter();
       body.type = 'lowpass';
-      body.frequency.setValueAtTime(kind === 'ukulele' ? 4200 : 2800, when);
-      body.frequency.exponentialRampToValueAtTime(950, when + dur);
+      body.frequency.setValueAtTime(1400 + bright * 5100, when);
+      body.frequency.exponentialRampToValueAtTime(Math.max(1100, freq), when + gate);
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.0001, when);
       g.gain.linearRampToValueAtTime(vel * 0.42, when + 0.006);
-      g.gain.exponentialRampToValueAtTime(0.0001, when + dur + 0.18);
+      g.gain.exponentialRampToValueAtTime(vel * .19, when + gate);
+      g.gain.exponentialRampToValueAtTime(.0001, when + gate + release);
       src.connect(body);
       body.connect(g);
       g.connect(dest);
       src.start(when);
-      src.stop(when + dur + 0.22);
+      src.stop(when + gate + release);
       return;
     }
 
@@ -356,22 +384,24 @@ export class ScoreSynthEngine {
       osc.frequency.setValueAtTime(freq, when);
       sub.frequency.setValueAtTime(freq * 0.5, when);
       schedulePitchBends(osc.detune, bends, noteStartSec, when, speed);
+      schedulePitchBends(sub.detune, bends, noteStartSec, when, speed);
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(900, when);
-      lp.frequency.exponentialRampToValueAtTime(220, when + dur);
+      lp.frequency.setValueAtTime(380 + vel * 960, when);
+      lp.frequency.exponentialRampToValueAtTime(Math.max(freq * 1.5, 220), when + gate);
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.0001, when);
-      g.gain.linearRampToValueAtTime(vel * 0.34, when + 0.01);
-      g.gain.exponentialRampToValueAtTime(0.0001, when + dur + 0.08);
+      g.gain.linearRampToValueAtTime(vel * .24, when + .008);
+      g.gain.exponentialRampToValueAtTime(vel * .11, when + gate);
+      g.gain.exponentialRampToValueAtTime(.0001, when + gate + release);
       osc.connect(lp);
       sub.connect(lp);
       lp.connect(g);
       g.connect(dest);
       osc.start(when);
       sub.start(when);
-      osc.stop(when + dur + 0.1);
-      sub.stop(when + dur + 0.1);
+      osc.stop(when + gate + release);
+      sub.stop(when + gate + release);
       return;
     }
 
@@ -383,7 +413,8 @@ export class ScoreSynthEngine {
       const vib = ctx.createOscillator();
       const vibGain = ctx.createGain();
       vib.frequency.value = 5.4;
-      vibGain.gain.value = dur > 0.28 ? 14 : 0;
+      vibGain.gain.setValueAtTime(0, when + .15);
+      if (!bends.length && gate > .28) vibGain.gain.linearRampToValueAtTime(11, when + .28);
       vib.connect(vibGain);
       vibGain.connect(osc.detune);
       const f1 = ctx.createBiquadFilter();
@@ -392,39 +423,48 @@ export class ScoreSynthEngine {
       f1.Q.value = 3.2;
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.0001, when);
-      g.gain.linearRampToValueAtTime(vel * 0.28, when + 0.035);
-      g.gain.setValueAtTime(vel * 0.22, when + Math.max(0.04, dur - 0.06));
-      g.gain.exponentialRampToValueAtTime(0.0001, when + dur + 0.08);
+      g.gain.linearRampToValueAtTime(vel * .28, when + Math.min(.035, gate * .5));
+      g.gain.setValueAtTime(vel * .22, when + gate);
+      g.gain.exponentialRampToValueAtTime(.0001, when + gate + release);
       osc.connect(f1);
       f1.connect(g);
       g.connect(dest);
       osc.start(when);
       vib.start(when);
-      osc.stop(when + dur + 0.1);
-      vib.stop(when + dur + 0.1);
+      osc.stop(when + gate + release);
+      vib.stop(when + gate + release);
       return;
     }
 
-    // Piano: layered additive harmonics with fast upper-partial decay.
-    const partials: Array<[number, number, number]> = [
-      [1, 0.24, 1.0],
-      [2, 0.11, 0.65],
-      [3, 0.045, 0.42],
-      [4, 0.02, 0.28],
-    ];
-    for (const [mult, amp, decayScale] of partials) {
+    // Piano model: a harder strike excites brighter partials. Their natural
+    // decay is independent of key release. The electric preset adds a tine.
+    const felt = this.pianoTone === 'felt';
+    const electric = this.pianoTone === 'electric';
+    const partials = electric ? [1, .17, .08, .035, .02, .22] :
+      felt ? [1, .31, .085, .025] : [1, .52, .29, .14, .075, .045];
+    const ring = clamp(1.8 * Math.pow(220 / freq, .48), .26, 3.8);
+    const attack = felt ? .017 : .009 - .006 * vel;
+    for (const [index, amplitude] of partials.entries()) {
+      const harmonic = index + 1;
+      const ratio = electric && harmonic === 6 ? 6.78 :
+        harmonic * Math.sqrt(1 + .00014 * (harmonic ** 2 - 1));
+      if (freq * ratio >= ctx.sampleRate * .48) break;
       const osc = ctx.createOscillator();
-      osc.type = mult === 1 ? 'triangle' : 'sine';
-      osc.frequency.setValueAtTime(freq * mult, when);
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq * ratio, when);
       schedulePitchBends(osc.detune, bends, noteStartSec, when, speed);
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.0001, when);
-      g.gain.linearRampToValueAtTime(vel * amp, when + 0.007);
-      g.gain.exponentialRampToValueAtTime(0.0001, when + dur * decayScale + 0.12);
+      const peak = .22 * amplitude * vel * (index ? .16 + vel ** 1.5 : 1);
+      const decay = ring / (1 + .46 * index ** 1.6);
+      g.gain.linearRampToValueAtTime(peak, when + attack);
+      const tail = Math.max(.0001, peak * Math.exp(-(gate - attack) / decay));
+      g.gain.exponentialRampToValueAtTime(tail, when + gate);
+      g.gain.exponentialRampToValueAtTime(.0001, when + gate + release);
       osc.connect(g);
       g.connect(dest);
       osc.start(when);
-      osc.stop(when + dur * decayScale + 0.15);
+      osc.stop(when + gate + release);
     }
   }
 }

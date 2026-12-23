@@ -30,10 +30,21 @@ const tools = [
       <path d="M28 25a7 7 0 1 0 0 10m17-10a7 7 0 1 0 0 10" fill="none" stroke-width="4"/>`,
   },
   {
+    view: 'karaoke', description: 'Sing & mix',
+    art: `<circle cx="40" cy="22" r="15" fill="var(--surface)"/>
+      <path d="M25 21 6 52l6 6 29-21ZM30 12l20 20M20 38l3-4" fill="var(--surface)"/>
+      <path d="M50 43q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8Z" fill="#ffe090"/>`,
+  },
+  {
     view: 'pipeline', description: 'Signal flow',
     art: `<path d="M32 8v47M12 13v38m40-38v38"/>
       <g fill="var(--surface)"><rect x="5" y="22" width="14" height="12" rx="4"/>
       <rect x="25" y="36" width="14" height="12" rx="4"/><rect x="45" y="15" width="14" height="12" rx="4"/></g>`,
+  },
+  {
+    view: 'learn', description: 'Animated lessons',
+    art: `<path d="M5 13q14-6 27 3 13-9 27-3v40q-14-5-27 3-13-8-27-3Z" fill="var(--surface)"/>
+      <path d="M32 16v40M12 30h4l3-9 4 18 3-9h1M39 23h12m-12 8h12m-12 8h7"/>`,
   },
 ];
 

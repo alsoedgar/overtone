@@ -18,4 +18,9 @@ if(OVERTONE_BUILD_TESTS)
     add_executable(test_core tests/test_core.cpp)
     target_link_libraries(test_core PRIVATE ovt_core)
     add_test(NAME core_unit_tests COMMAND test_core)
+
+    # Exercise failover on hosts without ORT, drivers or an accelerator.
+    add_executable(test_onnx_ep tests/test_onnx_ep.cpp)
+    target_link_libraries(test_onnx_ep PRIVATE ovt_core)
+    add_test(NAME onnx_provider_regression_tests COMMAND test_onnx_ep)
 endif()

@@ -70,6 +70,29 @@ struct TempFileGuard {
 
 }  // namespace
 
+OVT_TEST(augmented_clips_preserve_mix_and_vary_active_parts) {
+  bool found_muted = false;
+  bool found_full = false;
+  for (unsigned int seed = 0; seed < 32; ++seed) {
+    const auto clip = GenerateSyntheticClip(seed, 16000, 1.0, true);
+    const auto& stems = clip.stems;
+    int active = 0;
+    for (auto* stem : {&stems.vocals, &stems.bass, &stems.drums,
+                       &stems.other}) {
+      if (stem->PeakAbs() > 0.0f) ++active;
+    }
+    found_muted |= active == 3;
+    found_full |= active == 4;
+    OVT_EXPECT_TRUE(active >= 3);
+    for (std::size_t i = 0; i < clip.mix.samples.size(); ++i) {
+      const float sum = stems.vocals.samples[i] + stems.bass.samples[i] +
+                        stems.drums.samples[i] + stems.other.samples[i];
+      OVT_EXPECT_NEAR(clip.mix.samples[i], sum, 1e-6);
+    }
+  }
+  OVT_EXPECT_TRUE(found_muted && found_full);
+}
+
 OVT_TEST(unet_shapes_and_finite_nonzero_gradients) {
   SpectralUNet model(123, 0.1f);
   Tensor input(2, 1, 16, 8);

@@ -56,6 +56,8 @@ class OnnxBasicPitchTranscriber : public overtone::core::Transcriber {
 
   std::string Name() const override { return "BasicPitchONNX"; }
   std::string ActiveProvider() const;
+  // Provider skipped or replaced on failure, or "none" when no fallback ran.
+  std::string FallbackProvider() const;
   std::vector<overtone::core::NoteEvent> Transcribe(
       const overtone::core::AudioBuffer& audio,
       const std::string& instrument = "other") const override;

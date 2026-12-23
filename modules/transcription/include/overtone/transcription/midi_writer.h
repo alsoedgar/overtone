@@ -16,6 +16,9 @@ struct MidiWriteOptions {
   uint8_t channel = 0;
   uint8_t program = 0;
   int pitch_bend_range_semitones = 2;
+  // Route tagged instruments to separate General MIDI channels. Leave off
+  // for callers supplying their own single-channel program.
+  bool use_instrument_programs = false;
 };
 
 // Renders a Standard MIDI File (Format 0, single track) into memory with a

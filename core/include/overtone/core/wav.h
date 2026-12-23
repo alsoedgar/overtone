@@ -40,6 +40,15 @@ AudioBuffer ReadWav(const std::string& path);
 // unaligned samples and mapping non-finite samples to 0.0f.
 std::vector<std::uint8_t> EncodeWavPcm16(const AudioBuffer& audio);
 
+// Exact size of EncodeWavPcm16, including its RIFF header.
+std::size_t WavPcm16Size(const AudioBuffer& audio);
+
+// Encodes only [offset, offset + length) of the full file. Offsets are in
+// bytes and may split a sample. Throws if the range is outside the file.
+std::vector<std::uint8_t> EncodeWavPcm16Range(const AudioBuffer& audio,
+                                             std::size_t offset,
+                                             std::size_t length);
+
 void WriteWavPcm16(const std::string& path, const AudioBuffer& audio);
 void WriteWavFloat32(const std::string& path, const AudioBuffer& audio);
 

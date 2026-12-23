@@ -245,7 +245,7 @@ std::vector<Segment> BuildSegments(const overtone::core::BeatGrid& grid,
       beats.push_back(t);
     }
   } else {
-    // Cover leading audio before the first detected beat when it is significant.
+    // Cover leading audio before the first detected beat when significant.
     if (beats.front() > 0.05) {
       beats.insert(beats.begin(), 0.0);
     }

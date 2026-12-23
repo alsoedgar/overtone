@@ -5,6 +5,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <map>
 #include <numeric>
 #include <sstream>
@@ -490,7 +491,9 @@ std::string RenderMusicXml(
       }
       const double beat = sec_to_beat(ch.start_sec);
       const int tick = std::max(
-          0, static_cast<int>(std::llround(beat * static_cast<double>(divisions))));
+          0,
+          static_cast<int>(
+              std::llround(beat * static_cast<double>(divisions))));
       const int m_num = tick / ticks_per_measure + 1;
       const int local = tick % ticks_per_measure;
       chords_by_measure[m_num].push_back(MeasureChord{local, &ch});

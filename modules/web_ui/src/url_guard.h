@@ -1,6 +1,7 @@
 #ifndef OVT_WEB_UI_URL_GUARD_H_
 #define OVT_WEB_UI_URL_GUARD_H_
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 
@@ -53,7 +54,7 @@ std::string PercentEncode(std::string_view raw);
 std::string SanitizeDisplayTitle(std::string_view raw_name,
                                  std::string_view fallback = "Uploaded Track");
 // Sanitizes metadata text (title, artist, album) without stripping path
-// separators like '/' or '\\', preserving names such as "AC/DC - Back in Black".
+// separators like '/' or '\\', preserving names like "AC/DC - Back in Black".
 std::string SanitizeMetadataField(std::string_view raw,
                                   std::size_t max_bytes = 160u);
 std::string SanitizeAudioExtension(std::string_view raw_name);

@@ -15,7 +15,7 @@ import math
 import pathlib
 import random
 from collections import defaultdict
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -100,10 +100,195 @@ def events_to_targets(
     return notes, onsets, contours
 
 
+def collect_audio_midi_pairs(
+    roots: Sequence[pathlib.Path],
+) -> List[Tuple[pathlib.Path, pathlib.Path]]:
+    pairs: List[Tuple[pathlib.Path, pathlib.Path]] = []
+    for root in roots:
+        if not root.is_dir():
+            raise SystemExit(f"Data root does not exist or is not a directory: {root}")
+        pairs.extend(
+            (w, w.with_suffix(".mid"))
+            for w in sorted(root.rglob("*.wav"))
+            if w.with_suffix(".mid").exists()
+        )
+    return pairs
+
+
+def track_group_key(wav_path: pathlib.Path) -> str:
+    """Group paired recordings (e.g. mic/pickup_mix) to prevent train/val leakage."""
+    stem = wav_path.stem.lower()
+    for suffix in ("_pickup_mix", "_hex_cln", "_mic", "_mix", "_hex"):
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)]
+    return stem
+
+
+def split_pairs(
+    pairs: Sequence[Tuple[pathlib.Path, pathlib.Path]],
+    val_split: float,
+    seed: int,
+) -> Tuple[List[Tuple[pathlib.Path, pathlib.Path]], List[Tuple[pathlib.Path, pathlib.Path]]]:
+    if val_split <= 0.0:
+        return list(pairs), []
+    groups: Dict[str, List[Tuple[pathlib.Path, pathlib.Path]]] = defaultdict(list)
+    for pair in pairs:
+        groups[track_group_key(pair[0])].append(pair)
+    keys = sorted(groups.keys())
+    if len(keys) < 2:
+        return list(pairs), []
+    random.Random(seed).shuffle(keys)
+    n_val = max(1, min(len(keys) - 1, int(round(len(keys) * val_split))))
+    val_keys = set(keys[:n_val])
+    train_pairs: List[Tuple[pathlib.Path, pathlib.Path]] = []
+    val_pairs: List[Tuple[pathlib.Path, pathlib.Path]] = []
+    for key in sorted(groups.keys()):
+        target = val_pairs if key in val_keys else train_pairs
+        target.extend(groups[key])
+    return train_pairs, val_pairs
+
+
+def _one_pole_eq_batch(
+    x: torch.Tensor,
+    sample_rate: int,
+    hp_hz: torch.Tensor,
+    lp_hz: torch.Tensor,
+) -> torch.Tensor:
+    """Causal 1-pole high-pass and low-pass filtering in batch via FFT."""
+    n = x.shape[-1]
+    n_fft = 1 << (n + 1024 - 1).bit_length()
+    freqs = torch.fft.rfftfreq(
+        n_fft, d=1.0 / float(sample_rate), device=x.device, dtype=torch.float32
+    )
+    omega = 2.0 * math.pi * freqs.unsqueeze(0) / float(sample_rate)
+    z_inv = torch.complex(torch.cos(omega), -torch.sin(omega))
+
+    nyq_guard = 0.45 * float(sample_rate)
+    fc_hp = hp_hz.clamp(min=20.0, max=nyq_guard * 0.5).unsqueeze(1)
+    fc_lp = torch.clamp(
+        torch.maximum(lp_hz, fc_hp.squeeze(1) + 50.0), max=nyq_guard
+    ).unsqueeze(1)
+
+    a_hp = torch.exp(-2.0 * math.pi * fc_hp / float(sample_rate))
+    h_hp = (0.5 * (1.0 + a_hp)) * (1.0 - z_inv) / (1.0 - a_hp * z_inv)
+
+    a_lp = torch.exp(-2.0 * math.pi * fc_lp / float(sample_rate))
+    h_lp = (1.0 - a_lp) / (1.0 - a_lp * z_inv)
+
+    spec = torch.fft.rfft(x.to(torch.float32), n=n_fft, dim=-1)
+    return torch.fft.irfft(spec * h_hp * h_lp, n=n_fft, dim=-1)[..., :n].to(x.dtype)
+
+
+def _soft_knee_compress_batch(
+    x: torch.Tensor,
+    sample_rate: int,
+    active_mask: torch.Tensor,
+) -> torch.Tensor:
+    if not bool(active_mask.any().item()):
+        return x
+    win = max(16, int(round(sample_rate * 0.015)))
+    padded_sq = F.pad(x.unsqueeze(1).square(), (win - 1, 0))
+    rms_env = torch.sqrt(
+        F.avg_pool1d(padded_sq, kernel_size=win, stride=1).squeeze(1) + 1e-8
+    )
+    padded_abs = F.pad(x.unsqueeze(1).abs(), (win - 1, 0))
+    peak_env = F.max_pool1d(padded_abs, kernel_size=win, stride=1).squeeze(1)
+    env = 0.7 * rms_env + 0.3 * peak_env
+
+    b = x.shape[0]
+    thresh_db = torch.empty((b, 1), device=x.device, dtype=x.dtype).uniform_(-24.0, -8.0)
+    ratio = torch.empty((b, 1), device=x.device, dtype=x.dtype).uniform_(2.0, 6.0)
+    knee_db = 6.0
+    slope = 1.0 - 1.0 / ratio
+
+    env_db = 20.0 * torch.log10(env.clamp_min(1e-5))
+    over = env_db - thresh_db
+    gr_hard = -slope * over
+    gr_knee = -slope * (over + 0.5 * knee_db).square() / (2.0 * knee_db)
+    gr_db = torch.where(
+        over > 0.5 * knee_db,
+        gr_hard,
+        torch.where(over >= -0.5 * knee_db, gr_knee, torch.zeros_like(over)),
+    )
+    comp = x * torch.pow(10.0, gr_db / 20.0)
+
+    orig_rms = torch.sqrt(x.square().mean(dim=-1, keepdim=True) + 1e-8)
+    comp_rms = torch.sqrt(comp.square().mean(dim=-1, keepdim=True) + 1e-8)
+    makeup = torch.clamp(orig_rms / comp_rms, min=1.0, max=2.5)
+    comp = torch.where(orig_rms > 1e-4, comp * makeup, comp)
+    return torch.where(active_mask.unsqueeze(1), comp, x)
+
+
+def _room_reverb_batch(
+    x: torch.Tensor,
+    sample_rate: int,
+    active_mask: torch.Tensor,
+) -> torch.Tensor:
+    if not bool(active_mask.any().item()):
+        return x
+    tap_mults = (1.0, 1.37, 1.79, 2.31)
+    tap_gains = (0.55, 0.35, 0.22, 0.14)
+    gain_sum = sum(tap_gains)
+    n = x.shape[-1]
+    out = x.clone()
+    for i in range(x.shape[0]):
+        if not bool(active_mask[i].item()):
+            continue
+        base_ms = float(torch.empty((), device=x.device).uniform_(30.0, 140.0).item())
+        wet = float(torch.empty((), device=x.device).uniform_(0.05, 0.22).item())
+        dry = x[i]
+        rev = torch.zeros_like(dry)
+        for mult, g in zip(tap_mults, tap_gains):
+            d = int(round(sample_rate * base_ms * mult / 1000.0))
+            if 0 < d < n:
+                rev[d:] += (g / gain_sum) * dry[:-d]
+        out[i] = (1.0 - wet) * dry + wet * rev
+    return out
+
+
+def apply_fx_augmentation(audio_bnc: torch.Tensor, sample_rate: int) -> torch.Tensor:
+    """Batch waveform FX chain run during training only (outside ONNX graph)."""
+    x = audio_bnc.squeeze(-1)
+    b = x.shape[0]
+    device = x.device
+    dtype = x.dtype
+
+    gain = torch.empty((b, 1), device=device, dtype=dtype).uniform_(0.65, 1.35)
+    x = x * gain
+
+    drv_mask = torch.rand(b, device=device) < 0.55
+    if bool(drv_mask.any().item()):
+        drive = torch.empty((b, 1), device=device, dtype=dtype).uniform_(1.5, 6.0)
+        peak = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
+        od = torch.tanh(drive * (x / peak)) / torch.tanh(drive) * peak
+        x = torch.where(drv_mask.unsqueeze(1), od, x)
+
+    eq_mask = torch.rand(b, device=device) < 0.65
+    if bool(eq_mask.any().item()):
+        hp_hz = torch.empty(b, device=device, dtype=dtype).uniform_(60.0, 180.0)
+        lp_hz = torch.empty(b, device=device, dtype=dtype).uniform_(2800.0, 9500.0)
+        eq_x = _one_pole_eq_batch(x, sample_rate, hp_hz, lp_hz)
+        x = torch.where(eq_mask.unsqueeze(1), eq_x, x)
+
+    comp_mask = torch.rand(b, device=device) < 0.50
+    x = _soft_knee_compress_batch(x, sample_rate, comp_mask)
+
+    rev_mask = torch.rand(b, device=device) < 0.45
+    x = _room_reverb_batch(x, sample_rate, rev_mask)
+
+    noise_mask = torch.rand(b, device=device) < 0.50
+    if bool(noise_mask.any().item()):
+        std = torch.empty((b, 1), device=device, dtype=dtype).uniform_(0.0, 0.006)
+        noise = torch.randn_like(x) * std
+        x = torch.where(noise_mask.unsqueeze(1), x + noise, x)
+
+    return x.unsqueeze(-1)
+
+
 class AudioMidiDataset(Dataset):
     def __init__(
         self,
-        root: pathlib.Path,
+        root: Optional[pathlib.Path],
         sample_rate: int,
         hop_length: int,
         midi_offset: int,
@@ -111,12 +296,14 @@ class AudioMidiDataset(Dataset):
         contour_bins: int,
         augment: bool = True,
         random_crop: bool = True,
+        pairs: Optional[Sequence[Tuple[pathlib.Path, pathlib.Path]]] = None,
     ) -> None:
-        self.pairs = [
-            (w, w.with_suffix(".mid"))
-            for w in sorted(root.rglob("*.wav"))
-            if w.with_suffix(".mid").exists()
-        ]
+        if pairs is not None:
+            self.pairs = list(pairs)
+        elif root is not None:
+            self.pairs = collect_audio_midi_pairs([root])
+        else:
+            self.pairs = []
         self.sample_rate = sample_rate
         self.hop_length = hop_length
         self.midi_offset = midi_offset
@@ -513,7 +700,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Train and export an ONNX opset-17 polyphonic transcriber."
     )
-    parser.add_argument("--data-root", type=pathlib.Path, default=None)
+    parser.add_argument(
+        "--data-root",
+        type=pathlib.Path,
+        nargs="+",
+        default=None,
+        help="One or more directories containing <track>.wav + <track>.mid pairs.",
+    )
     parser.add_argument("--out-onnx", type=pathlib.Path, required=True)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -527,6 +720,23 @@ def main() -> None:
     parser.add_argument("--note-pos-weight", type=float, default=4.0)
     parser.add_argument("--onset-pos-weight", type=float, default=10.0)
     parser.add_argument("--contour-pos-weight", type=float, default=4.0)
+    parser.add_argument(
+        "--augment-fx",
+        action="store_true",
+        help="Enable batch waveform FX augmentation (overdrive, EQ, comp, reverb, noise).",
+    )
+    parser.add_argument(
+        "--val-split",
+        type=float,
+        default=0.15,
+        help="Fraction of grouped tracks held out deterministically for validation.",
+    )
+    parser.add_argument(
+        "--num-threads",
+        type=int,
+        default=0,
+        help="PyTorch CPU intra-op thread count (0 keeps default).",
+    )
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -536,12 +746,21 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if not args.synthetic_smoke and args.data_root is None:
+    if not args.synthetic_smoke and not args.data_root:
         parser.error("--data-root is required unless --synthetic-smoke is set")
+    if args.augment_fx and args.no_augment:
+        parser.error("--augment-fx and --no-augment are mutually exclusive")
+    if not (0.0 <= args.val_split < 1.0):
+        parser.error("--val-split must be in [0.0, 1.0)")
+    if args.num_threads < 0:
+        parser.error("--num-threads must be non-negative")
     if args.num_pitches <= 0 or args.contour_bins <= 0:
         raise SystemExit("--num-pitches and --contour-bins must be positive")
     if args.n_fft <= 0 or args.n_fft % 2 != 0:
         raise SystemExit("--n-fft must be a positive even integer")
+
+    if args.num_threads > 0:
+        torch.set_num_threads(args.num_threads)
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -556,24 +775,64 @@ def main() -> None:
             num_pitches=args.num_pitches,
             contour_bins=args.contour_bins,
         )
+        val_ds: Optional[Dataset] = (
+            SyntheticAudioMidiDataset(
+                num_items=2,
+                sample_rate=args.sample_rate,
+                hop_length=args.hop_length,
+                midi_offset=args.midi_offset,
+                num_pitches=args.num_pitches,
+                contour_bins=args.contour_bins,
+            )
+            if args.val_split > 0.0
+            else None
+        )
         epochs = min(args.epochs, 2)
     else:
         assert args.data_root is not None
+        all_pairs = collect_audio_midi_pairs(args.data_root)
+        if not all_pairs:
+            roots_str = ", ".join(str(r) for r in args.data_root)
+            raise SystemExit(f"No wav+mid pairs found under {roots_str}")
+        train_pairs, val_pairs = split_pairs(all_pairs, args.val_split, args.seed)
         ds = AudioMidiDataset(
-            args.data_root,
+            None,
             args.sample_rate,
             args.hop_length,
             args.midi_offset,
             args.num_pitches,
             args.contour_bins,
-            augment=not args.no_augment,
+            augment=(not args.no_augment and not args.augment_fx),
             random_crop=True,
+            pairs=train_pairs,
         )
-        if len(ds) == 0:
-            raise SystemExit(f"No wav+mid pairs found under {args.data_root}")
+        val_ds = (
+            AudioMidiDataset(
+                None,
+                args.sample_rate,
+                args.hop_length,
+                args.midi_offset,
+                args.num_pitches,
+                args.contour_bins,
+                augment=False,
+                random_crop=False,
+                pairs=val_pairs,
+            )
+            if val_pairs
+            else None
+        )
+        print(
+            f"Loaded {len(all_pairs)} pairs from {len(args.data_root)} root(s): "
+            f"train={len(train_pairs)} val={len(val_pairs)}"
+        )
         epochs = args.epochs
 
     loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True)
+    val_loader = (
+        DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
+        if val_ds is not None and len(val_ds) > 0
+        else None
+    )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = WideRangeTranscriber(
         sample_rate=args.sample_rate,
@@ -590,11 +849,17 @@ def main() -> None:
     pw_onset = torch.tensor([args.onset_pos_weight], device=device)
     pw_contour = torch.tensor([args.contour_pos_weight], device=device)
 
+    args.out_onnx.parent.mkdir(parents=True, exist_ok=True)
+    ckpt = args.out_onnx.with_suffix(".pt")
+    best_val_loss = float("inf")
+
     for epoch in range(1, epochs + 1):
         model.train()
         total = 0.0
         for audio, notes, onsets, contours in loader:
             audio = audio.to(device)
+            if args.augment_fx:
+                audio = apply_fx_augmentation(audio, args.sample_rate)
             l_n, l_o, l_c = model.forward_logits(audio)
             loss = (
                 F.binary_cross_entropy_with_logits(
@@ -614,10 +879,57 @@ def main() -> None:
             opt.step()
             total += float(loss.item())
         sched.step()
-        print(f"epoch {epoch:03d} loss={total / max(1, len(loader)):.4f}")
+        train_loss = total / max(1, len(loader))
 
-    args.out_onnx.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), args.out_onnx.with_suffix(".pt"))
+        if val_loader is not None:
+            model.eval()
+            val_total = 0.0
+            tp = 0
+            fp = 0
+            fn = 0
+            with torch.no_grad():
+                for audio, notes, onsets, contours in val_loader:
+                    audio = audio.to(device)
+                    notes_d = notes.to(device)
+                    onsets_d = onsets.to(device)
+                    contours_d = contours.to(device)
+                    l_n, l_o, l_c = model.forward_logits(audio)
+                    v_loss = (
+                        F.binary_cross_entropy_with_logits(
+                            l_n, notes_d, pos_weight=pw_note
+                        )
+                        + 2.0
+                        * F.binary_cross_entropy_with_logits(
+                            l_o, onsets_d, pos_weight=pw_onset
+                        )
+                        + F.binary_cross_entropy_with_logits(
+                            l_c, contours_d, pos_weight=pw_contour
+                        )
+                    )
+                    val_total += float(v_loss.item())
+                    pred_n = torch.sigmoid(l_n) >= 0.5
+                    true_n = notes_d >= 0.5
+                    tp += int((pred_n & true_n).sum().item())
+                    fp += int((pred_n & ~true_n).sum().item())
+                    fn += int((~pred_n & true_n).sum().item())
+            val_loss = val_total / max(1, len(val_loader))
+            denom = 2 * tp + fp + fn
+            frame_f1 = (2.0 * tp / float(denom)) if denom > 0 else 0.0
+            marker = ""
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                torch.save(model.state_dict(), ckpt)
+                marker = " *"
+            print(
+                f"epoch {epoch:03d} loss={train_loss:.4f} "
+                f"val_loss={val_loss:.4f} val_frame_f1={frame_f1:.3f}{marker}"
+            )
+        else:
+            torch.save(model.state_dict(), ckpt)
+            print(f"epoch {epoch:03d} loss={train_loss:.4f}")
+
+    if ckpt.exists():
+        model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
     export_and_verify(
         model, args.out_onnx, args.hop_length, args.num_pitches, args.contour_bins
     )

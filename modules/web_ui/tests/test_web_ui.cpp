@@ -484,6 +484,32 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
       "\"transcriber\":\"onnx\"}");
   OVT_EXPECT_TRUE(re_onnx_tr.find("400 Bad Request") != std::string::npos);
 
+  // Piano and full-score modes pass validation cleanly.
+  const std::string re_piano = SendPost(
+      port, "/api/reanalyze",
+      "{\"instrument\":\"piano\",\"separator\":\"hpss\","
+      "\"transcriber\":\"poly\"}");
+  OVT_EXPECT_TRUE(re_piano.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(re_piano.find("\"instrument\":\"piano\"") !=
+                  std::string::npos);
+  const std::string re_full = SendPost(
+      port, "/api/reanalyze",
+      "{\"instrument\":\"full\",\"separator\":\"hpss\","
+      "\"transcriber\":\"poly\"}");
+  OVT_EXPECT_TRUE(re_full.find("200 OK") != std::string::npos);
+
+  // /api/clear resets session cleanly and requires CSRF header.
+  const std::string clear_no_csrf =
+      SendLoopbackRequest(port,
+                          "POST /api/clear HTTP/1.1\r\n"
+                          "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                          "Content-Length: 0\r\n"
+                          "Connection: close\r\n\r\n");
+  OVT_EXPECT_TRUE(clear_no_csrf.find("403 Forbidden") != std::string::npos);
+  const std::string cleared = SendPost(port, "/api/clear", "{}");
+  OVT_EXPECT_TRUE(cleared.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(cleared.find("No track loaded") != std::string::npos);
+
   const std::string nf = SendGet(port, "/../../etc/passwd");
   OVT_EXPECT_TRUE(nf.find("404 Not Found") != std::string::npos);
 

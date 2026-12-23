@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <locale>
 #include <memory>
@@ -38,6 +39,8 @@
 #include "json_parser.h"
 #include "overtone/analysis/json_writer.h"
 #include "overtone/core/audio_io.h"
+#include "overtone/core/dsp.h"
+#include "overtone/core/onnx_ep.h"
 #include "overtone/core/process.h"
 #include "overtone/core/wav.h"
 #include "overtone/separation/onnx_demucs_separator.h"
@@ -1011,6 +1014,229 @@ bool HasRecognizedAudioMagic(const fs::path& path) {
          overtone::core::AudioFormat::kUnknown;
 }
 
+bool ParseVttTimestamp(std::string_view raw, double* out_sec) {
+  std::string_view s = raw;
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
+    s.remove_suffix(1);
+  }
+  const std::size_t c1 = s.find(':');
+  if (c1 == std::string_view::npos) return false;
+  const std::size_t c2 = s.find(':', c1 + 1);
+  std::string_view hh_sv;
+  std::string_view mm_sv;
+  std::string_view ss_sv;
+  if (c2 != std::string_view::npos) {
+    if (s.find(':', c2 + 1) != std::string_view::npos) return false;
+    hh_sv = s.substr(0, c1);
+    mm_sv = s.substr(c1 + 1, c2 - c1 - 1);
+    ss_sv = s.substr(c2 + 1);
+  } else {
+    mm_sv = s.substr(0, c1);
+    ss_sv = s.substr(c1 + 1);
+  }
+
+  std::uint64_t hh = 0;
+  std::uint64_t mm = 0;
+  if (!hh_sv.empty() && !ParseUint64Strict(hh_sv, &hh)) return false;
+  if (!ParseUint64Strict(mm_sv, &mm) || mm >= 60) return false;
+
+  const std::size_t dot = ss_sv.find_first_of(".,");
+  std::string_view sec_sv =
+      (dot == std::string_view::npos) ? ss_sv : ss_sv.substr(0, dot);
+  std::string_view frac_sv =
+      (dot == std::string_view::npos) ? std::string_view()
+                                      : ss_sv.substr(dot + 1);
+  std::uint64_t sec = 0;
+  if (!ParseUint64Strict(sec_sv, &sec) || sec >= 60) return false;
+  double frac = 0.0;
+  if (!frac_sv.empty()) {
+    if (frac_sv.size() > 6) frac_sv = frac_sv.substr(0, 6);
+    std::uint64_t frac_num = 0;
+    if (!ParseUint64Strict(frac_sv, &frac_num)) return false;
+    double scale = 1.0;
+    for (std::size_t i = 0; i < frac_sv.size(); ++i) scale *= 10.0;
+    frac = static_cast<double>(frac_num) / scale;
+  }
+  *out_sec = static_cast<double>(hh) * 3600.0 +
+             static_cast<double>(mm) * 60.0 +
+             static_cast<double>(sec) + frac;
+  return std::isfinite(*out_sec);
+}
+
+void AppendUtf8Codepoint(std::uint32_t cp, std::string* out) {
+  if (cp == 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return;
+  if (cp <= 0x7Fu) {
+    out->push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FFu) {
+    out->push_back(static_cast<char>(0xC0u | (cp >> 6)));
+    out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else if (cp <= 0xFFFFu) {
+    out->push_back(static_cast<char>(0xE0u | (cp >> 12)));
+    out->push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else {
+    out->push_back(static_cast<char>(0xF0u | (cp >> 18)));
+    out->push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+    out->push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  }
+}
+
+std::string DecodeVttEntities(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    if (input[i] != '&') {
+      out.push_back(input[i]);
+      continue;
+    }
+    const std::size_t semi = input.find(';', i + 1);
+    if (semi == std::string_view::npos || semi - i > 12) {
+      out.push_back('&');
+      continue;
+    }
+    const std::string_view ent = input.substr(i + 1, semi - i - 1);
+    if (ent == "amp") {
+      out.push_back('&');
+    } else if (ent == "lt") {
+      out.push_back('<');
+    } else if (ent == "gt") {
+      out.push_back('>');
+    } else if (ent == "quot") {
+      out.push_back('"');
+    } else if (ent == "apos") {
+      out.push_back('\'');
+    } else if (ent == "nbsp") {
+      out.push_back(' ');
+    } else if (ent.size() >= 2 && ent[0] == '#') {
+      std::uint32_t cp = 0;
+      bool valid = false;
+      if (ent.size() >= 3 && (ent[1] == 'x' || ent[1] == 'X')) {
+        valid = true;
+        for (std::size_t k = 2; k < ent.size(); ++k) {
+          const int hv = HexVal(ent[k]);
+          if (hv < 0) {
+            valid = false;
+            break;
+          }
+          cp = (cp << 4) | static_cast<std::uint32_t>(hv);
+        }
+      } else {
+        std::uint64_t dec = 0;
+        if (ParseUint64Strict(ent.substr(1), &dec) && dec <= 0x10FFFFu) {
+          cp = static_cast<std::uint32_t>(dec);
+          valid = true;
+        }
+      }
+      if (valid) {
+        AppendUtf8Codepoint(cp, &out);
+      } else {
+        out.append(input.substr(i, semi - i + 1));
+      }
+    } else {
+      out.append(input.substr(i, semi - i + 1));
+    }
+    i = semi;
+  }
+  return out;
+}
+
+std::string CleanVttTextLine(std::string_view raw) {
+  std::string stripped;
+  stripped.reserve(raw.size());
+  bool in_tag = false;
+  for (char c : raw) {
+    if (c == '<') {
+      in_tag = true;
+      continue;
+    }
+    if (c == '>' && in_tag) {
+      in_tag = false;
+      continue;
+    }
+    if (!in_tag) {
+      stripped.push_back(c);
+    }
+  }
+  const std::string decoded = DecodeVttEntities(stripped);
+  std::string out;
+  out.reserve(decoded.size());
+  bool prev_space = true;
+  for (unsigned char c : decoded) {
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      if (!prev_space) {
+        out.push_back(' ');
+        prev_space = true;
+      }
+      continue;
+    }
+    if (c < 0x20u || c == 0x7Fu) continue;
+    out.push_back(static_cast<char>(c));
+    prev_space = false;
+  }
+  if (!out.empty() && out.back() == ' ') out.pop_back();
+  return out;
+}
+
+bool LooksLikeAutoGeneratedVtt(const fs::path& path,
+                               const std::string& content) {
+  const std::string fname = ToLowerAscii(path.filename().string());
+  if (fname.find("-orig.") != std::string::npos ||
+      fname.find(".auto.") != std::string::npos) {
+    return true;
+  }
+  if (content.find("<c>") != std::string::npos ||
+      content.find("<c.") != std::string::npos ||
+      content.find("align:start position:0%") != std::string::npos) {
+    return true;
+  }
+  // Inline word timestamps like <00:01.000> or <00:00:01.000>.
+  for (std::size_t pos = content.find('<'); pos != std::string::npos;
+       pos = content.find('<', pos + 1)) {
+    if (pos + 6 < content.size() &&
+        std::isdigit(static_cast<unsigned char>(content[pos + 1])) &&
+        std::isdigit(static_cast<unsigned char>(content[pos + 2])) &&
+        content[pos + 3] == ':') {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string ReadSmallFileUtf8(const fs::path& path, std::size_t max_bytes) {
+  std::error_code ec;
+  const auto sz = fs::file_size(path, ec);
+  if (ec || sz == 0 || sz > max_bytes) return {};
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  std::string out(static_cast<std::size_t>(sz), '\0');
+  in.read(out.data(), static_cast<std::streamsize>(out.size()));
+  out.resize(static_cast<std::size_t>(in.gcount()));
+  return out;
+}
+
+std::string BuildCaptionsJsonPayload(
+    std::uint64_t rev, const std::string& source,
+    const std::vector<overtone::analysis::LyricLine>& lines) {
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::fixed << std::setprecision(4);
+  out << "{\"ok\":true,\"source\":\""
+      << overtone::analysis::EscapeJsonString(source)
+      << "\",\"session_rev\":" << rev << ",\"lines\":[";
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    if (i > 0) out << ',';
+    out << "{\"time_sec\":" << lines[i].time_sec
+        << ",\"end_sec\":" << lines[i].end_sec << ",\"text\":\""
+        << overtone::analysis::EscapeJsonString(lines[i].text) << "\"}";
+  }
+  out << "]}";
+  return out.str();
+}
+
 }  // namespace
 
 std::string HttpRequest::Header(const std::string& lower_key) const {
@@ -1139,6 +1365,147 @@ std::string FormatSseEvent(const std::string& data,
     }
   }
   out += "\n";
+  return out;
+}
+
+std::vector<overtone::analysis::LyricLine> ParseWebVttCues(
+    const std::string& vtt_content) {
+  constexpr double kRollingMergeGapSec = 1.5;
+  constexpr std::size_t kMaxCues = 2000u;
+
+  std::string_view input(vtt_content);
+  if (input.size() >= 3 &&
+      static_cast<unsigned char>(input[0]) == 0xEF &&
+      static_cast<unsigned char>(input[1]) == 0xBB &&
+      static_cast<unsigned char>(input[2]) == 0xBF) {
+    input.remove_prefix(3);
+  }
+  const auto lines = SplitLinesAscii(input);
+  std::vector<overtone::analysis::LyricLine> out;
+  std::string last_raw_line;
+
+  std::size_t idx = 0;
+  while (idx < lines.size() && TrimAscii(lines[idx]).empty()) {
+    ++idx;
+  }
+  if (idx < lines.size() && lines[idx].rfind("WEBVTT", 0) == 0) {
+    ++idx;
+    while (idx < lines.size() && !TrimAscii(lines[idx]).empty()) {
+      ++idx;
+    }
+  }
+
+  while (idx < lines.size() && out.size() < kMaxCues) {
+    while (idx < lines.size() && TrimAscii(lines[idx]).empty()) {
+      ++idx;
+    }
+    if (idx >= lines.size()) break;
+
+    const std::string first_trimmed = TrimAscii(lines[idx]);
+    if (first_trimmed.rfind("NOTE", 0) == 0 &&
+        (first_trimmed.size() == 4 || first_trimmed[4] == ' ' ||
+         first_trimmed[4] == '\t')) {
+      ++idx;
+      while (idx < lines.size() && !TrimAscii(lines[idx]).empty()) ++idx;
+      continue;
+    }
+    if (first_trimmed == "STYLE" || first_trimmed == "REGION") {
+      ++idx;
+      while (idx < lines.size() && !TrimAscii(lines[idx]).empty()) ++idx;
+      continue;
+    }
+
+    std::size_t arrow = lines[idx].find("-->");
+    if (arrow == std::string::npos) {
+      // Optional cue identifier line before timestamp line.
+      ++idx;
+      if (idx >= lines.size()) break;
+      arrow = lines[idx].find("-->");
+      if (arrow == std::string::npos) {
+        while (idx < lines.size() && !TrimAscii(lines[idx]).empty()) ++idx;
+        continue;
+      }
+    }
+
+    const std::string_view ts_line(lines[idx]);
+    const std::string_view start_sv = ts_line.substr(0, arrow);
+    std::string_view after_arrow = ts_line.substr(arrow + 3);
+    while (!after_arrow.empty() &&
+           (after_arrow.front() == ' ' || after_arrow.front() == '\t')) {
+      after_arrow.remove_prefix(1);
+    }
+    const std::size_t settings_pos = after_arrow.find_first_of(" \t");
+    const std::string_view end_sv =
+        (settings_pos == std::string_view::npos)
+            ? after_arrow
+            : after_arrow.substr(0, settings_pos);
+
+    double start_sec = 0.0;
+    double end_sec = 0.0;
+    const bool valid_ts = ParseVttTimestamp(start_sv, &start_sec) &&
+                          ParseVttTimestamp(end_sv, &end_sec) &&
+                          end_sec > start_sec;
+    ++idx;
+
+    std::vector<std::string> cue_lines;
+    while (idx < lines.size() && !TrimAscii(lines[idx]).empty()) {
+      std::string cleaned = CleanVttTextLine(lines[idx]);
+      if (!cleaned.empty()) {
+        cue_lines.push_back(std::move(cleaned));
+      }
+      ++idx;
+    }
+    if (!valid_ts || cue_lines.empty()) continue;
+
+    // Deduplicate rolling YouTube auto-caption lines that repeat the previous
+    // cue's last visible line within a short time gap.
+    const bool close_to_prev =
+        !out.empty() && (start_sec - out.back().end_sec <= kRollingMergeGapSec);
+    std::vector<std::string> fresh_lines;
+    fresh_lines.reserve(cue_lines.size());
+    for (const auto& ln : cue_lines) {
+      if (close_to_prev &&
+          (ln == last_raw_line || ln == out.back().text)) {
+        continue;
+      }
+      if (!fresh_lines.empty() && fresh_lines.back() == ln) {
+        continue;
+      }
+      fresh_lines.push_back(ln);
+    }
+    if (fresh_lines.empty()) {
+      if (close_to_prev) {
+        out.back().end_sec = std::max(out.back().end_sec, end_sec);
+      }
+      continue;
+    }
+
+    last_raw_line = cue_lines.back();
+    std::string combined;
+    for (std::size_t i = 0; i < fresh_lines.size(); ++i) {
+      if (i > 0) combined.push_back(' ');
+      combined += fresh_lines[i];
+    }
+    if (combined.size() > 400u) combined.resize(400u);
+
+    if (close_to_prev) {
+      if (combined == out.back().text) {
+        out.back().end_sec = std::max(out.back().end_sec, end_sec);
+        continue;
+      }
+      const std::string& prev_text = out.back().text;
+      if (combined.size() > prev_text.size() + 1 &&
+          combined.compare(0, prev_text.size(), prev_text) == 0 &&
+          combined[prev_text.size()] == ' ') {
+        out.back().text = std::move(combined);
+        out.back().end_sec = std::max(out.back().end_sec, end_sec);
+        continue;
+      }
+    }
+
+    out.push_back(overtone::analysis::LyricLine{start_sec, end_sec,
+                                                std::move(combined)});
+  }
   return out;
 }
 
@@ -1522,16 +1889,27 @@ void WebServer::HandleTrackCaptions(SocketHandle client,
     SendJsonError(client, 422, "Unprocessable Entity", "Try the full mix.");
     return;
   }
-  const auto wav = overtone::core::EncodeWavPcm16(audio);
+  // Downmix and resample to 16 kHz mono to cut IPC payload ~6x for Whisper.
+  overtone::core::AudioBuffer prepared =
+      audio.channels > 1 ? audio.ToMono() : audio;
+  if (prepared.sample_rate != 16000) {
+    prepared = overtone::core::ResampleAudio(prepared, 16000);
+  }
+  const auto wav = overtone::core::EncodeWavPcm16(prepared);
   overtone::core::ProcessOptions opts;
   opts.stdin_data = wav.data();
   opts.stdin_size = wav.size();
   opts.timeout_ms = 300000;
   opts.max_stdout_bytes = kMaxJsonBodyBytes;
+  opts.max_stderr_bytes = 8192;
   const auto result = overtone::core::RunProcess(
       config_.caption_python,
       {"-I", config_.caption_script, config_.caption_model, language}, opts);
+  const std::string stderr_summary = SanitizeShortStderr(result.stderr_text);
   if (result.timed_out) {
+    std::cerr << "[overtone] captions timed out"
+              << (stderr_summary.empty() ? "" : (": " + stderr_summary))
+              << "\n";
     SendJsonError(client, 504, "Timeout", "Try a shorter recording.");
     return;
   }
@@ -1541,6 +1919,11 @@ void WebServer::HandleTrackCaptions(SocketHandle client,
   if (!result.spawned || result.exit_code != 0 ||
       result.stdout_limit_exceeded || !ParseJson(json, &draft, &error) ||
       !draft.IsArray()) {
+    std::cerr << "[overtone] captions failed (spawned="
+              << (result.spawned ? "true" : "false")
+              << ", exit=" << result.exit_code << ")"
+              << (stderr_summary.empty() ? "" : (": " + stderr_summary))
+              << "\n";
     SendJsonError(client, 422, "Unprocessable Entity",
                   result.exit_code == 2
                       ? "Use English or install a multilingual Whisper model."
@@ -1548,10 +1931,207 @@ void WebServer::HandleTrackCaptions(SocketHandle client,
                         "start-overtone --with-captions.");
     return;
   }
+  if (draft.arr_val.empty()) {
+    std::cerr << "[overtone] captions emitted 0 lines"
+              << (stderr_summary.empty() ? "" : (": " + stderr_summary))
+              << "\n";
+  }
   // Return a draft only. The normal lyrics route owns validation and saving.
   SendHttpString(
       client, 200, "OK", "application/json",
       "{\"session_rev\":" + std::to_string(rev) + ",\"lines\":" + json + "}");
+}
+
+void WebServer::HandleYouTubeCaptions(SocketHandle client,
+                                      const HttpRequest& req) {
+  std::string error;
+  if (!CheckCsrfAndHost(req, &error)) {
+    SendJsonError(client, 403, "Forbidden", error);
+    return;
+  }
+  JsonValue doc;
+  if (!req.body.empty()) {
+    if (!ParseJson(req.body, &doc, &error) || !doc.IsObject()) {
+      SendJsonError(client, 400, "Bad Request", "Invalid caption request");
+      return;
+    }
+  }
+  std::string language = doc.IsObject()
+                             ? SafeJsonString(&doc, "language", "en")
+                             : std::string("en");
+  if (language.empty()) language = "en";
+  if (language.size() != 2 ||
+      language.find_first_not_of("abcdefghijklmnopqrstuvwxyz") !=
+          std::string::npos) {
+    SendJsonError(client, 400, "Bad Request", "Invalid language code");
+    return;
+  }
+  if (!config_.allow_ytdlp) {
+    SendJsonError(client, 403, "Forbidden",
+                  "YouTube subtitles require yt-dlp (--no-ytdlp is active).",
+                  "ytdlp_disabled");
+    return;
+  }
+  if (!IsYtdlpAvailable()) {
+    SendJsonError(client, 503, "Service Unavailable",
+                  MissingYtdlpMessage(false), "ytdlp_missing");
+    return;
+  }
+  if (captions_busy_.exchange(true)) {
+    SendJsonError(client, 409, "Conflict", "Already fetching captions.");
+    return;
+  }
+  ScopedFlagReset reset{captions_busy_};
+
+  std::uint64_t rev = 0;
+  TrackMeta meta;
+  GetActiveAnalyzer(&rev, nullptr, &meta);
+  if (doc.IsObject()) {
+    const auto* expected = doc.Find("session_rev");
+    if (expected && (!expected->IsNumber() ||
+                     expected->num_val != static_cast<double>(rev))) {
+      SendJsonError(client, 409, "Conflict", "The track changed.");
+      return;
+    }
+  }
+
+  std::string raw_url =
+      doc.IsObject() ? SafeJsonString(&doc, "url") : std::string();
+  if (raw_url.empty()) raw_url = meta.source_url;
+  const ClassifiedInput info = ClassifySongInput(raw_url);
+  if (info.kind != UrlKind::kYouTubeVideo) {
+    SendJsonError(client, 400, "Bad Request",
+                  "Active track has no YouTube URL. Supply a valid YouTube "
+                  "video URL.",
+                  "youtube_url_required");
+    return;
+  }
+
+  ScopedTempDir tmp_dir;
+  tmp_dir.path =
+      fs::temp_directory_path() / ("overtone_ytsubs_" + RandomHex32());
+  std::error_code ec;
+  fs::create_directories(tmp_dir.path, ec);
+  if (ec) {
+    SendJsonError(client, 500, "Internal Server Error",
+                  "Failed to create temporary subtitle directory");
+    return;
+  }
+
+  const std::string sub_langs =
+      (language == "en") ? "en.*" : (language + ".*,en.*");
+  const std::string out_tmpl = (tmp_dir.path / "subs.%(ext)s").string();
+  std::vector<std::string> args = {
+      "--ignore-config",
+      "--skip-download",
+      "--write-subs",
+      "--write-auto-subs",
+      "--sub-langs",
+      sub_langs,
+      "--sub-format",
+      "vtt",
+      "--no-playlist",
+      "--no-exec",
+      "--no-cache-dir",
+      "--encoding",
+      "utf-8",
+      "--socket-timeout",
+      "15",
+      "--retries",
+      "1",
+      "-o",
+      out_tmpl,
+  };
+  if (ProbeYtdlpJsRuntimes()) {
+    const std::string js_rt = DetectAvailableJsRuntime();
+    if (!js_rt.empty()) {
+      args.insert(args.begin(), {"--js-runtimes", js_rt});
+    }
+  }
+  args.push_back("--");
+  args.push_back(info.canonical_url);
+  const auto full_args = PrependYtdlpArgs(args);
+
+  overtone::core::ProcessOptions popts;
+  popts.timeout_ms = 45000;
+  popts.max_stdout_bytes = 65536;
+  popts.max_stderr_bytes = 8192;
+  const auto proc =
+      overtone::core::RunProcess(config_.ytdlp_path, full_args, popts);
+  const std::string stderr_summary = SanitizeShortStderr(proc.stderr_text);
+  if (!proc.spawned) {
+    SendJsonError(client, 503, "Service Unavailable",
+                  MissingYtdlpMessage(false), "ytdlp_missing");
+    return;
+  }
+  if (proc.timed_out) {
+    std::cerr << "[overtone] youtube captions timed out"
+              << (stderr_summary.empty() ? "" : (": " + stderr_summary))
+              << "\n";
+    SendJsonError(client, 504, "Gateway Timeout",
+                  "Timed out fetching YouTube subtitles.");
+    return;
+  }
+
+  // Pick the best downloaded .vtt: prefer manual over auto-generated, exact
+  // requested language over variants, and higher cue count.
+  bool found_any = false;
+  bool best_is_manual = false;
+  bool best_is_exact_lang = false;
+  std::vector<overtone::analysis::LyricLine> best_cues;
+  const std::string exact_suffix = "." + language + ".vtt";
+  std::error_code iter_ec;
+  for (const auto& entry : fs::directory_iterator(tmp_dir.path, iter_ec)) {
+    std::error_code f_ec;
+    if (!entry.is_regular_file(f_ec) || f_ec) continue;
+    const std::string ext = ToLowerAscii(entry.path().extension().string());
+    if (ext != ".vtt") continue;
+    const std::string content =
+        ReadSmallFileUtf8(entry.path(), 4u * 1024u * 1024u);
+    if (content.empty()) continue;
+    auto cues = ParseWebVttCues(content);
+    if (cues.empty()) continue;
+
+    const bool is_manual = !LooksLikeAutoGeneratedVtt(entry.path(), content);
+    const std::string fname = ToLowerAscii(entry.path().filename().string());
+    const bool is_exact_lang =
+        fname.size() >= exact_suffix.size() &&
+        fname.compare(fname.size() - exact_suffix.size(), exact_suffix.size(),
+                      exact_suffix) == 0;
+    const bool better =
+        !found_any || (is_manual != best_is_manual ? is_manual : false) ||
+        (is_manual == best_is_manual &&
+         is_exact_lang != best_is_exact_lang && is_exact_lang) ||
+        (is_manual == best_is_manual && is_exact_lang == best_is_exact_lang &&
+         cues.size() > best_cues.size());
+    if (better) {
+      found_any = true;
+      best_is_manual = is_manual;
+      best_is_exact_lang = is_exact_lang;
+      best_cues = std::move(cues);
+    }
+  }
+  if (!found_any) {
+    if (proc.exit_code != 0) {
+      std::cerr << "[overtone] youtube captions failed (exit="
+                << proc.exit_code << ")"
+                << (stderr_summary.empty() ? "" : (": " + stderr_summary))
+                << "\n";
+      SendJsonError(client, 502, "Bad Gateway",
+                    stderr_summary.empty()
+                        ? "yt-dlp failed to fetch subtitles."
+                        : ("yt-dlp error: " + stderr_summary));
+      return;
+    }
+    SendJsonError(client, 404, "Not Found",
+                  "No YouTube subtitles found for this video.",
+                  "no_subtitles");
+    return;
+  }
+
+  const std::string payload =
+      BuildCaptionsJsonPayload(rev, "youtube_subs", best_cues);
+  SendHttpString(client, 200, "OK", "application/json; charset=utf-8", payload);
 }
 
 void WebServer::HandleWaveform(SocketHandle client) {
@@ -2208,13 +2788,23 @@ std::string WebServer::BuildStatusJson(
   const bool ytdlp_ok = IsYtdlpAvailable();
   const bool curl_ok =
       overtone::core::IsExecutableAvailable(config_.curl_path);
+  const bool onnx_compiled =
+      overtone::separation::OnnxDemucsSeparator::IsAvailable() ||
+      overtone::transcription::OnnxBasicPitchTranscriber::IsAvailable();
+  const bool onnx_sep_model_found =
+      HasExistingFile(config_.default_onnx_sep_model);
+  const bool onnx_tr_model_found =
+      HasExistingFile(config_.default_onnx_transcribe_model);
   const bool onnx_sep_ok =
       overtone::separation::OnnxDemucsSeparator::IsAvailable() &&
-      HasExistingFile(config_.default_onnx_sep_model);
+      onnx_sep_model_found;
   const bool onnx_tr_ok =
       overtone::transcription::OnnxBasicPitchTranscriber::IsAvailable() &&
-      HasExistingFile(config_.default_onnx_transcribe_model);
+      onnx_tr_model_found;
   const bool onnx_ok = onnx_sep_ok || onnx_tr_ok;
+  const std::vector<std::string> onnx_providers =
+      onnx_compiled ? overtone::core::GetOnnxAvailableProviders()
+                    : std::vector<std::string>{};
   std::string onnx_provider = "none";
   bool onnx_gpu_available = false;
   if (overtone::separation::OnnxDemucsSeparator::IsAvailable()) {
@@ -2281,6 +2871,18 @@ std::string WebServer::BuildStatusJson(
       << ",\"direct_url_allowed\":"
       << (config_.allow_direct_url ? "true" : "false")
       << ",\"onnx_available\":" << (onnx_ok ? "true" : "false")
+      << ",\"onnx_compiled\":" << (onnx_compiled ? "true" : "false")
+      << ",\"onnx_sep_model_found\":"
+      << (onnx_sep_model_found ? "true" : "false")
+      << ",\"onnx_transcribe_model_found\":"
+      << (onnx_tr_model_found ? "true" : "false")
+      << ",\"onnx_providers\":[";
+  for (std::size_t i = 0; i < onnx_providers.size(); ++i) {
+    if (i > 0) out << ',';
+    out << '"' << overtone::analysis::EscapeJsonString(onnx_providers[i])
+        << '"';
+  }
+  out << "]"
       << ",\"onnx_sep_available\":" << (onnx_sep_ok ? "true" : "false")
       << ",\"onnx_transcribe_available\":" << (onnx_tr_ok ? "true" : "false")
       << ",\"onnx_provider\":\""
@@ -2319,6 +2921,10 @@ std::string WebServer::BuildStatusJson(
       << overtone::analysis::EscapeJsonString(analyzer.separator_name())
       << "\",\"transcriber_name\":\""
       << overtone::analysis::EscapeJsonString(analyzer.transcriber_name())
+      << "\",\"provider\":\""
+      << overtone::analysis::EscapeJsonString(analyzer.active_onnx_provider())
+      << "\",\"gpu_device_name\":\""
+      << overtone::analysis::EscapeJsonString(gpu_name)
       << "\",\"note_count\":" << analyzer.target_notes().size()
       << ",\"active_stems_count\":" << detected_stems.size() << "}}";
   return out.str();
@@ -3669,6 +4275,8 @@ void WebServer::HandleClient(ClientEntry* entry) {
     HandleSpotifyReference(client, req);
   } else if (req.method == "POST" && req.path == "/api/captions") {
     HandleTrackCaptions(client, req);
+  } else if (req.method == "POST" && req.path == "/api/captions/youtube") {
+    HandleYouTubeCaptions(client, req);
   } else if (req.method == "GET" && req.path == "/api/lyrics") {
     HandleLyricsGet(client);
   } else if (req.method == "POST" && req.path == "/api/lyrics") {

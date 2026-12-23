@@ -1,9 +1,11 @@
 """Caption timing tests that don't require a model or audio dependencies."""
 
+import io
+from contextlib import redirect_stderr
 from types import SimpleNamespace
 import unittest
 
-from ml.caption_audio import caption_lines
+from ml.caption_audio import caption_lines, transcribe_audio
 
 
 def word(text, start, end):
@@ -40,6 +42,53 @@ class CaptionTimingTest(unittest.TestCase):
         cues = lines(word("A" * 55, 0, 0.5), word(" more", 0.6, 0.9),
                      word(" lyrics", 1, 5.7))
         self.assertEqual([cue["time_sec"] for cue in cues], [0, 0.6, 1])
+
+    def test_transcribe_audio_primary_pass_disables_vad(self):
+        calls = []
+
+        class FakeModel:
+            def transcribe(self, audio, **kwargs):
+                calls.append((audio.read(), kwargs))
+                return [SimpleNamespace(words=[word(" La", 0.1, 0.5)])], None
+
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            cues = transcribe_audio(FakeModel(), io.BytesIO(b"wav"), "en")
+
+        self.assertEqual(len(calls), 1)
+        payload, kwargs = calls[0]
+        self.assertEqual(payload, b"wav")
+        self.assertFalse(kwargs["vad_filter"])
+        self.assertTrue(kwargs["word_timestamps"])
+        self.assertEqual(kwargs["beam_size"], 5)
+        self.assertFalse(kwargs["condition_on_previous_text"])
+        self.assertEqual(kwargs["no_speech_threshold"], 0.9)
+        self.assertEqual(kwargs["log_prob_threshold"], -1.5)
+        self.assertEqual(cues, [{"time_sec": 0.1, "end_sec": 0.5, "text": "La"}])
+        self.assertIn("pass=primary cues=1", err_buf.getvalue())
+
+    def test_transcribe_audio_retries_permissively_when_empty(self):
+        calls = []
+
+        class FakeModel:
+            def transcribe(self, audio, **kwargs):
+                calls.append((audio.read(), kwargs))
+                if len(calls) == 1:
+                    return [], None
+                return [SimpleNamespace(words=[word(" Oh", 1.0, 1.5)])], None
+
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            cues = transcribe_audio(FakeModel(), io.BytesIO(b"wav"), "en")
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], b"wav")
+        self.assertEqual(calls[1][0], b"wav")
+        self.assertFalse(calls[1][1]["vad_filter"])
+        self.assertIsNone(calls[1][1]["no_speech_threshold"])
+        self.assertIsNone(calls[1][1]["log_prob_threshold"])
+        self.assertEqual(cues, [{"time_sec": 1.0, "end_sec": 1.5, "text": "Oh"}])
+        self.assertIn("pass=fallback cues=1", err_buf.getvalue())
 
 
 if __name__ == "__main__":

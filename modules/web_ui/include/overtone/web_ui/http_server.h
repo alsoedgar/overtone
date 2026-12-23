@@ -77,6 +77,8 @@ ByteRange ParseHttpByteRange(const std::string& range_header,
                              std::uint64_t total_len);
 std::string FormatSseEvent(const std::string& data,
                            const std::string& event_name = {});
+std::vector<overtone::analysis::LyricLine> ParseWebVttCues(
+    const std::string& vtt_content);
 
 class WebServer {
  public:
@@ -124,6 +126,7 @@ class WebServer {
   void EndProgress();
   std::string BuildProgressJson();
   void HandleTrackCaptions(SocketHandle client, const HttpRequest& req);
+  void HandleYouTubeCaptions(SocketHandle client, const HttpRequest& req);
   void HandleSpotifyReference(SocketHandle client, const HttpRequest& req);
   void HandleWaveform(SocketHandle client);
   void HandleLyricsGet(SocketHandle client);

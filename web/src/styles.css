@@ -23,7 +23,10 @@
   --ink-muted: #5b5244;
   --ink-oob: #9e2a2b;
   --stem-vocals: #e5a93c;
+  --stem-guitar: #e08d4f;
+  --stem-piano: #82b6e6;
   --stem-bass: #c9814c;
+  --stem-ukulele: #9d8ae0;
   --stem-drums: #d65e53;
   --stem-other: #4cc38a;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -824,6 +827,234 @@ button.is-recording .rec-dot {
   gap: 8px;
 }
 
+/* Song library strip */
+
+.track-library {
+  padding: 8px 20px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #17171a;
+  border-bottom: 1px solid var(--hairline);
+  min-width: 0;
+}
+
+.track-library-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  flex: 0 0 auto;
+}
+
+.track-library-list {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.track-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 36px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  flex: 0 0 auto;
+  max-width: 248px;
+  overflow: hidden;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.track-chip:hover {
+  background: var(--raised);
+  border-color: #4f4f58;
+}
+
+.track-chip.is-active {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+}
+
+.track-chip-main {
+  height: 100%;
+  padding: 0 8px 0 6px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 214px;
+}
+
+.track-chip-main:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+}
+
+.track-chip-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 3px;
+  object-fit: cover;
+  flex: 0 0 auto;
+  background: var(--raised);
+  border: 1px solid var(--hairline);
+}
+
+.track-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex: 0 0 auto;
+  margin-left: 4px;
+}
+
+.track-chip.is-active .track-chip-dot {
+  background: var(--accent);
+}
+
+.track-chip-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.track-chip.is-active .track-chip-title {
+  color: var(--paper);
+}
+
+.track-chip-dur {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex: 0 0 auto;
+}
+
+.track-chip.is-active .track-chip-dur {
+  color: #d9b672;
+}
+
+.track-chip-del {
+  width: 26px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--hairline);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.track-chip-del:hover:not(:disabled) {
+  background: rgba(229, 83, 75, 0.16);
+  color: var(--err-soft);
+  border-color: var(--hairline);
+}
+
+/* Now playing metadata card */
+
+.now-playing-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--hairline);
+  background: linear-gradient(90deg, rgba(229, 169, 60, 0.06) 0%, var(--surface) 45%);
+}
+
+.np-art {
+  width: 60px;
+  height: 60px;
+  border-radius: var(--radius-md);
+  object-fit: cover;
+  border: 1px solid var(--hairline-strong);
+  background: var(--raised);
+  flex: 0 0 auto;
+}
+
+.np-body {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.np-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.np-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--paper);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.np-provider {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(229, 169, 60, 0.4);
+  background: var(--accent-tint);
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.np-sub-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.np-artist {
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.np-stat {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.np-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
 /* Main workspace */
 
 .workspace {
@@ -838,6 +1069,7 @@ button.is-recording .rec-dot {
 }
 
 .workspace.is-dragover .transport,
+.workspace.is-dragover .now-playing-card,
 .workspace.is-dragover .panel,
 .workspace.is-dragover .score-desk {
   opacity: 0.45;
@@ -1054,6 +1286,150 @@ button.is-recording .rec-dot {
   background: var(--accent);
   border: 1px solid #1a1816;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+/* Synced lyrics bar inside transport */
+
+.synced-lyric-bar {
+  width: 100%;
+  height: auto;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(229, 169, 60, 0.35);
+  background: linear-gradient(90deg, rgba(229, 169, 60, 0.1) 0%, var(--bg) 55%);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 6px 14px;
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.synced-lyric-bar:hover:not(:disabled) {
+  background: linear-gradient(90deg, rgba(229, 169, 60, 0.15) 0%, var(--raised) 65%);
+  border-color: var(--accent);
+}
+
+.synced-lyric-badge {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.synced-lyric-current {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--paper);
+  line-height: 1.35;
+  min-width: 0;
+}
+
+.synced-lyric-current.is-intro {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.synced-lyric-next {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+  line-height: 1.35;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.synced-lyric-next::before {
+  content: 'Next: ';
+  color: #6f6f7b;
+}
+
+.synced-lyric-next:empty {
+  display: none;
+}
+
+/* Live Falling-Tile Piano & Fretboard visualizer */
+
+.piano-roll-panel {
+  gap: 12px;
+}
+
+.piano-roll-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.piano-roll-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  min-width: 0;
+}
+
+.piano-roll-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--text);
+}
+
+.piano-roll-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.legend-vocals { background: var(--stem-vocals); }
+.legend-guitar { background: var(--stem-guitar); }
+.legend-piano { background: var(--stem-piano); }
+.legend-bass { background: var(--stem-bass); }
+.legend-ukulele { background: var(--stem-ukulele); }
+.legend-other { background: var(--stem-other); }
+
+.piano-roll-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.piano-roll-frame {
+  position: relative;
+  width: 100%;
+  height: 300px;
+  border-radius: var(--radius-md);
+  background: #101012;
+  border: 1px solid var(--hairline-strong);
+  overflow: hidden;
+}
+
+#pianoRollCanvas {
+  display: block;
+  width: 100%;
+  height: 300px;
+  cursor: pointer;
 }
 
 /* Analysis grid */
@@ -2020,10 +2396,15 @@ kbd {
 @media (max-width: 720px) {
   .topbar,
   .toolbar,
+  .track-library,
   .workspace,
   .footer {
     padding-left: 16px;
     padding-right: 16px;
+  }
+
+  .np-actions {
+    margin-left: 0;
   }
 
   .scrubber-row {

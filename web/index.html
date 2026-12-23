@@ -162,8 +162,15 @@
       </div>
     </section>
 
+    <section id="trackLibrary" class="track-library hidden" aria-label="Analyzed songs library">
+      <span class="track-library-label">Library</span>
+      <div id="trackLibraryList" class="track-library-list" role="list"></div>
+    </section>
+
     <main id="dropHost" class="workspace">
       <audio id="audioEl" preload="metadata" class="hidden"></audio>
+
+      <section id="nowPlayingCard" class="now-playing-card hidden" aria-label="Now playing track details"></section>
 
       <section class="transport" aria-label="Playback transport">
         <div class="transport-controls">
@@ -227,6 +234,12 @@
             <div class="db-bar" aria-hidden="true"><div id="lvlBar" class="db-bar-fill"></div></div>
           </div>
         </div>
+
+        <button id="syncedLyricBar" type="button" class="synced-lyric-bar hidden" title="Jump to lyrics panel" aria-label="Active lyric line — click to jump to lyrics panel">
+          <span class="synced-lyric-badge mono">Lyrics</span>
+          <span id="syncedLyricCurrent" class="synced-lyric-current"></span>
+          <span id="syncedLyricNext" class="synced-lyric-next"></span>
+        </button>
       </section>
 
       <div class="analysis-grid">
@@ -314,6 +327,50 @@
 
         <div id="liveTranscriptStrip" class="live-transcript-strip mono" role="log" aria-live="polite" aria-label="Detected live notes">
           <span id="liveStripEmpty" class="live-strip-empty">Detected notes appear here in real time (latest 40)</span>
+        </div>
+      </section>
+
+      <section id="pianoRollPanel" class="panel piano-roll-panel" aria-label="Live falling-tile visualizer">
+        <div class="piano-roll-head">
+          <div class="piano-roll-title-wrap">
+            <h2>Live Keys &amp; Fretboard</h2>
+            <div class="piano-roll-legend" aria-label="Instrument color legend">
+              <span class="legend-item"><i class="swatch legend-vocals" aria-hidden="true"></i>Vocals</span>
+              <span class="legend-item"><i class="swatch legend-guitar" aria-hidden="true"></i>Guitar</span>
+              <span class="legend-item"><i class="swatch legend-piano" aria-hidden="true"></i>Piano</span>
+              <span class="legend-item"><i class="swatch legend-bass" aria-hidden="true"></i>Bass</span>
+              <span class="legend-item"><i class="swatch legend-ukulele" aria-hidden="true"></i>Ukulele</span>
+              <span class="legend-item"><i class="swatch legend-other" aria-hidden="true"></i>Other</span>
+            </div>
+          </div>
+
+          <div class="piano-roll-controls">
+            <div class="segmented" id="rollModeSwitcher" role="group" aria-label="Visualizer instrument mode">
+              <button data-rollmode="all" class="is-active" type="button">All</button>
+              <button data-rollmode="piano" type="button">Piano</button>
+              <button data-rollmode="guitar" type="button">Guitar</button>
+              <button data-rollmode="dropd" type="button">Drop D</button>
+              <button data-rollmode="bass" type="button">Bass</button>
+              <button data-rollmode="ukulele" type="button">Ukulele</button>
+              <button data-rollmode="vocals" type="button">Vocals</button>
+            </div>
+
+            <label class="inline-label" for="selRollLookahead">
+              <span class="sr-only">Look-ahead window</span>
+              <select id="selRollLookahead" name="rollLookahead" class="mono" title="Falling tile look-ahead window">
+                <option value="2">2s</option>
+                <option value="3" selected>3s</option>
+                <option value="4">4s</option>
+                <option value="5">5s</option>
+              </select>
+            </label>
+
+            <a class="btn-link" href="/api/score.mid" download="overtone_score.mid">Download MIDI</a>
+          </div>
+        </div>
+
+        <div class="piano-roll-frame">
+          <canvas id="pianoRollCanvas" height="300" aria-label="Interactive falling-tile piano and fretboard visualizer"></canvas>
         </div>
       </section>
 

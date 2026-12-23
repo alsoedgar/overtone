@@ -22,6 +22,7 @@ import {
   formatPositionShort,
   type LivePitchInfo,
 } from './livePitch';
+import { FallingTileVisualizer, type RollMode } from './pianoRoll';
 import {
   renderVexScore,
   resolveNoteBends,
@@ -44,6 +45,8 @@ import type {
   ScoreViewMode,
   ServerStatus,
   TabNote,
+  TrackSummary,
+  TracksResponse,
   VocalPhrase,
 } from './types';
 
@@ -55,6 +58,14 @@ const STEM_COLORS: Record<string, string> = {
   bass: '#c9814c',
   drums: '#d65e53',
   other: '#4cc38a',
+};
+const PROVIDER_LABELS: Record<string, string> = {
+  youtube: 'YouTube',
+  soundcloud: 'SoundCloud',
+  bandcamp: 'Bandcamp',
+  vimeo: 'Vimeo',
+  spotify: 'Spotify',
+  direct: 'Direct URL',
 };
 const ALLOWED_EXT_RE = /\.(wav|mp3|flac|ogg|opus|m4a|webm)$/i;
 
@@ -148,6 +159,18 @@ const state = {
   lyricsSaveTimer: 0,
   lyricsDirtySave: false,
   captionClockStartMs: 0,
+  tracks: [] as TrackSummary[],
+  activeTrackId: '',
+  activeMeta: {
+    title: '',
+    artist: '',
+    thumbnailUrl: '',
+    sourceUrl: '',
+    provider: '',
+    key: '',
+  },
+  rollMode: 'all' as RollMode,
+  previewCtx: null as AudioContext | null,
 };
 
 const yinDetector = new YinPitchDetector();
@@ -171,7 +194,62 @@ const audioEl = el<HTMLAudioElement>('audioEl');
 const recPreviewAudio = el<HTMLAudioElement>('recPreviewAudio');
 const wfCanvas = el<HTMLCanvasElement>('waterfall');
 const oscCanvas = el<HTMLCanvasElement>('waveform');
+const pianoRollCanvas = el<HTMLCanvasElement>('pianoRollCanvas');
 const visualizer = new StudioVisualizer(wfCanvas, oscCanvas);
+
+function playPreviewNote(midi: number): void {
+  try {
+    const AudioCtor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtor) return;
+    if (!state.previewCtx) state.previewCtx = new AudioCtor();
+    const ctx = state.previewCtx;
+    if (ctx.state === 'suspended') void ctx.resume();
+    const now = ctx.currentTime;
+    const freq = midiToHz(midi, state.refA4);
+
+    const master = ctx.createGain();
+    master.gain.setValueAtTime(0.0001, now);
+    master.gain.linearRampToValueAtTime(0.18, now + 0.012);
+    master.gain.exponentialRampToValueAtTime(0.045, now + 0.14);
+    master.gain.exponentialRampToValueAtTime(0.0001, now + 0.58);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(Math.min(5200, freq * 6.5), now);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(480, freq * 2.1), now + 0.45);
+
+    const tri = ctx.createOscillator();
+    tri.type = 'triangle';
+    tri.frequency.setValueAtTime(freq, now);
+    const triGain = ctx.createGain();
+    triGain.gain.value = 0.65;
+
+    const sine = ctx.createOscillator();
+    sine.type = 'sine';
+    sine.frequency.setValueAtTime(freq, now);
+    const sineGain = ctx.createGain();
+    sineGain.gain.value = 0.45;
+
+    tri.connect(triGain);
+    sine.connect(sineGain);
+    triGain.connect(filter);
+    sineGain.connect(filter);
+    filter.connect(master);
+    master.connect(ctx.destination);
+
+    tri.start(now);
+    sine.start(now);
+    tri.stop(now + 0.62);
+    sine.stop(now + 0.62);
+  } catch {
+    // Ignore audio preview errors when blocked by browser policy.
+  }
+}
+
+const pianoRoll = new FallingTileVisualizer(pianoRollCanvas, {
+  onKeyClick: (midi) => playPreviewNote(midi),
+  onSeek: (sec) => seekTo(sec),
+});
 
 function makeSvgIcon(pathData: string, viewBox: string, fillMode: 'fill' | 'stroke'): SVGSVGElement {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -457,6 +535,8 @@ function updateToolStatus(st?: ServerStatus): void {
   }
 
   const provider = (st.onnx_provider ?? '').trim();
+  const gpuName = (st.gpu_device_name ?? '').trim();
+  const gpuDetail = gpuName ? ` (${gpuName})` : '';
   const isGpu =
     st.onnx_gpu_available === true ||
     (provider.length > 0 && provider.toUpperCase() !== 'CPU' && provider.toLowerCase() !== 'none');
@@ -464,24 +544,266 @@ function updateToolStatus(st?: ServerStatus): void {
     apply(
       onnxEl,
       'is-ok',
-      `GPU acceleration active via ${provider} execution provider`,
+      `GPU acceleration active via ${provider} execution provider${gpuDetail}`,
     );
     onnxLabel.textContent = `GPU: ${provider}`;
   } else if (provider.toUpperCase() === 'CPU' || st.onnx_available === true) {
-    apply(
-      onnxEl,
-      'is-warn',
-      'ONNX Runtime running on CPU (no GPU execution provider active)',
-    );
+    const cpuTip = gpuName
+      ? `ONNX Runtime running on CPU (detected ${gpuName})`
+      : 'ONNX Runtime running on CPU (no GPU execution provider active)';
+    apply(onnxEl, 'is-warn', cpuTip);
     onnxLabel.textContent = 'ONNX: CPU';
   } else {
-    apply(
-      onnxEl,
-      'is-off',
-      'ONNX Runtime unavailable; built-in DSP pipelines are active',
-    );
+    const offTip = gpuName
+      ? `ONNX Runtime unavailable (detected ${gpuName}); built-in DSP pipelines are active`
+      : 'ONNX Runtime unavailable; built-in DSP pipelines are active';
+    apply(onnxEl, 'is-off', offTip);
     onnxLabel.textContent = 'ONNX: off';
   }
+}
+
+function formatProviderBadge(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  if (!key) return '';
+  return PROVIDER_LABELS[key] ?? raw.trim();
+}
+
+function renderTrackLibrary(): void {
+  const section = el('trackLibrary');
+  const list = el('trackLibraryList');
+  clearEl(list);
+
+  const realTracks = state.tracks.filter(
+    (t) => t && t.id && !(t.title === 'No track loaded' && !(t.duration_sec > 0)),
+  );
+  if (!realTracks.length) {
+    section.classList.add('hidden');
+    return;
+  }
+
+  for (const t of realTracks) {
+    const chip = document.createElement('div');
+    chip.className = t.id === state.activeTrackId ? 'track-chip is-active' : 'track-chip';
+    chip.setAttribute('role', 'listitem');
+
+    const mainBtn = document.createElement('button');
+    mainBtn.type = 'button';
+    mainBtn.className = 'track-chip-main';
+    mainBtn.setAttribute('aria-pressed', t.id === state.activeTrackId ? 'true' : 'false');
+    const tipParts = [t.title];
+    if (t.artist?.trim()) tipParts.push(t.artist.trim());
+    if (t.duration_sec > 0) tipParts.push(formatTime(t.duration_sec));
+    mainBtn.title = `Switch to ${tipParts.join(' · ')}`;
+
+    const thumbUrl = safeExternalHref(t.thumbnail_url);
+    if (thumbUrl) {
+      const img = document.createElement('img');
+      img.className = 'track-chip-thumb';
+      img.src = thumbUrl;
+      img.width = 24;
+      img.height = 24;
+      img.alt = '';
+      img.loading = 'lazy';
+      img.addEventListener('error', () => {
+        img.remove();
+        const dot = document.createElement('span');
+        dot.className = 'track-chip-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        mainBtn.prepend(dot);
+      });
+      mainBtn.appendChild(img);
+    } else {
+      const dot = document.createElement('span');
+      dot.className = 'track-chip-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      mainBtn.appendChild(dot);
+    }
+
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'track-chip-title';
+    titleSpan.textContent = t.title || 'Untitled Track';
+
+    const durSpan = document.createElement('span');
+    durSpan.className = 'track-chip-dur mono';
+    durSpan.textContent = formatTime(t.duration_sec || 0);
+
+    mainBtn.append(titleSpan, durSpan);
+    mainBtn.addEventListener('click', () => {
+      if (t.id !== state.activeTrackId) void selectTrack(t.id);
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'track-chip-del';
+    delBtn.textContent = '×';
+    delBtn.title = `Delete ${t.title || 'track'} from library`;
+    delBtn.setAttribute('aria-label', `Delete ${t.title || 'track'}`);
+    delBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      void deleteTrack(t.id, t.title);
+    });
+
+    chip.append(mainBtn, delBtn);
+    list.appendChild(chip);
+  }
+
+  section.classList.remove('hidden');
+}
+
+function renderNowPlayingCard(): void {
+  const card = el('nowPlayingCard');
+  clearEl(card);
+
+  const meta = state.activeMeta;
+  const thumbUrl = safeExternalHref(meta.thumbnailUrl);
+  const sourceHref = safeExternalHref(meta.sourceUrl);
+  const artist = meta.artist.trim();
+  const hasRichMeta = Boolean(thumbUrl || artist || sourceHref);
+  if (!hasRichMeta || !(state.durationSec > 0 || meta.title)) {
+    card.classList.add('hidden');
+    return;
+  }
+
+  if (thumbUrl) {
+    const img = document.createElement('img');
+    img.className = 'np-art';
+    img.src = thumbUrl;
+    img.width = 60;
+    img.height = 60;
+    img.alt = meta.title ? `Cover art for ${meta.title}` : 'Track cover art';
+    img.loading = 'lazy';
+    img.addEventListener('error', () => {
+      img.remove();
+    });
+    card.appendChild(img);
+  }
+
+  const body = document.createElement('div');
+  body.className = 'np-body';
+
+  const titleRow = document.createElement('div');
+  titleRow.className = 'np-title-row';
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'np-title';
+  titleEl.textContent = meta.title || el('trackTitle').textContent || 'Loaded Track';
+  titleRow.appendChild(titleEl);
+
+  const providerLabel = formatProviderBadge(meta.provider);
+  if (providerLabel) {
+    const badge = document.createElement('span');
+    badge.className = 'np-provider mono';
+    badge.textContent = providerLabel;
+    titleRow.appendChild(badge);
+  }
+
+  const subRow = document.createElement('div');
+  subRow.className = 'np-sub-row';
+
+  if (artist) {
+    const artistEl = document.createElement('span');
+    artistEl.className = 'np-artist';
+    artistEl.textContent = artist;
+    subRow.appendChild(artistEl);
+  }
+
+  const stats: string[] = [];
+  if (state.durationSec > 0) stats.push(formatTime(state.durationSec));
+  if (state.bpm > 0) stats.push(`${state.bpm.toFixed(1)} BPM`);
+  const keyText = meta.key.trim() || state.score?.key?.name?.trim() || '';
+  if (keyText && keyText !== '--') stats.push(`Key ${keyText}`);
+
+  if (stats.length) {
+    const statEl = document.createElement('span');
+    statEl.className = 'np-stat mono';
+    statEl.textContent = stats.join(' · ');
+    subRow.appendChild(statEl);
+  }
+
+  body.append(titleRow, subRow);
+  card.appendChild(body);
+
+  if (sourceHref) {
+    const actions = document.createElement('div');
+    actions.className = 'np-actions';
+    const link = document.createElement('a');
+    link.className = 'btn-link';
+    link.href = sourceHref;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = 'Open Source';
+    actions.appendChild(link);
+    card.appendChild(actions);
+  }
+
+  card.classList.remove('hidden');
+}
+
+async function fetchTracks(): Promise<void> {
+  const res = await apiFetch<TracksResponse>('/api/tracks');
+  if (!res.ok || !res.data) return;
+  state.tracks = Array.isArray(res.data.tracks) ? res.data.tracks : [];
+  if (typeof res.data.active_id === 'string') {
+    state.activeTrackId = res.data.active_id;
+  }
+  const active = state.tracks.find((t) => t.id === state.activeTrackId);
+  if (active) {
+    if (!state.activeMeta.artist && active.artist) state.activeMeta.artist = active.artist;
+    if (!state.activeMeta.thumbnailUrl && active.thumbnail_url) {
+      state.activeMeta.thumbnailUrl = active.thumbnail_url;
+    }
+    if (!state.activeMeta.sourceUrl && active.source_url) {
+      state.activeMeta.sourceUrl = active.source_url;
+    }
+    if (!state.activeMeta.provider && active.provider) state.activeMeta.provider = active.provider;
+    if (!state.activeMeta.key && active.key) state.activeMeta.key = active.key;
+    renderNowPlayingCard();
+  }
+  renderTrackLibrary();
+}
+
+async function selectTrack(id: string): Promise<void> {
+  if (!id) return;
+  stopLive();
+  stopLiveCaptions();
+  stopEdited();
+  audioEl.pause();
+  const res = await apiFetch<ServerStatus>('/api/tracks/select', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  });
+  if (!res.ok || !res.data) {
+    setNotice(res.error || 'Could not switch track.', 'warn');
+    return;
+  }
+  clearSourceCard();
+  await applyStatus(res.data);
+  await fetchTracks();
+  setNotice(`Switched to ${res.data.track_title || 'track'}.`, 'ok');
+}
+
+async function deleteTrack(id: string, title?: string): Promise<void> {
+  if (!id) return;
+  const wasActive = id === state.activeTrackId;
+  if (wasActive) {
+    stopLive();
+    stopLiveCaptions();
+    stopEdited();
+    audioEl.pause();
+  }
+  const res = await apiFetch<ServerStatus>('/api/tracks/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  });
+  if (!res.ok || !res.data) {
+    setNotice(res.error || 'Could not delete track.', 'warn');
+    return;
+  }
+  await applyStatus(res.data);
+  await fetchTracks();
+  setNotice(`Removed ${title || 'track'} from library.`, 'info');
 }
 
 function renderProgressUi(
@@ -590,6 +912,7 @@ function renderLyricsList(): void {
   state.activeLyricIdx = -1;
 
   if (!state.lyricLines.length) {
+    updateSyncedLyricBar(-1);
     const empty = document.createElement('p');
     empty.className = 'lyrics-empty';
     if (state.vocalPhrases.length > 0) {
@@ -640,8 +963,34 @@ function renderLyricsList(): void {
   updateActiveLyric(audioEl.currentTime || 0);
 }
 
+function updateSyncedLyricBar(found: number): void {
+  const bar = el('syncedLyricBar');
+  const curEl = el('syncedLyricCurrent');
+  const nextEl = el('syncedLyricNext');
+  if (!state.lyricLines.length) {
+    bar.classList.add('hidden');
+    curEl.textContent = '';
+    nextEl.textContent = '';
+    return;
+  }
+  bar.classList.remove('hidden');
+  if (found >= 0 && state.lyricLines[found]) {
+    curEl.textContent = state.lyricLines[found].text;
+    curEl.classList.remove('is-intro');
+    nextEl.textContent = state.lyricLines[found + 1]?.text ?? '';
+  } else {
+    curEl.textContent = '♪';
+    curEl.classList.add('is-intro');
+    nextEl.textContent = state.lyricLines[0]?.text ?? '';
+  }
+}
+
 function updateActiveLyric(sec: number): void {
-  if (!state.lyricRowEls.length || !state.lyricLines.length) return;
+  if (!state.lyricLines.length) {
+    state.activeLyricIdx = -1;
+    updateSyncedLyricBar(-1);
+    return;
+  }
   let found = -1;
   for (let i = 0; i < state.lyricLines.length; i++) {
     const cur = state.lyricLines[i];
@@ -661,6 +1010,7 @@ function updateActiveLyric(sec: number): void {
     state.lyricRowEls[state.activeLyricIdx].classList.remove('is-active');
   }
   state.activeLyricIdx = found;
+  updateSyncedLyricBar(found);
   if (found >= 0 && state.lyricRowEls[found]) {
     const activeRow = state.lyricRowEls[found];
     activeRow.classList.add('is-active');
@@ -985,6 +1335,11 @@ function setupResizeObservers(): void {
   canvasObs.observe(wfCanvas);
   canvasObs.observe(oscCanvas);
 
+  const rollObs = new ResizeObserver(() => {
+    pianoRoll.resize();
+  });
+  rollObs.observe(pianoRollCanvas);
+
   const stemsObs = new ResizeObserver(() => {
     cacheMeterWidths();
   });
@@ -1034,6 +1389,10 @@ function applySnapshot(s: AnalysisSnapshot): void {
     el('bpm').textContent = s.tempo_bpm.toFixed(1);
   }
   el('keyName').textContent = s.key?.name ?? '--';
+  if (s.key?.name && s.key.name !== state.activeMeta.key) {
+    state.activeMeta.key = s.key.name;
+    renderNowPlayingCard();
+  }
   el('chordName').textContent = s.chord?.symbol ?? 'N/C';
   if (s.reference_a4_hz && s.reference_a4_hz > 0) {
     state.refA4 = s.reference_a4_hz;
@@ -1262,6 +1621,8 @@ function renderScore(): void {
 }
 
 function updatePlayhead(sec: number): void {
+  const isPlaying = !audioEl.paused || synthEngine.isPlaying || state.editedPlaying;
+  pianoRoll.setTime(sec, isPlaying);
   updateActiveChord(sec);
   updateActiveLyric(sec);
   if (!state.score || state.scoreView === 'hidden') return;
@@ -1412,6 +1773,11 @@ async function fetchScore(): Promise<void> {
     return;
   }
   state.score = res.data;
+  pianoRoll.setScore(state.score);
+  if (res.data.key?.name) {
+    state.activeMeta.key = res.data.key.name;
+    renderNowPlayingCard();
+  }
   state.selIdx = -1;
   state.undoStack = [];
   state.redoStack = [];
@@ -1442,8 +1808,18 @@ async function fetchScore(): Promise<void> {
 async function applyStatus(st: ServerStatus): Promise<void> {
   const changed = st.session_rev !== state.sessionRev;
   state.sessionRev = st.session_rev;
+  state.activeTrackId = st.active_track_id ?? state.activeTrackId;
   state.durationSec = st.duration_sec;
   state.bpm = st.bpm;
+  state.activeMeta = {
+    title: st.track_title ?? '',
+    artist: st.artist ?? '',
+    thumbnailUrl: st.thumbnail_url ?? '',
+    sourceUrl: st.source_url ?? '',
+    provider: st.provider ?? '',
+    key: changed ? '' : state.activeMeta.key,
+  };
+  renderNowPlayingCard();
   const titleEl = el('trackTitle');
   titleEl.textContent = st.track_title;
   titleEl.title = st.track_title;
@@ -1488,6 +1864,8 @@ async function applyStatus(st: ServerStatus): Promise<void> {
       audioEl.src = `/api/audio?stem=${encodeURIComponent(state.stem)}&g=${state.sessionRev}`;
     } else {
       audioEl.removeAttribute('src');
+      state.score = null;
+      pianoRoll.setScore(null);
     }
     audioEl.load();
     await Promise.all([fetchScore(), fetchSnapshot(0), fetchLyrics()]);
@@ -1509,6 +1887,7 @@ async function saveScore(resolveTab: boolean): Promise<void> {
     return;
   }
   state.score = res.data;
+  pianoRoll.setScore(state.score);
   setDirty(false, true);
   buildChordStrip();
   updateSelectionUi();
@@ -1802,6 +2181,7 @@ function processLiveAudioFrame(
     const inst = el<HTMLSelectElement>('selInstrument').value;
     const pitch = yinDetector.detect(td, ctx.sampleRate, state.refA4, inst, state.capo);
     const changed = liveTracker.push(pitch, now);
+    pianoRoll.setLiveMidi(pitch ? pitch.midi : null);
     renderLiveReadout(pitch);
     if (changed) renderLiveTranscriptStrip();
   }
@@ -1879,6 +2259,7 @@ function stopLive(): void {
   tabBtn.classList.remove('is-active');
 
   if (liveTracker.endActiveNote()) renderLiveTranscriptStrip();
+  pianoRoll.setLiveMidi(null);
   renderLiveReadout(null);
   state.lastModeBadgeKey = '';
   updateMonitorUi();
@@ -2046,6 +2427,7 @@ async function uploadBlob(blob: Blob, filename: string): Promise<void> {
     liveTracker.reset();
     renderLiveTranscriptStrip();
     await applyStatus(res.data);
+    await fetchTracks();
     setNotice(`Loaded ${filename}. Previous sample replaced.`, 'ok');
   } catch (err) {
     setNotice(`Upload failed: ${(err as Error).message}`, 'err');
@@ -2168,6 +2550,7 @@ async function stopRecording(opts: { keepBuffer: boolean; reason?: string }): Pr
 
   if (!state.liveCtx) {
     if (liveTracker.endActiveNote()) renderLiveTranscriptStrip();
+    pianoRoll.setLiveMidi(null);
     renderLiveReadout(null);
     updateModeBadge(null, false, false, false);
   } else if (state.liveMode) {
@@ -2387,6 +2770,7 @@ function stopEdited(): void {
   state.synthTimers = [];
   synthEngine.stop();
   state.editedPlaying = false;
+  pianoRoll.setTime(audioEl.currentTime || 0, false);
   el('edPlayEdited').textContent = 'Play Edited';
   el('edPlayEdited').classList.remove('is-active');
 }
@@ -2539,6 +2923,7 @@ function bindEvents(): void {
     btn.setAttribute('aria-pressed', state.liveTranscribeOn ? 'true' : 'false');
     if (!state.liveTranscribeOn) {
       if (liveTracker.endActiveNote()) renderLiveTranscriptStrip();
+      pianoRoll.setLiveMidi(null);
       renderLiveReadout(null);
     } else if (!state.liveCtx && !state.recActive) {
       renderLiveReadout(null);
@@ -2582,6 +2967,7 @@ function bindEvents(): void {
       if (res.ok && res.data) {
         succeeded = true;
         await applyStatus(res.data);
+        await fetchTracks();
         setNotice('Analysis updated.', 'ok');
       } else {
         setNotice(res.error || 'Re-analysis failed.', 'err');
@@ -2627,6 +3013,7 @@ function bindEvents(): void {
       if (res.ok && d && typeof d.session_rev === 'number') {
         succeeded = true;
         await applyStatus(d as ServerStatus);
+        await fetchTracks();
         setNotice(`Imported ${d.track_title ?? 'track'}.`, 'ok');
         return;
       }
@@ -2674,6 +3061,8 @@ function bindEvents(): void {
     const res = await apiFetch<ServerStatus>('/api/clear', { method: 'POST' });
     if (res.ok && res.data) {
       clearSourceCard();
+      state.score = null;
+      pianoRoll.setScore(null);
       state.lyricLines = [];
       state.vocalPhrases = [];
       updateVocalPhraseCount();
@@ -2682,6 +3071,7 @@ function bindEvents(): void {
         el<HTMLTextAreaElement>('lyricsTextarea').value = '';
       }
       await applyStatus(res.data);
+      await fetchTracks();
       setNotice('Track cleared. Load audio, record, or import a link.', 'info');
     } else {
       setNotice(res.error || 'Could not clear track on server.', 'warn');
@@ -2852,7 +3242,10 @@ function bindEvents(): void {
             updatePlayhead(sec);
             void fetchSnapshot(sec);
           },
-          onEnd: () => setPlayButtonState(false),
+          onEnd: () => {
+            setPlayButtonState(false);
+            pianoRoll.setTime(audioEl.currentTime || 0, false);
+          },
         });
         return;
       }
@@ -2876,15 +3269,40 @@ function bindEvents(): void {
       audioEl.pause();
       synthEngine.stop();
       setPlayButtonState(false);
+      pianoRoll.setTime(audioEl.currentTime || 0, false);
     }
   });
   audioEl.addEventListener('play', () => setPlayButtonState(true));
   audioEl.addEventListener('pause', () => {
-    if (!synthEngine.isPlaying) setPlayButtonState(false);
+    if (!synthEngine.isPlaying) {
+      setPlayButtonState(false);
+      pianoRoll.setTime(audioEl.currentTime || 0, false);
+    }
   });
   audioEl.addEventListener('ended', () => {
     synthEngine.stop();
     setPlayButtonState(false);
+    pianoRoll.setTime(audioEl.currentTime || 0, false);
+  });
+
+  el('syncedLyricBar').addEventListener('click', () => {
+    el('lyricsPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  document.querySelectorAll('#rollModeSwitcher button').forEach((b) => {
+    b.addEventListener('click', () => {
+      const mode = ((b as HTMLButtonElement).dataset.rollmode || 'all') as RollMode;
+      state.rollMode = mode;
+      document
+        .querySelectorAll('#rollModeSwitcher button')
+        .forEach((x) => x.classList.toggle('is-active', x === b));
+      pianoRoll.setMode(mode);
+    });
+  });
+
+  el<HTMLSelectElement>('selRollLookahead').addEventListener('change', (ev) => {
+    const sec = clamp(Number((ev.target as HTMLSelectElement).value) || 3, 1, 10);
+    pianoRoll.setLookAheadSec(sec);
   });
 
   el('btnRestart').addEventListener('click', () => {
@@ -2952,6 +3370,7 @@ function bindEvents(): void {
 
   el<HTMLSelectElement>('selCapo').addEventListener('change', (ev) => {
     state.capo = clamp(Math.round(Number((ev.target as HTMLSelectElement).value) || 0), 0, 12);
+    pianoRoll.setCapo(state.capo);
     liveTracker.recomputePositions(el<HTMLSelectElement>('selInstrument').value, state.capo);
     renderLiveTranscriptStrip();
     const cur = liveTracker.getCurrent();
@@ -3130,11 +3549,17 @@ async function boot(): Promise<void> {
   drawWaveform(undefined);
   setupResizeObservers();
   bindEvents();
+  pianoRoll.setMode(state.rollMode);
+  pianoRoll.setCapo(state.capo);
+  pianoRoll.setLookAheadSec(Number(el<HTMLSelectElement>('selRollLookahead').value) || 3);
+  pianoRoll.resize();
   startTransport();
   await document.fonts.ready;
   const res = await apiFetch<ServerStatus>('/api/status');
-  if (res.ok && res.data) await applyStatus(res.data);
-  else {
+  if (res.ok && res.data) {
+    await applyStatus(res.data);
+    await fetchTracks();
+  } else {
     updateToolStatus(undefined);
     setNotice('Could not reach local Overtone server.', 'err');
   }

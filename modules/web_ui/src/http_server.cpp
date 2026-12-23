@@ -1664,7 +1664,8 @@ bool WebServer::ValidatePipelineSelection(const std::string& instrument,
     if (!HasExistingFile(config_.default_onnx_sep_model)) {
       *out_err =
           "ONNX separator model not found; place "
-          "htdemucs_6s_fp16weights.onnx in models/onnx/ or pass --sep-model.";
+          "htdemucs_6s_conv.onnx or htdemucs_6s_fp16weights.onnx in "
+          "models/onnx/ or pass --sep-model.";
       return false;
     }
   }
@@ -2871,7 +2872,6 @@ bool WebServer::CheckCsrfAndHost(const HttpRequest& req,
   }
   const std::string origin = ToLowerAscii(req.Header("origin"));
   if (!origin.empty()) {
-    const std::string port_str = std::to_string(bound_port_);
     const bool ok = origin == ("http://127.0.0.1:" + port_str) ||
                     origin == ("http://localhost:" + port_str) ||
                     origin == ("http://" + ToLowerAscii(config_.host) + ":" +

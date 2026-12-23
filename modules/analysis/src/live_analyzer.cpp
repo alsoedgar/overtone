@@ -447,12 +447,12 @@ std::vector<float> DownsampleWaveform(const std::vector<float>& samples,
   const double step =
       static_cast<double>(samples.size()) / static_cast<double>(points);
   for (int i = 0; i < points; ++i) {
-    const std::size_t lo = static_cast<std::size_t>(
-        std::min<double>(samples.size() - 1, std::floor(i * step)));
+    const std::size_t lo = static_cast<std::size_t>(std::min<double>(
+        static_cast<double>(samples.size() - 1), std::floor(i * step)));
     const std::size_t hi = std::max(
         lo + 1,
-        static_cast<std::size_t>(
-            std::min<double>(samples.size(), std::ceil((i + 1) * step))));
+        static_cast<std::size_t>(std::min<double>(
+            static_cast<double>(samples.size()), std::ceil((i + 1) * step))));
     float best = 0.0f;
     float best_abs = -1.0f;
     for (std::size_t j = lo; j < hi; ++j) {

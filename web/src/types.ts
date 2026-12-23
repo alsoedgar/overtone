@@ -69,6 +69,17 @@ export interface ProgressSnapshot {
   seq: number;
 }
 
+export interface PipelineInfo {
+  fft_size?: number;
+  hop_size?: number;
+  sample_rate?: number;
+  separator?: string;
+  transcriber?: string;
+  provider?: string;
+  note_count?: number;
+  active_stems_count?: number;
+}
+
 export interface ScoreData {
   title: string;
   separator_name?: string;
@@ -89,6 +100,9 @@ export interface ScoreData {
   notes?: ScoreNoteEvent[];
   tab_notes: TabNote[];
   vocal_phrases?: VocalPhrase[];
+  stem_presence?: Record<string, boolean>;
+  detected_stems?: string[];
+  pipeline_info?: PipelineInfo;
 }
 
 export interface StemMetric {
@@ -96,6 +110,7 @@ export interface StemMetric {
   energy_ratio: number;
   db_fs: number;
   spectrum_db: number[];
+  detected?: boolean;
 }
 
 export interface DominantFreq {
@@ -156,6 +171,9 @@ export interface ServerStatus {
   transcriber: string;
   fallback_note?: string;
   stems?: string[];
+  detected_stems?: string[];
+  stem_presence?: Record<string, boolean>;
+  pipeline_info?: PipelineInfo;
   ffmpeg_available?: boolean;
   ytdlp_allowed?: boolean;
   ytdlp_available?: boolean;
@@ -224,6 +242,9 @@ export interface ImportUrlResponse {
   transcriber?: string;
   fallback_note?: string;
   stems?: string[];
+  detected_stems?: string[];
+  stem_presence?: Record<string, boolean>;
+  pipeline_info?: PipelineInfo;
   ffmpeg_available?: boolean;
   ytdlp_allowed?: boolean;
   ytdlp_available?: boolean;

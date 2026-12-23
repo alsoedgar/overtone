@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstddef>
 #include <cstdint>
 #include <future>
 #include <limits>
@@ -35,7 +36,8 @@ namespace overtone::analysis {
 namespace {
 
 constexpr float kDbFloor = -96.0f;
-constexpr float kMinStemRmsRatio = 0.05f;
+constexpr float kStemPresenceRmsRatio = 0.04f;
+constexpr float kStemPresenceMinDbFs = -44.0f;
 constexpr float kMinFlatnessFloor = 1e-12f;
 constexpr double kMinTranscribedNoteSec = 0.035;
 constexpr float kMinTranscribedConfidence = 0.18f;
@@ -598,12 +600,6 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     auto* onnx_sep =
         dynamic_cast<overtone::separation::OnnxDemucsSeparator*>(
             separator.get());
-    if (onnx_sep != nullptr) {
-      active_onnx_provider_ = onnx_sep->ActiveProvider();
-    } else if (overtone::separation::OnnxDemucsSeparator::IsAvailable()) {
-      active_onnx_provider_ =
-          overtone::separation::OnnxDemucsSeparator::DetectExecutionProvider();
-    }
 
     EmitProgress(on_progress, &progress_mu, 12,
                  "Separating stems (" + separator_name_ + ")...");
@@ -643,6 +639,9 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     } else {
       stems_ = separator->Separate(mix_);
     }
+    if (onnx_sep != nullptr) {
+      active_onnx_provider_ = onnx_sep->ActiveProvider();
+    }
 
     if (run_parallel) {
       if (tuning_fut.valid()) {
@@ -666,6 +665,26 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     stems_mono_.other = EnsureMono(stems_.other);
     if (!stems_.guitar.empty()) stems_mono_.guitar = EnsureMono(stems_.guitar);
     if (!stems_.piano.empty()) stems_mono_.piano = EnsureMono(stems_.piano);
+
+    const float mix_rms = mix_mono_.Rms();
+    auto is_stem_present = [mix_rms](const overtone::core::AudioBuffer& buf) {
+      if (buf.empty() || mix_rms <= 1e-6f) return false;
+      const float stem_rms = buf.Rms();
+      return stem_rms >= kStemPresenceRmsRatio * mix_rms &&
+             LinearToDbFs(stem_rms) > kStemPresenceMinDbFs;
+    };
+    stem_presence_.clear();
+    stem_presence_["vocals"] = is_stem_present(stems_mono_.vocals);
+    stem_presence_["bass"] = is_stem_present(stems_mono_.bass);
+    stem_presence_["drums"] = is_stem_present(stems_mono_.drums);
+    stem_presence_["other"] = is_stem_present(stems_mono_.other);
+    if (!stems_mono_.guitar.empty()) {
+      stem_presence_["guitar"] = is_stem_present(stems_mono_.guitar);
+    }
+    if (!stems_mono_.piano.empty()) {
+      stem_presence_["piano"] = is_stem_present(stems_mono_.piano);
+    }
+
     sorted_beats_ = SortedFiniteBeats(beat_grid_.beats_sec);
 
     EmitProgress(on_progress, &progress_mu, 68, "Detecting vocal phrases...");
@@ -677,9 +696,6 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     auto* onnx_tr =
         dynamic_cast<overtone::transcription::OnnxBasicPitchTranscriber*>(
             transcriber.get());
-    if (onnx_tr != nullptr && active_onnx_provider_.empty()) {
-      active_onnx_provider_ = onnx_tr->ActiveProvider();
-    }
 
     EmitProgress(on_progress, &progress_mu, 72,
                  "Transcribing notes (" + transcriber_name_ + ")...");
@@ -711,19 +727,15 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
       return transcriber->Transcribe(buf, inst);
     };
 
-    const float mix_rms = mix_mono_.Rms();
-    const bool other_usable =
-        stems_mono_.other.Rms() >= kMinStemRmsRatio * mix_rms;
-    const bool guitar_usable =
-        !stems_mono_.guitar.empty() &&
-        stems_mono_.guitar.Rms() >= kMinStemRmsRatio * mix_rms;
-    const bool piano_usable =
-        !stems_mono_.piano.empty() &&
-        stems_mono_.piano.Rms() >= kMinStemRmsRatio * mix_rms;
-    const bool bass_usable =
-        stems_mono_.bass.Rms() >= kMinStemRmsRatio * mix_rms;
-    const bool vocals_usable =
-        stems_mono_.vocals.Rms() >= kMinStemRmsRatio * mix_rms;
+    auto is_present = [this](const std::string& name) {
+      const auto it = stem_presence_.find(name);
+      return it != stem_presence_.end() && it->second;
+    };
+    const bool other_usable = is_present("other");
+    const bool guitar_usable = is_present("guitar");
+    const bool piano_usable = is_present("piano");
+    const bool bass_usable = is_present("bass");
+    const bool vocals_usable = is_present("vocals");
 
     auto merge_notes = [](std::vector<overtone::core::NoteEvent>* dst,
                           std::vector<overtone::core::NoteEvent> src,
@@ -832,23 +844,52 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
           run_transcribe(stems_.other, config_.instrument, 72, 90);
     }
     if (target_notes_.empty()) {
+      const bool allow_vocal_fallback =
+          vocals_usable ||
+          (config_.instrument != "full" && config_.instrument != "all");
       const auto vocal_notes =
-          run_transcribe(stems_.vocals, "vocals", 80, 86);
+          allow_vocal_fallback
+              ? run_transcribe(stems_.vocals, "vocals", 80, 86)
+              : std::vector<overtone::core::NoteEvent>{};
       if (!vocal_notes.empty()) {
         target_notes_ = vocal_notes;
         fallback_note_ = "vocals";
-      } else {
+      } else if (mix_rms > 1e-6f) {
         target_notes_ = run_transcribe(mix_, config_.instrument, 86, 90);
         fallback_note_ = "mix";
       }
+    }
+    if (onnx_tr != nullptr &&
+      (active_onnx_provider_.empty() || active_onnx_provider_ == "none")) {
+      active_onnx_provider_ = onnx_tr->ActiveProvider();
     }
 
     EmitProgress(on_progress, &progress_mu, 92,
                  "Quantizing score & solving tabs...");
     RebuildNotation(nullptr, /*resolve_tab=*/true, /*audio_fallback=*/true,
                     on_progress);
+  } else {
+    stem_presence_ = {
+        {"vocals", false},
+        {"bass", false},
+        {"drums", false},
+        {"other", false},
+    };
   }
   EmitProgress(on_progress, &progress_mu, 100, "Complete");
+}
+
+std::vector<std::string> LiveAnalyzer::detected_stems() const {
+  static constexpr std::array<const char*, 6> kOrder = {
+      "vocals", "guitar", "piano", "bass", "drums", "other"};
+  std::vector<std::string> out;
+  for (const char* name : kOrder) {
+    const auto it = stem_presence_.find(name);
+    if (it != stem_presence_.end() && it->second) {
+      out.emplace_back(name);
+    }
+  }
+  return out;
 }
 
 void LiveAnalyzer::RebuildNotation(
@@ -1116,6 +1157,14 @@ AnalysisSnapshot LiveAnalyzer::AnalyzeFrame(double cursor_sec,
     SliceWindow(*stem_list[i].second, snap.time_sec, fft_n, win_stem);
     ComputeRmsAndPeak(win_stem, &sm.rms, &sm.peak);
     sm.db_fs = LinearToDbFs(sm.rms);
+    const auto pres_it = stem_presence_.find(sm.name);
+    if (pres_it != stem_presence_.end()) {
+      sm.detected = pres_it->second;
+    } else {
+      sm.detected = (snap.rms > 1e-6f) &&
+                    (sm.rms >= kStemPresenceRmsRatio * snap.rms) &&
+                    (sm.db_fs > kStemPresenceMinDbFs);
+    }
     ComputeWindowFftMag(win_stem, window_hann_, *fft_plan_, mag_stem);
     sm.spectrum_db = ComputeLogBandSpectrumDb(
         mag_stem, snap.spectrum.sample_rate, config_.fft_size,

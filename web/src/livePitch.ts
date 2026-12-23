@@ -76,7 +76,9 @@ export function formatPositionLabel(
   instrument: string,
   capo: number,
 ): string {
-  if (instrument === 'vocals' || !INSTRUMENT_OPEN_MIDI[instrument]) return 'Vocal';
+  if (instrument === 'piano') return 'Piano';
+  if (instrument === 'vocals') return 'Vocal';
+  if (!INSTRUMENT_OPEN_MIDI[instrument]) return 'Unknown';
   if (!pos) return 'Out of range';
   if (capo > 0) {
     if (pos.belowCapo) return `Str ${pos.stringNumber} Fret ${pos.fret} (below capo)`;
@@ -86,7 +88,9 @@ export function formatPositionLabel(
 }
 
 export function formatPositionShort(pos: FretPosition | null, instrument: string): string {
-  if (instrument === 'vocals' || !INSTRUMENT_OPEN_MIDI[instrument]) return 'Vox';
+  if (instrument === 'piano') return 'Piano';
+  if (instrument === 'vocals') return 'Vox';
+  if (!INSTRUMENT_OPEN_MIDI[instrument]) return '?';
   if (!pos) return '--';
   if (pos.belowCapo) return `S${pos.stringNumber} F${pos.fret}*`;
   return `S${pos.stringNumber} F${pos.dispFret}`;

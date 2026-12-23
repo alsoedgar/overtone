@@ -1,9 +1,17 @@
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 #include "../src/json_parser.h"
 #include "../src/url_guard.h"
@@ -386,6 +394,9 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(status.find("\"supported_providers\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"active_track_id\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"gpu_device_name\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"detected_stems\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"stem_presence\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"pipeline_info\":") != std::string::npos);
 
   const std::string tracks_init = SendGet(port, "/api/tracks");
   OVT_EXPECT_TRUE(tracks_init.find("200 OK") != std::string::npos);
@@ -420,6 +431,9 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const std::string score = SendGet(port, "/api/score");
   OVT_EXPECT_TRUE(score.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(score.find("\"tab_notes\":") != std::string::npos);
+  OVT_EXPECT_TRUE(score.find("\"stem_presence\":") != std::string::npos);
+  OVT_EXPECT_TRUE(score.find("\"detected_stems\":") != std::string::npos);
+  OVT_EXPECT_TRUE(score.find("\"pipeline_info\":") != std::string::npos);
 
   const std::string xml = SendGet(port, "/api/score.musicxml");
   OVT_EXPECT_TRUE(xml.find("200 OK") != std::string::npos);

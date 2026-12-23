@@ -36,7 +36,13 @@ if(OVERTONE_ONNXRUNTIME_DLL)
             "$<TARGET_FILE_DIR:overtone>"
         COMMENT "Copying onnxruntime.dll alongside overtone")
 endif()
-
+set(OVERTONE_DIRECTML_DLL "" CACHE FILEPATH "Optional DirectML.dll for ONNX Runtime DirectML")
+if(WIN32 AND OVERTONE_DIRECTML_DLL)
+    add_custom_command(TARGET overtone POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${OVERTONE_DIRECTML_DLL}" "$<TARGET_FILE_DIR:overtone>"
+        COMMENT "Copying DirectML.dll alongside overtone")
+endif()
 if(OVERTONE_BUILD_TESTS)
     add_executable(test_pipeline tests/test_pipeline.cpp)
     target_link_libraries(test_pipeline PRIVATE

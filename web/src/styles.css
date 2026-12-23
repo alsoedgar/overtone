@@ -352,7 +352,7 @@ button:active:not(:disabled) {
 button:disabled,
 select:disabled,
 input:disabled {
-  opacity: 0.42;
+  opacity: 0.65;
   cursor: not-allowed;
 }
 
@@ -1432,6 +1432,94 @@ button.is-recording .rec-dot {
   cursor: pointer;
 }
 
+.btn-roll-play {
+  min-width: 86px;
+}
+
+.piano-roll-note {
+  margin: -4px 0 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(229, 169, 60, 0.35);
+  background: var(--accent-tint);
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+/* Under the Hood FFT & Model Pipeline visualizer */
+
+.pipeline-viz-panel {
+  gap: 10px;
+}
+
+.pipeline-viz-head {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.pipeline-viz-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.pipeline-viz-body {
+  min-width: 0;
+}
+
+.pipeline-viz-frame {
+  position: relative;
+  width: 100%;
+  height: 300px;
+  border-radius: var(--radius-md);
+  background: #101012;
+  border: 1px solid var(--hairline-strong);
+  overflow: hidden;
+}
+
+#pipelineVizCanvas {
+  display: block;
+  width: 100%;
+  height: 300px;
+}
+
+/* Undetected stem & instrument states */
+
+.stem-btn.is-not-detected {
+  opacity: 1;
+  border-style: dashed;
+  border-color: var(--hairline);
+}
+
+.stem-btn.is-not-detected .stem-name {
+  color: var(--text-muted);
+}
+
+.stem-btn.is-not-detected .stem-val {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.stem-btn.is-not-detected .meter-fill,
+.stem-btn.is-not-detected .meter-peak {
+  opacity: 0.2;
+}
+
+#stemSwitcher button.is-not-detected,
+#rollModeSwitcher button.is-not-detected {
+  opacity: 1;
+  color: var(--text-muted);
+}
+
+#rollModeSwitcher button.is-not-detected.is-active {
+  opacity: 0.92;
+  color: var(--accent);
+}
+
 /* Analysis grid */
 
 .analysis-grid {
@@ -1609,7 +1697,7 @@ button.is-recording .rec-dot {
   justify-content: space-between;
   align-items: baseline;
   gap: 8px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text);
 }
 
@@ -1619,7 +1707,7 @@ button.is-recording .rec-dot {
 }
 
 .stem-val {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 

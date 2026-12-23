@@ -10,6 +10,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #endif
 
@@ -18,6 +19,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +30,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1913,7 +1916,30 @@ std::string WebServer::BuildStatusJson(
       << ",\"stems\":[\"mix\",\"vocals\",\"bass\",\"drums\",\"other\"";
   if (!analyzer.stems().guitar.empty()) out << ",\"guitar\"";
   if (!analyzer.stems().piano.empty()) out << ",\"piano\"";
-  out << "]}";
+  const int sample_rate =
+      analyzer.mix().sample_rate > 0 ? analyzer.mix().sample_rate : 16000;
+  const auto detected_stems = analyzer.detected_stems();
+  out << "],\"detected_stems\":[";
+  for (std::size_t i = 0; i < detected_stems.size(); ++i) {
+    if (i > 0) out << ',';
+    out << '"' << overtone::analysis::EscapeJsonString(detected_stems[i])
+        << '"';
+  }
+  out << "],\"stem_presence\":{";
+  bool first_pres = true;
+  for (const auto& [name, detected] : analyzer.stem_presence()) {
+    if (!first_pres) out << ',';
+    first_pres = false;
+    out << '"' << overtone::analysis::EscapeJsonString(name)
+        << "\":" << (detected ? "true" : "false");
+  }
+  out << "},\"pipeline_info\":{\"fft_size\":" << cfg.fft_size
+      << ",\"sample_rate\":" << sample_rate << ",\"separator_name\":\""
+      << overtone::analysis::EscapeJsonString(analyzer.separator_name())
+      << "\",\"transcriber_name\":\""
+      << overtone::analysis::EscapeJsonString(analyzer.transcriber_name())
+      << "\",\"note_count\":" << analyzer.target_notes().size()
+      << ",\"active_stems_count\":" << detected_stems.size() << "}}";
   return out.str();
 }
 
@@ -2877,7 +2903,7 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
   const std::string dur_filter =
       "duration <= " + std::to_string(static_cast<int>(
                            std::ceil(config_.max_audio_duration_sec)));
-  const std::vector<std::string> args = {
+  std::vector<std::string> args = {
       "--ignore-config",
       "--no-playlist",
       "--no-exec",
@@ -2906,6 +2932,20 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
       "--",
       info.canonical_url,
   };
+  // Enable Node only when yt-dlp supports external JS runtimes.
+  overtone::core::ProcessOptions probe_opts;
+  probe_opts.timeout_ms = 5000;
+  probe_opts.max_stdout_bytes = 131072;
+  probe_opts.max_stderr_bytes = 8192;
+  const auto help = overtone::core::RunProcess(
+    config_.ytdlp_path, {"--ignore-config", "--help"}, probe_opts);
+  const std::string help_text(help.stdout_bytes.begin(),
+    help.stdout_bytes.end());
+  if (help.spawned && !help.timed_out && help.exit_code == 0 &&
+    help_text.find("--js-runtimes") != std::string::npos) {
+    args.insert(args.begin(), {"--js-runtimes", "node"});
+  }
+
   overtone::core::ProcessOptions popts;
   popts.timeout_ms = kYtdlpTimeoutMs;
   popts.max_stdout_bytes = 65536;

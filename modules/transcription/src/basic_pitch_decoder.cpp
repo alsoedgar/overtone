@@ -450,7 +450,7 @@ std::string OnnxBasicPitchTranscriber::ActiveProvider() const {
     std::lock_guard<std::mutex> lock(impl_mutex_);
     if (impl_) return impl_->active_provider;
   }
-  return overtone::core::DetectOnnxExecutionProvider();
+  return "none";
 #else
   return "none";
 #endif

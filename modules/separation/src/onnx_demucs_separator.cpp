@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
+#include <iostream>
 #include <limits>
 #include <numbers>
 #include <unordered_map>
@@ -157,9 +158,12 @@ std::string OnnxDemucsSeparator::ActiveProvider() const {
 #ifdef OVT_USE_ONNXRUNTIME
   {
     std::lock_guard<std::mutex> lock(impl_mutex_);
-    if (impl_) return impl_->active_provider;
+    if (impl_) {
+      std::lock_guard<std::mutex> run_lock(impl_->run_mutex);
+      return impl_->active_provider;
+    }
   }
-  return overtone::core::DetectOnnxExecutionProvider();
+  return "none";
 #else
   return "none";
 #endif
@@ -403,9 +407,27 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
     std::vector<Ort::Value> outputs;
     {
       std::lock_guard<std::mutex> run_lock(impl->run_mutex);
-      outputs = impl->session.Run(Ort::RunOptions{nullptr}, in_ptrs.data(),
-                                  inputs.data(), inputs.size(), out_ptrs.data(),
-                                  out_ptrs.size());
+      try {
+        outputs = impl->session.Run(Ort::RunOptions{nullptr}, in_ptrs.data(),
+                                    inputs.data(), inputs.size(),
+                                    out_ptrs.data(), out_ptrs.size());
+      } catch (const Ort::Exception& error) {
+        if (impl->active_provider == "CPU") throw;
+        std::cerr << "ONNX " << impl->active_provider
+                  << " inference failed; retrying on CPU: " << error.what()
+                  << '\n';
+        Ort::SessionOptions cpu_opts;
+        std::string cpu_provider;
+        overtone::core::ConfigureOnnxSessionOptions(&cpu_opts, true,
+                                                    &cpu_provider);
+        const auto path = std::filesystem::path(model_path_);
+        Ort::Session cpu_session(impl->env, path.c_str(), cpu_opts);
+        impl->session = std::move(cpu_session);
+        impl->active_provider = cpu_provider;
+        outputs = impl->session.Run(Ort::RunOptions{nullptr}, in_ptrs.data(),
+                                    inputs.data(), inputs.size(),
+                                    out_ptrs.data(), out_ptrs.size());
+      }
     }
     if (outputs.empty()) {
       throw std::runtime_error(

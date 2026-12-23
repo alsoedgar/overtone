@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -85,6 +86,10 @@ class LiveAnalyzer {
   int max_fret() const { return tuning_.max_fret; }
   const overtone::core::KeySignature& key() const { return key_; }
   const overtone::core::StemSet& stems() const { return stems_; }
+  const std::map<std::string, bool>& stem_presence() const {
+    return stem_presence_;
+  }
+  std::vector<std::string> detected_stems() const;
   const overtone::notation::Tuning& tuning() const { return tuning_; }
   const std::vector<overtone::core::NoteEvent>& target_notes() const {
     return target_notes_;
@@ -115,6 +120,7 @@ class LiveAnalyzer {
   overtone::core::AudioBuffer mix_mono_;
   overtone::core::StemSet stems_;
   overtone::core::StemSet stems_mono_;
+  std::map<std::string, bool> stem_presence_;
   double duration_sec_ = 0.0;
   double reference_a4_hz_ = 440.0;
   double tuning_cents_offset_ = 0.0;

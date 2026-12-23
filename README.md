@@ -64,6 +64,35 @@ cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DOVERTONE_B
 
 On Windows outside MSYS2, ensure `C:\msys64\mingw64\bin` is on `PATH` (for `libgcc_s_seh-1.dll` and `libstdc++-6.dll`).
 
+## VS Code Setup
+
+Open the repository folder in VS Code with the **CMake Tools** extension installed. [CMakePresets.json](CMakePresets.json) provides ready-to-use presets for MSVC, MinGW, and Linux:
+
+| Preset | Toolchain / Generator | Output Directory | Configuration |
+| --- | --- | --- | --- |
+| `msvc-release` | Visual Studio 16 2019 (`x64`) | `build-msvc/` | `Release` |
+| `msvc-debug` | Visual Studio 16 2019 (`x64`) | `build-msvc-debug/` | `Debug` |
+| `mingw-release` | MinGW Makefiles | `build/` | `Release` |
+| `mingw-debug` | MinGW Makefiles | `build-debug/` | `Debug` |
+| `linux-release` | Ninja | `build-linux/` | `Release` |
+
+1. **Configure, build, and test:**
+   ```powershell
+   cmake --preset msvc-release
+   cmake --build --preset msvc-release
+   ctest --preset msvc-release
+   ```
+   (Or select the preset from the CMake Tools status bar in VS Code and run **Build** / **Test**.)
+2. **Debug launch:** Run the built `overtone` binary with `serve --no-open --port 8765` (e.g. `.\build-msvc\cli\Release\overtone.exe serve --no-open` or `.\build-debug\cli\overtone.exe serve --no-open`) via your VS Code `launch.json` or Tasks runner.
+3. **Frontend (`web/`) dev workflow:**
+   ```powershell
+   npm --prefix web ci
+   npm --prefix web run typecheck
+   npm --prefix web test
+   npm --prefix web run build
+   ```
+   For live frontend iteration, start `overtone serve` on port `8765` (or set `$env:OVERTONE_PORT` to match `--port`), then run `npm --prefix web run dev` — Vite proxies `/api/*` requests directly to the running server.
+
 ## CLI Usage
 
 ```powershell

@@ -78,6 +78,13 @@ const PROVIDER_LABELS: Record<string, string> = {
 };
 const ALLOWED_EXT_RE = /\.(wav|mp3|flac|ogg|opus|m4a|webm)$/i;
 
+interface UrlMetadataResult extends ImportUrlResponse {
+  album?: string;
+  author_name?: string;
+  author_url?: string;
+  oembed?: boolean;
+}
+
 const state = {
   sessionRev: -1,
   durationSec: 0,
@@ -170,6 +177,8 @@ const state = {
   transcribingTrack: false,
   useBrowserDecoder: false,
   spotifyUrl: '',
+  spotifyMeta: null as UrlMetadataResult | null,
+  spotifyMetaReqId: 0,
   view: 'home',
   lyricRowEls: [] as HTMLButtonElement[],
   liveCaptionsOn: false,
@@ -182,6 +191,7 @@ const state = {
   activeMeta: {
     title: '',
     artist: '',
+    album: '',
     thumbnailUrl: '',
     sourceUrl: '',
     provider: '',
@@ -287,11 +297,11 @@ const pianoRoll = new FallingTileVisualizer(pianoRollCanvas, {
   onSeek: (sec) => seekTo(sec),
 });
 
-function makeSvgIcon(pathData: string, viewBox: string, fillMode: 'fill' | 'stroke'): SVGSVGElement {
+function makeSvgIcon(pathData: string, viewBox: string, fillMode: 'fill' | 'stroke', size = 12): SVGSVGElement {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('class', 'icon');
-  svg.setAttribute('width', '12');
-  svg.setAttribute('height', '12');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
   svg.setAttribute('viewBox', viewBox);
   svg.setAttribute('aria-hidden', 'true');
   const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
@@ -301,11 +311,26 @@ function makeSvgIcon(pathData: string, viewBox: string, fillMode: 'fill' | 'stro
   } else {
     svg.setAttribute('fill', 'none');
     p.setAttribute('stroke', 'currentColor');
-    p.setAttribute('stroke-width', '1.6');
+    p.setAttribute('stroke-width', '1.8');
     p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('stroke-linejoin', 'round');
   }
   svg.appendChild(p);
   return svg;
+}
+
+function makeExternalLinkIcon(size = 13): SVGSVGElement {
+  return makeSvgIcon(
+    'M14 5h5v5M19 5l-9 9M10 6H7a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-3',
+    '0 0 24 24',
+    'stroke',
+    size,
+  );
+}
+
+function prefersReducedMotion(): boolean {
+  return typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 function setPlayButtonState(playing: boolean): void {
@@ -366,12 +391,29 @@ function setNotice(
 }
 
 function clearSourceCard(): void {
+  state.spotifyMetaReqId += 1;
   const card = el('sourceCard');
   clearEl(card);
+  card.classList.remove('is-youtube');
   card.classList.add('hidden');
 }
 
-async function linkSpotify(url: string, rev: number): Promise<void> {
+function applySpotifyMetaToActive(link: string, meta?: UrlMetadataResult | null): void {
+  if (!meta) return;
+  const artist = (meta.artist || meta.author_name || '').trim();
+  const album = (meta.album || '').trim();
+  const thumb = safeExternalHref(meta.thumbnail_url) ?? '';
+  if (artist) state.activeMeta.artist = artist;
+  if (album) state.activeMeta.album = album;
+  if (thumb) state.activeMeta.thumbnailUrl = thumb;
+  if (link) {
+    state.activeMeta.sourceUrl = link;
+    state.activeMeta.provider = 'spotify';
+  }
+  renderNowPlayingCard();
+}
+
+async function linkSpotify(url: string, rev: number, meta?: UrlMetadataResult | null): Promise<void> {
   try {
     const res = await apiFetch('/api/tracks/spotify', {
       method: 'POST',
@@ -384,6 +426,16 @@ async function linkSpotify(url: string, rev: number): Promise<void> {
       return;
     }
     state.spotifyUrl = url;
+    if (url) {
+      applySpotifyMetaToActive(url, meta ?? (state.spotifyMeta?.official_url === url ? state.spotifyMeta : null));
+    } else {
+      state.spotifyMeta = null;
+      if (state.activeMeta.provider === 'spotify') {
+        state.activeMeta.provider = '';
+        state.activeMeta.sourceUrl = '';
+      }
+      renderNowPlayingCard();
+    }
     el('openReference').classList.toggle('hidden', !url);
     clearSourceCard();
     setDrawer('');
@@ -393,13 +445,47 @@ async function linkSpotify(url: string, rev: number): Promise<void> {
   }
 }
 
-function renderSpotifyCard(d: ImportUrlResponse): void {
-  const link = d.official_url;
-  const src = spotifyEmbedUrl(link);
+function updateSpotifyCardDetails(body: HTMLElement, d: UrlMetadataResult): void {
+  let coverRow = body.querySelector('.source-cover-row') as HTMLElement | null;
+  const thumb = safeExternalHref(d.thumbnail_url);
+  const heading = body.querySelector('h2') as HTMLElement | null;
+  const metaLine = body.querySelector('.source-meta-line') as HTMLElement | null;
+  if (heading) {
+    heading.textContent = d.title || 'Spotify player';
+  }
+  const artist = (d.artist || d.author_name || '').trim();
+  const album = (d.album || '').trim();
+  const detailParts = [artist, album].filter(Boolean);
+  if (metaLine) {
+    metaLine.textContent = detailParts.join(' · ');
+    metaLine.hidden = detailParts.length === 0;
+  }
+  if (thumb && !coverRow) {
+    coverRow = document.createElement('div');
+    coverRow.className = 'source-cover-row';
+    const img = document.createElement('img');
+    img.src = thumb;
+    img.alt = '';
+    img.addEventListener('error', () => coverRow?.remove());
+    const textWrap = document.createElement('div');
+    if (heading) textWrap.appendChild(heading);
+    if (metaLine) textWrap.appendChild(metaLine);
+    coverRow.append(img, textWrap);
+    body.prepend(coverRow);
+  } else if (thumb && coverRow) {
+    const existingImg = coverRow.querySelector('img');
+    if (existingImg) existingImg.src = thumb;
+  }
+}
+
+function renderSpotifyCard(d: UrlMetadataResult): void {
+  const link = safeExternalHref(d.official_url);
+  const src = spotifyEmbedUrl(link ?? undefined);
   if (!src || !link) {
     setNotice('Use a Spotify track, episode, album or playlist link.', 'warn');
     return;
   }
+  state.spotifyMeta = { ...d, official_url: link };
   audioEl.pause();
   synthEngine.stop();
   recPreviewAudio.pause();
@@ -408,6 +494,8 @@ function renderSpotifyCard(d: ImportUrlResponse): void {
   setPlayButtonState(false);
   const card = el('sourceCard');
   clearEl(card);
+  card.classList.remove('is-youtube');
+  card.dataset.spotifyUrl = link;
   const player = document.createElement('iframe');
   player.src = src;
   player.title = d.title ? 'Spotify · ' + d.title : 'Spotify player';
@@ -418,6 +506,9 @@ function renderSpotifyCard(d: ImportUrlResponse): void {
   const body = document.createElement('div');
   const heading = document.createElement('h2');
   heading.textContent = d.title || 'Spotify player';
+  const metaLine = document.createElement('p');
+  metaLine.className = 'source-meta-line';
+  metaLine.hidden = true;
   const help = document.createElement('p');
   help.textContent = 'Listen here or open Spotify. For notes, stems and captions, choose a matching audio file you own.';
   const actions = document.createElement('div');
@@ -432,7 +523,8 @@ function renderSpotifyCard(d: ImportUrlResponse): void {
     picker.accept = el<HTMLInputElement>('fileInput').accept;
     picker.onchange = () => {
       const file = picker.files?.[0];
-      if (file) void uploadBlob(file, file.name, link);
+      const latestMeta = state.spotifyMeta?.official_url === link ? state.spotifyMeta : d;
+      if (file) void uploadBlob(file, file.name, link, latestMeta);
     };
     picker.click();
   };
@@ -442,21 +534,150 @@ function renderSpotifyCard(d: ImportUrlResponse): void {
   pair.textContent = attached ? 'Unlink' : 'Link to current track';
   pair.hidden = !state.durationSec;
   const rev = state.sessionRev;
-  pair.onclick = () => void linkSpotify(attached ? '' : link, rev);
+  pair.onclick = () => {
+    const latestMeta = state.spotifyMeta?.official_url === link ? state.spotifyMeta : d;
+    void linkSpotify(attached ? '' : link, rev, latestMeta);
+  };
   const open = document.createElement('a');
   open.className = 'btn-link';
   open.href = link;
   open.target = '_blank';
   open.rel = 'noopener noreferrer';
-  open.textContent = 'Open in Spotify ↗';
+  open.append('Open in Spotify', makeExternalLinkIcon(13));
   const dismiss = document.createElement('button');
   dismiss.type = 'button';
   dismiss.className = 'btn-ghost';
   dismiss.textContent = 'Close';
   dismiss.onclick = clearSourceCard;
   actions.append(choose, pair, open, dismiss);
-  body.append(heading, help, actions);
+  body.append(heading, metaLine, help, actions);
+  updateSpotifyCardDetails(body, d);
   card.append(player, body);
+  card.classList.remove('hidden');
+  card.scrollIntoView({ block: 'nearest' });
+}
+
+async function fetchSpotifyMetadata(link: string): Promise<void> {
+  const reqId = ++state.spotifyMetaReqId;
+  try {
+    const pipe = getPipelineValues();
+    const res = await apiFetch<UrlMetadataResult>('/api/import-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        input: link,
+        confirm_rights: false,
+        instrument: pipe.instrument,
+        separator: pipe.separator,
+        transcriber: pipe.transcriber,
+      }),
+    });
+    if (reqId !== state.spotifyMetaReqId || !res.ok || !res.data) return;
+    const merged: UrlMetadataResult = {
+      ...(state.spotifyMeta?.official_url === link ? state.spotifyMeta : {}),
+      ...res.data,
+      official_url: link,
+    };
+    state.spotifyMeta = merged;
+    const card = el('sourceCard');
+    if (!card.classList.contains('hidden') && card.dataset.spotifyUrl === link) {
+      const iframe = card.querySelector('iframe');
+      if (iframe && merged.title) iframe.title = 'Spotify · ' + merged.title;
+      const body = card.querySelector('div');
+      if (body) updateSpotifyCardDetails(body, merged);
+    }
+    if (state.spotifyUrl === link) {
+      applySpotifyMetaToActive(link, merged);
+    }
+  } catch {
+    // Offline or server unavailable; embed still works cleanly.
+  }
+}
+
+function renderYouTubePreviewCard(
+  d: UrlMetadataResult,
+  links: ImportUrlLink[],
+  reason?: string,
+): void {
+  const card = el('sourceCard');
+  clearEl(card);
+  delete card.dataset.spotifyUrl;
+  card.classList.add('is-youtube');
+
+  const thumbUrl = safeExternalHref(d.thumbnail_url);
+  if (thumbUrl) {
+    const img = document.createElement('img');
+    img.className = 'source-yt-thumb';
+    img.src = thumbUrl;
+    img.alt = d.title ? `Thumbnail for ${d.title}` : 'YouTube thumbnail';
+    img.addEventListener('error', () => {
+      img.remove();
+      card.classList.remove('is-youtube');
+    });
+    card.appendChild(img);
+  } else {
+    card.classList.remove('is-youtube');
+  }
+
+  const body = document.createElement('div');
+  const heading = document.createElement('h2');
+  heading.textContent = d.title || 'YouTube preview';
+  body.appendChild(heading);
+
+  const artist = (d.artist || d.author_name || '').trim();
+  if (artist) {
+    const metaLine = document.createElement('p');
+    metaLine.className = 'source-meta-line';
+    metaLine.textContent = artist;
+    body.appendChild(metaLine);
+  }
+
+  const help = document.createElement('p');
+  help.textContent =
+    reason || 'Audio download is unavailable right now. Open on YouTube and capture tab audio, or upload a local file.';
+  body.appendChild(help);
+
+  const actions = document.createElement('div');
+  actions.className = 'source-actions';
+
+  const captureBtn = document.createElement('button');
+  captureBtn.type = 'button';
+  captureBtn.className = 'btn-primary';
+  captureBtn.textContent = 'Capture Tab Audio';
+  captureBtn.addEventListener('click', () => void startLive('tab'));
+  actions.appendChild(captureBtn);
+
+  const ytHref = safeExternalHref(d.official_url || d.source_url);
+  if (ytHref) {
+    const openYt = document.createElement('a');
+    openYt.className = 'btn-link';
+    openYt.href = ytHref;
+    openYt.target = '_blank';
+    openYt.rel = 'noopener noreferrer';
+    openYt.append('Open on YouTube', makeExternalLinkIcon(13));
+    actions.appendChild(openYt);
+  } else {
+    const searchLink = links.find((l) => safeExternalHref(l.url));
+    if (searchLink) {
+      const a = document.createElement('a');
+      a.className = 'btn-link';
+      a.href = safeExternalHref(searchLink.url)!;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.append(searchLink.label, makeExternalLinkIcon(13));
+      actions.appendChild(a);
+    }
+  }
+
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'btn-ghost';
+  dismiss.textContent = 'Close';
+  dismiss.onclick = clearSourceCard;
+  actions.appendChild(dismiss);
+
+  body.appendChild(actions);
+  card.appendChild(body);
   card.classList.remove('hidden');
   card.scrollIntoView({ block: 'nearest' });
 }
@@ -555,9 +776,16 @@ function updateToolStatus(st?: ServerStatus): void {
     apply(
       modeEl,
       'is-off',
-      `Direct URL import unavailable on this server. Use Tab Audio capture or Load Audio${providersHint}`,
+      `Direct URL import is disabled (--no-ytdlp). Use Tab Audio capture or Load Audio${providersHint}`,
     );
     modeLabel.textContent = 'url: off';
+  } else if (st.ytdlp_available === true && st.ffmpeg_available === false) {
+    apply(
+      modeEl,
+      'is-warn',
+      `yt-dlp is available, but ffmpeg is missing. Install ffmpeg to decode downloaded URL audio${providersHint}`,
+    );
+    modeLabel.textContent = 'url: no ffmpeg';
   } else if (st.ytdlp_available === true || st.ytdlp_allowed === true) {
     const autoHint = st.auto_detected_ytdlp ? ' (auto-detected)' : '';
     apply(modeEl, 'is-ok', `URL import ready${autoHint}${providersHint}`);
@@ -600,9 +828,12 @@ function updateToolStatus(st?: ServerStatus): void {
 
 function getCurrentPlaybackSec(): number {
   if (state.rollPlaying || state.editedPlaying || synthEngine.isPlaying) {
-    return state.rollLastSec || audioEl.currentTime || 0;
+    return state.rollLastSec || 0;
   }
-  return audioEl.currentTime || 0;
+  if (state.playbackMode === 'simulated' && state.rollLastSec > 0 && audioEl.paused) {
+    return state.rollLastSec;
+  }
+  return audioEl.currentTime || state.rollLastSec || 0;
 }
 
 function isAnyPlaybackActive(): boolean {
@@ -625,12 +856,15 @@ function normalizeInstrumentKey(raw?: string): string {
   return 'other';
 }
 
-function isStemDetected(name: string): boolean {
+function isStemDetected(name: string): boolean | undefined {
   const key = name.trim().toLowerCase();
   if (!key || key === 'mix' || key === 'all' || key === 'full') return true;
   const lookup = key === 'dropd' ? 'guitar' : key;
   if (Object.prototype.hasOwnProperty.call(state.stemPresence, lookup)) {
     return Boolean(state.stemPresence[lookup]);
+  }
+  if (state.availableStems.length > 0 && !state.availableStems.includes(lookup)) {
+    return undefined;
   }
   return true;
 }
@@ -691,17 +925,18 @@ function setPianoRollNote(text: string): void {
 
 function updateStemDetectionUi(): void {
   for (const name of ALL_STEM_NAMES) {
-    const detected = isStemDetected(name);
+    const status = isStemDetected(name);
+    const notDetected = status === false;
     const btn = document.getElementById(`stBtn-${name}`) as HTMLButtonElement | null;
     const pctEl = document.getElementById(`stPct-${name}`);
     const fillEl = document.getElementById(`stFill-${name}`);
     const peakEl = document.getElementById(`stPeak-${name}`);
     if (btn) {
-      btn.classList.toggle('is-not-detected', !detected);
-      btn.disabled = !detected;
-      btn.title = detected ? `Audition ${name} stem` : 'Not detected in this track';
+      btn.classList.toggle('is-not-detected', notDetected);
+      btn.disabled = notDetected;
+      btn.title = notDetected ? 'Not detected in this track' : `Audition ${name} stem`;
     }
-    if (!detected) {
+    if (notDetected) {
       if (pctEl) pctEl.textContent = 'Not detected';
       if (fillEl) fillEl.style.transform = 'scaleX(0)';
       if (peakEl) peakEl.style.transform = 'translateX(0px)';
@@ -712,11 +947,11 @@ function updateStemDetectionUi(): void {
   document.querySelectorAll('#stemSwitcher button').forEach((b) => {
     const btn = b as HTMLButtonElement;
     const stemName = btn.dataset.stem || '';
-    const detected = stemName === 'mix' || isStemDetected(stemName);
-    btn.classList.toggle('is-not-detected', !detected);
-    btn.disabled = !detected;
-    btn.title = detected ? `Audition ${stemName}` : 'Not detected in this track';
-    if (!detected && stemName === state.stem) needSwitchToMix = true;
+    const notDetected = stemName !== 'mix' && isStemDetected(stemName) === false;
+    btn.classList.toggle('is-not-detected', notDetected);
+    btn.disabled = notDetected;
+    btn.title = notDetected ? 'Not detected in this track' : `Audition ${stemName}`;
+    if (notDetected && stemName === state.stem) needSwitchToMix = true;
   });
   if (needSwitchToMix && state.stem !== 'mix') {
     switchStem('mix');
@@ -725,11 +960,17 @@ function updateStemDetectionUi(): void {
   document.querySelectorAll('#rollModeSwitcher button').forEach((b) => {
     const btn = b as HTMLButtonElement;
     const mode = btn.dataset.rollmode || 'all';
-    const detected = mode === 'all' || isStemDetected(mode);
-    btn.classList.toggle('is-not-detected', !detected);
-    btn.title = detected
-      ? `Show ${btn.textContent || mode}`
-      : 'Not detected in this track';
+    const label = btn.textContent?.trim() || mode;
+    const status = mode === 'all' ? true : isStemDetected(mode);
+    btn.classList.toggle('is-not-detected', status === false);
+    btn.classList.toggle('is-unseparated', status === undefined);
+    if (status === false) {
+      btn.title = 'Not detected in this track';
+    } else if (status === undefined) {
+      btn.title = 'Not separated (4-stem)';
+    } else {
+      btn.title = `Show ${label}`;
+    }
   });
 }
 
@@ -867,24 +1108,49 @@ function renderNowPlayingCard(): void {
   const art = el('trackArt');
   const thumb = safeExternalHref(meta.thumbnailUrl);
   clearEl(art);
+  art.classList.remove('is-wide');
   if (thumb) {
     const image = document.createElement('img');
     image.src = thumb;
     image.alt = '';
-    image.onerror = () => image.remove();
+    image.addEventListener('load', () => {
+      const isWide = image.naturalHeight > 0 && image.naturalWidth / image.naturalHeight > 1.3;
+      art.classList.toggle('is-wide', isWide);
+    });
+    image.addEventListener('error', () => {
+      image.remove();
+      art.classList.remove('is-wide');
+    });
     art.append(image);
   }
-  const provider = meta.provider === 'upload' ? 'Local file' : formatProviderBadge(meta.provider);
-  card.textContent = meta.artist || provider || (meta.title === 'Demo C Major' ? 'Demo track' : 'Local audio');
+  clearEl(card);
+  const providerLabel =
+    meta.provider === 'upload' || !meta.provider
+      ? meta.title === 'Demo C Major'
+        ? 'Demo'
+        : 'Local'
+      : formatProviderBadge(meta.provider);
+  const bylineParts = [meta.artist.trim(), meta.album.trim()].filter(Boolean);
+  if (bylineParts.length) {
+    const text = document.createElement('span');
+    text.textContent = bylineParts.join(' · ');
+    card.append(text);
+  }
   const href = safeExternalHref(meta.sourceUrl);
   if (href) {
-    const link = document.createElement('a');
-    link.href = href;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    link.textContent = ' ↗';
-    link.setAttribute('aria-label', 'Open source');
-    card.append(link);
+    const chip = document.createElement('a');
+    chip.className = 'provider-chip';
+    chip.href = href;
+    chip.target = '_blank';
+    chip.rel = 'noopener noreferrer';
+    chip.title = `Open on ${providerLabel}`;
+    chip.append(providerLabel, makeExternalLinkIcon(11));
+    card.append(chip);
+  } else {
+    const chip = document.createElement('span');
+    chip.className = 'provider-chip';
+    chip.textContent = providerLabel;
+    card.append(chip);
   }
 }
 
@@ -1646,7 +1912,7 @@ function applySnapshot(s: AnalysisSnapshot): void {
     el('flatBadge').textContent = (d.spectral_flatness || 0).toFixed(2);
     const now = performance.now();
     for (const st of d.stems || []) {
-      const detected = st.detected !== false && isStemDetected(st.name);
+      const detected = st.detected !== false && isStemDetected(st.name) !== false;
       const ratio = detected ? clamp(st.energy_ratio || 0, 0, 1) : 0;
       const pctEl = document.getElementById(`stPct-${st.name}`);
       const fillEl = document.getElementById(`stFill-${st.name}`);
@@ -1793,7 +2059,7 @@ function buildChordStrip(): void {
     state.chordButtons.push(btn);
   });
   wrap.classList.remove('hidden');
-  updateActiveChord(audioEl.currentTime || 0);
+  updateActiveChord(getCurrentPlaybackSec());
 }
 
 function updateActiveChord(sec: number): void {
@@ -1822,8 +2088,8 @@ function updateActiveChord(sec: number): void {
     activeBtn.classList.add('is-active');
     const strip = el('chordStrip');
     const left = activeBtn.offsetLeft - strip.clientWidth / 2 + activeBtn.offsetWidth / 2;
-    if (Math.abs(strip.scrollLeft - left) > 24 && !audioEl.paused) {
-      strip.scrollTo({ left: Math.max(0, left), behavior: 'smooth' });
+    if (Math.abs(strip.scrollLeft - left) > 24 && isAnyPlaybackActive()) {
+      strip.scrollTo({ left: Math.max(0, left), behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
     }
   }
 }
@@ -1858,7 +2124,7 @@ function renderScore(): void {
   } else {
     capoWarn.classList.add('hidden');
   }
-  updatePlayhead(audioEl.currentTime || 0);
+  updatePlayhead(getCurrentPlaybackSec());
 }
 
 function syncPlaybackLiveTranscription(sec: number, snap?: AnalysisSnapshot): void {
@@ -2106,6 +2372,13 @@ function pushUndo(): void {
   state.redoStack = [];
 }
 
+function syncScoreViews(): void {
+  pianoRoll.setScore(state.score);
+  setDirty(true);
+  updateSelectionUi();
+  renderScore();
+}
+
 function nudgePitch(delta: number): void {
   if (!state.score || state.selIdx < 0) return;
   const n = state.score.tab_notes[state.selIdx];
@@ -2115,9 +2388,7 @@ function nudgePitch(delta: number): void {
   pushUndo();
   n.fret = nextFret;
   n.midi_pitch = open + nextFret;
-  setDirty(true);
-  updateSelectionUi();
-  renderScore();
+  syncScoreViews();
 }
 
 function stepNote(dir: -1 | 1): void {
@@ -2149,9 +2420,7 @@ function shiftString(dir: number): void {
   pushUndo();
   n.string_number = nextS;
   n.fret = nextFret;
-  setDirty(true);
-  updateSelectionUi();
-  renderScore();
+  syncScoreViews();
 }
 
 function seekTo(sec: number): void {
@@ -2168,9 +2437,7 @@ function seekTo(sec: number): void {
     el<HTMLInputElement>('scrubber').value = String(Math.round(frac * 1000));
     el('scrubFill').style.transform = `scaleX(${frac.toFixed(4)})`;
   }
-  if (state.rollPlaying) {
-    startRollPlayFrom(clamped);
-  }
+  resyncSynthIfPlaying(clamped);
   updatePlayhead(clamped);
   void fetchSnapshot(clamped);
 }
@@ -2307,11 +2574,23 @@ async function applyStatus(st: ServerStatus): Promise<void> {
   state.activeMeta = {
     title: st.track_title ?? '',
     artist: st.artist ?? '',
+    album: (st as UrlMetadataResult).album ?? (changed ? '' : state.activeMeta.album),
     thumbnailUrl: st.thumbnail_url ?? '',
     sourceUrl: st.source_url ?? '',
     provider: st.provider ?? '',
     key: changed ? '' : state.activeMeta.key,
   };
+  if (state.spotifyUrl && state.spotifyMeta?.official_url === state.spotifyUrl) {
+    if (!state.activeMeta.artist && (state.spotifyMeta.artist || state.spotifyMeta.author_name)) {
+      state.activeMeta.artist = (state.spotifyMeta.artist || state.spotifyMeta.author_name || '').trim();
+    }
+    if (!state.activeMeta.album && state.spotifyMeta.album) {
+      state.activeMeta.album = state.spotifyMeta.album.trim();
+    }
+    if (!state.activeMeta.thumbnailUrl && state.spotifyMeta.thumbnail_url) {
+      state.activeMeta.thumbnailUrl = state.spotifyMeta.thumbnail_url;
+    }
+  }
   renderNowPlayingCard();
   const titleEl = el('trackTitle');
   titleEl.textContent = st.track_title || 'Choose a track';
@@ -2361,7 +2640,7 @@ async function applyStatus(st: ServerStatus): Promise<void> {
       ? st.stems.slice()
       : ['mix', 'vocals', 'bass', 'drums', 'other'];
     applyStemPresence(st.stem_presence, st.detected_stems);
-    if (!state.availableStems.includes(state.stem) || !isStemDetected(state.stem)) state.stem = 'mix';
+    if (!state.availableStems.includes(state.stem) || isStemDetected(state.stem) === false) state.stem = 'mix';
     buildStemList();
     cacheMeterWidths();
     el('wfEmpty').classList.remove('hidden');
@@ -2946,7 +3225,12 @@ async function decodeLocalFile(blob: Blob): Promise<Blob> {
   return encodeWavPcm16([mono], mono.length, audio.sampleRate);
 }
 
-async function uploadBlob(blob: Blob, filename: string, reference?: string): Promise<void> {
+async function uploadBlob(
+  blob: Blob,
+  filename: string,
+  reference?: string,
+  spotifyMeta?: UrlMetadataResult | null,
+): Promise<void> {
   if (blob.size > 64 * 1024 * 1024) {
     setNotice('Choose an audio file up to 64 MB.', 'warn');
     return;
@@ -2984,7 +3268,7 @@ async function uploadBlob(blob: Blob, filename: string, reference?: string): Pro
     await fetchTracks();
     setDrawer('');
     if (state.view === 'home') showView('analysis');
-    if (reference) await linkSpotify(reference, res.data.session_rev);
+    if (reference) await linkSpotify(reference, res.data.session_rev, spotifyMeta);
     else setNotice('Loaded ' + filename + '.', 'ok');
   } catch (err) {
     setNotice(`Upload failed: ${(err as Error).message}`, 'err');
@@ -3414,12 +3698,97 @@ function toggleRollPlay(): void {
   startRollPlayFrom(startAt);
 }
 
+function startMainSynth(mode: PlaybackSourceMode, startSec: number, speed: number): void {
+  if (!state.score?.tab_notes.length) return;
+  if (mode === 'simulated') {
+    synthEngine.start({
+      score: state.score,
+      instrument: el<HTMLSelectElement>('selInstrument').value,
+      refA4: state.refA4,
+      startSec,
+      speed,
+      volume: 0.95,
+      loopA: state.loopA,
+      loopB: state.loopB,
+      loopOn: state.loopOn,
+      onTick: (sec) => {
+        state.rollLastSec = sec;
+        el('timeCur').textContent = formatTime(sec);
+        if (state.durationSec > 0 && !state.isScrubbing) {
+          const frac = clamp(sec / state.durationSec, 0, 1);
+          el<HTMLInputElement>('scrubber').value = String(Math.round(frac * 1000));
+          el('scrubFill').style.transform = `scaleX(${frac.toFixed(4)})`;
+        }
+        updatePlayhead(sec);
+        void fetchSnapshot(sec);
+      },
+      onEnd: () => {
+        setPlayButtonState(false);
+        const endSec = state.rollLastSec || audioEl.currentTime || 0;
+        pianoRoll.setTime(endSec, false);
+        pianoRoll.setLiveMidi(null);
+        if (liveTracker.endActiveNote()) renderLiveTranscriptStrip();
+        updatePipelineViz(endSec, false);
+      },
+    });
+  } else if (mode === 'blend') {
+    synthEngine.start({
+      score: state.score,
+      instrument: el<HTMLSelectElement>('selInstrument').value,
+      refA4: state.refA4,
+      startSec,
+      speed,
+      volume: 0.55,
+      loopA: state.loopA,
+      loopB: state.loopB,
+      loopOn: state.loopOn,
+    });
+  }
+}
+
+function startEditedFrom(startSec: number, speed?: number): void {
+  if (!state.score?.tab_notes.length) return;
+  const rate = speed ?? (parseFloat(el<HTMLSelectElement>('selSpeed').value) || 1);
+  state.rollLastSec = startSec;
+  synthEngine.start({
+    score: state.score,
+    instrument: el<HTMLSelectElement>('selInstrument').value,
+    refA4: state.refA4,
+    startSec,
+    speed: rate,
+    volume: 0.9,
+    loopA: state.loopA,
+    loopB: state.loopB,
+    loopOn: state.loopOn,
+    onTick: (sec) => {
+      state.rollLastSec = sec;
+      updatePlayhead(sec);
+      el('timeCur').textContent = formatTime(sec);
+    },
+    onEnd: () => stopEdited(),
+  });
+}
+
+function resyncSynthIfPlaying(startSecOverride?: number, speedOverride?: number): void {
+  const sec = startSecOverride ?? getCurrentPlaybackSec();
+  const speed = speedOverride ?? (parseFloat(el<HTMLSelectElement>('selSpeed').value) || 1);
+  if (state.rollPlaying) {
+    startRollPlayFrom(sec);
+  } else if (state.editedPlaying) {
+    startEditedFrom(sec, speed);
+  } else if (state.playbackMode === 'simulated' && synthEngine.isPlaying) {
+    startMainSynth('simulated', sec, speed);
+  } else if (state.playbackMode === 'blend' && !audioEl.paused) {
+    startMainSynth('blend', sec, speed);
+  }
+}
+
 function stopEdited(): void {
   for (const id of state.synthTimers) clearTimeout(id);
   state.synthTimers = [];
   if (!state.rollPlaying) synthEngine.stop();
   state.editedPlaying = false;
-  pianoRoll.setTime(audioEl.currentTime || 0, isAnyPlaybackActive());
+  pianoRoll.setTime(getCurrentPlaybackSec(), isAnyPlaybackActive());
   el('edPlayEdited').textContent = 'Play Edited';
   el('edPlayEdited').classList.remove('is-active');
 }
@@ -3433,27 +3802,10 @@ function playEdited(): void {
   stopRollPlay();
   audioEl.pause();
   if (!recPreviewAudio.paused) recPreviewAudio.pause();
-  const speed = parseFloat(el<HTMLSelectElement>('selSpeed').value) || 1;
   state.editedPlaying = true;
   el('edPlayEdited').textContent = 'Stop Edited';
   el('edPlayEdited').classList.add('is-active');
-  synthEngine.start({
-    score: state.score,
-    instrument: el<HTMLSelectElement>('selInstrument').value,
-    refA4: state.refA4,
-    startSec: audioEl.currentTime || 0,
-    speed,
-    volume: 0.9,
-    loopA: state.loopA,
-    loopB: state.loopB,
-    loopOn: state.loopOn,
-    onTick: (sec) => {
-      state.rollLastSec = sec;
-      updatePlayhead(sec);
-      el('timeCur').textContent = formatTime(sec);
-    },
-    onEnd: () => stopEdited(),
-  });
+  startEditedFrom(getCurrentPlaybackSec());
 }
 
 function startTransport(): void {
@@ -3497,6 +3849,9 @@ function updateLoop(): void {
     band.classList.remove('hidden');
   } else {
     band.classList.add('hidden');
+  }
+  if (synthEngine.isPlaying) {
+    resyncSynthIfPlaying();
   }
 }
 
@@ -3585,7 +3940,7 @@ function showView(view: string): void {
 }
 
 function isSpotifyInput(input: string): boolean {
-  return /^(?:spotify:|(?:https?:\/\/)?open\.spotify\.com(?:\/|$))/i.test(input);
+  return /^(?:spotify:(?:track|episode|album|playlist):|(?:https?:\/\/)?open\.spotify\.com\/(?:intl-[a-z]{2,3}(?:-[a-z]{2,4})?\/)?(?:embed\/)?(?:track|episode|album|playlist)(?:\/|$))/i.test(input);
 }
 
 function bindEvents(): void {
@@ -3755,6 +4110,7 @@ function bindEvents(): void {
       el('statusNotice').classList.add('hidden');
       if (state.view !== 'home') setDrawer('');
       renderSpotifyCard({ official_url: link });
+      void fetchSpotifyMetadata(link);
       return;
     }
     const pipe = getPipelineValues();
@@ -3765,7 +4121,7 @@ function bindEvents(): void {
     startProgressPolling('Opening source…');
     let succeeded = false;
     try {
-      const res = await apiFetch<ImportUrlResponse>('/api/import-url', {
+      const res = await apiFetch<UrlMetadataResult>('/api/import-url', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3798,12 +4154,23 @@ function bindEvents(): void {
       const rawMsg = d?.message || d?.error || res.error || 'Source unavailable.';
       const msg =
         d?.code === 'ytdlp_disabled' || rawMsg.includes('--allow-ytdlp')
-          ? 'Direct URL import is disabled on this running server (older binary or --no-ytdlp). Launch the updated overtone.exe serve, upload a file, or click Tab Audio.'
+          ? 'Direct URL import is disabled on this server (--no-ytdlp). Restart without --no-ytdlp, upload a local file, or capture tab audio.'
           : rawMsg;
-      const captureAction =
-        d?.supports_live_tab_capture || d?.code === 'ytdlp_disabled' || d?.code === 'ytdlp_missing'
-          ? { label: 'Capture Tab Audio', onClick: () => void startLive('tab') }
-          : undefined;
+      const isYouTube = d?.provider === 'youtube' || /youtube\.com|youtu\.be/i.test(input);
+      if (isYouTube && (d?.title || safeExternalHref(d?.thumbnail_url))) {
+        renderYouTubePreviewCard(d ?? {}, links, msg);
+      }
+      const offerCapture = Boolean(
+        d?.supports_live_tab_capture ||
+        d?.code === 'ytdlp_disabled' ||
+        d?.code === 'ytdlp_missing' ||
+        d?.code === 'search_links' ||
+        isYouTube ||
+        (d?.search_links && d.search_links.length > 0),
+      );
+      const captureAction = offerCapture
+        ? { label: 'Capture Tab Audio', onClick: () => void startLive('tab') }
+        : undefined;
       setNotice(msg, res.ok ? 'info' : 'warn', links, captureAction);
     } catch (err) {
       setNotice(`Import failed: ${(err as Error).message}`, 'err');
@@ -3858,7 +4225,9 @@ function bindEvents(): void {
 
   el('captionTrack').addEventListener('click', () => void transcribeTrack());
   el('openReference').addEventListener('click', () => {
-    renderSpotifyCard({ official_url: state.spotifyUrl });
+    const cached = state.spotifyMeta?.official_url === state.spotifyUrl ? state.spotifyMeta : null;
+    renderSpotifyCard(cached ?? { official_url: state.spotifyUrl });
+    if (state.spotifyUrl && !cached?.title) void fetchSpotifyMetadata(state.spotifyUrl);
   });
   el('btnLiveCaptions').addEventListener('click', toggleLiveCaptions);
   el('selCapLang').addEventListener('change', () => {
@@ -4002,66 +4371,35 @@ function bindEvents(): void {
       stopEdited();
       const speed = parseFloat(el<HTMLSelectElement>('selSpeed').value) || 1;
       const mode = state.playbackMode;
-      const startSec = audioEl.currentTime || state.rollLastSec || 0;
+      const startSec = getCurrentPlaybackSec();
       if (mode === 'simulated' && state.score?.tab_notes.length) {
         audioEl.volume = 0;
         setPlayButtonState(true);
-        synthEngine.start({
-          score: state.score,
-          instrument: el<HTMLSelectElement>('selInstrument').value,
-          refA4: state.refA4,
-          startSec,
-          speed,
-          volume: 0.95,
-          loopA: state.loopA,
-          loopB: state.loopB,
-          loopOn: state.loopOn,
-          onTick: (sec) => {
-            state.rollLastSec = sec;
-            el('timeCur').textContent = formatTime(sec);
-            if (state.durationSec > 0 && !state.isScrubbing) {
-              const frac = clamp(sec / state.durationSec, 0, 1);
-              el<HTMLInputElement>('scrubber').value = String(Math.round(frac * 1000));
-              el('scrubFill').style.transform = `scaleX(${frac.toFixed(4)})`;
-            }
-            updatePlayhead(sec);
-            void fetchSnapshot(sec);
-          },
-          onEnd: () => {
-            setPlayButtonState(false);
-            pianoRoll.setTime(audioEl.currentTime || 0, false);
-            pianoRoll.setLiveMidi(null);
-            if (liveTracker.endActiveNote()) renderLiveTranscriptStrip();
-            updatePipelineViz(audioEl.currentTime || 0, false);
-          },
-        });
+        startMainSynth('simulated', startSec, speed);
         return;
       }
       audioEl.volume = mode === 'blend' ? 0.6 : 1;
       audioEl.playbackRate = speed;
+      try {
+        audioEl.currentTime = startSec;
+      } catch {
+        // Ignore before metadata loads.
+      }
       void audioEl.play();
       if (mode === 'blend' && state.score?.tab_notes.length) {
-        synthEngine.start({
-          score: state.score,
-          instrument: el<HTMLSelectElement>('selInstrument').value,
-          refA4: state.refA4,
-          startSec,
-          speed,
-          volume: 0.55,
-          loopA: state.loopA,
-          loopB: state.loopB,
-          loopOn: state.loopOn,
-        });
+        startMainSynth('blend', startSec, speed);
       }
     } else {
+      const pauseSec = getCurrentPlaybackSec();
+      state.rollLastSec = pauseSec;
       audioEl.pause();
       stopRollPlay();
       synthEngine.stop();
       setPlayButtonState(false);
-      pianoRoll.setTime(audioEl.currentTime || state.rollLastSec || 0, false);
+      pianoRoll.setTime(pauseSec, false);
       pianoRoll.setLiveMidi(null);
       if (liveTracker.endActiveNote()) renderLiveTranscriptStrip();
-      updatePipelineViz(audioEl.currentTime || state.rollLastSec || 0, false);
+      updatePipelineViz(pauseSec, false);
     }
   });
   audioEl.addEventListener('play', () => {
@@ -4124,11 +4462,16 @@ function bindEvents(): void {
         .querySelectorAll('#rollModeSwitcher button')
         .forEach((x) => x.classList.toggle('is-active', x === b));
       pianoRoll.setMode(mode);
-      if (mode !== 'all' && !isStemDetected(mode)) {
+      const status = mode === 'all' ? true : isStemDetected(mode);
+      if (status === false) {
         const label = btn.textContent?.trim() || mode;
         const msg = `${label} was not detected in this track.`;
         setPianoRollNote(msg);
         setNotice(msg, 'info');
+      } else if (status === undefined) {
+        const label = btn.textContent?.trim() || mode;
+        const msg = `${label} is not separated in this 4-stem mode. Showing closest available notes.`;
+        setPianoRollNote(msg);
       } else {
         setPianoRollNote('');
       }
@@ -4148,7 +4491,11 @@ function bindEvents(): void {
     void audioEl.play();
   });
   el<HTMLSelectElement>('selSpeed').addEventListener('change', (ev) => {
-    audioEl.playbackRate = parseFloat((ev.target as HTMLSelectElement).value) || 1;
+    const speed = parseFloat((ev.target as HTMLSelectElement).value) || 1;
+    audioEl.playbackRate = speed;
+    if (synthEngine.isPlaying) {
+      resyncSynthIfPlaying(getCurrentPlaybackSec(), speed);
+    }
   });
 
   const scrubber = el<HTMLInputElement>('scrubber');
@@ -4177,11 +4524,11 @@ function bindEvents(): void {
     b.addEventListener('click', () => switchStem((b as HTMLButtonElement).dataset.stem || 'mix'));
   });
   el('btnLoopA').addEventListener('click', () => {
-    state.loopA = audioEl.currentTime || 0;
+    state.loopA = getCurrentPlaybackSec();
     updateLoop();
   });
   el('btnLoopB').addEventListener('click', () => {
-    state.loopB = audioEl.currentTime || 0;
+    state.loopB = getCurrentPlaybackSec();
     if (state.loopA !== null && state.loopB > state.loopA) state.loopOn = true;
     updateLoop();
   });
@@ -4234,9 +4581,7 @@ function bindEvents(): void {
     pushUndo();
     n.fret = f;
     n.midi_pitch = state.score.open_midi[n.string_number - 1] + f;
-    setDirty(true);
-    updateSelectionUi();
-    renderScore();
+    syncScoreViews();
   });
   el('edStartMinus').addEventListener('click', () => {
     if (!state.score || state.selIdx < 0) return;
@@ -4245,17 +4590,13 @@ function bindEvents(): void {
       0,
       state.score.tab_notes[state.selIdx].tick - 1,
     );
-    setDirty(true);
-    updateSelectionUi();
-    renderScore();
+    syncScoreViews();
   });
   el('edStartPlus').addEventListener('click', () => {
     if (!state.score || state.selIdx < 0) return;
     pushUndo();
     state.score.tab_notes[state.selIdx].tick += 1;
-    setDirty(true);
-    updateSelectionUi();
-    renderScore();
+    syncScoreViews();
   });
   el('edDurMinus').addEventListener('click', () => {
     if (!state.score || state.selIdx < 0) return;
@@ -4264,21 +4605,17 @@ function bindEvents(): void {
       1,
       state.score.tab_notes[state.selIdx].duration_ticks - 1,
     );
-    setDirty(true);
-    updateSelectionUi();
-    renderScore();
+    syncScoreViews();
   });
   el('edDurPlus').addEventListener('click', () => {
     if (!state.score || state.selIdx < 0) return;
     pushUndo();
     state.score.tab_notes[state.selIdx].duration_ticks += 1;
-    setDirty(true);
-    updateSelectionUi();
-    renderScore();
+    syncScoreViews();
   });
   el('edAdd').addEventListener('click', () => {
     if (!state.score) return;
-    const tick = secToTick(state.score, audioEl.currentTime || 0);
+    const tick = secToTick(state.score, getCurrentPlaybackSec());
     const sNum = Math.min(3, state.score.open_midi.length);
     const dup = state.score.tab_notes.findIndex(
       (n) => n.tick === tick && n.string_number === sNum,
@@ -4299,36 +4636,28 @@ function bindEvents(): void {
       velocity: 0.8,
     });
     state.selIdx = state.score.tab_notes.length - 1;
-    setDirty(true);
-    updateSelectionUi();
-    renderScore();
+    syncScoreViews();
   });
   el('edDel').addEventListener('click', () => {
     if (!state.score || state.selIdx < 0) return;
     pushUndo();
     state.score.tab_notes.splice(state.selIdx, 1);
     state.selIdx = Math.min(state.selIdx, state.score.tab_notes.length - 1);
-    setDirty(true);
-    updateSelectionUi();
-    renderScore();
+    syncScoreViews();
   });
   el('edUndo').addEventListener('click', () => {
     if (!state.score || !state.undoStack.length) return;
     state.redoStack.push(cloneTabs(state.score.tab_notes));
     state.score.tab_notes = state.undoStack.pop()!;
     state.selIdx = Math.min(state.selIdx, state.score.tab_notes.length - 1);
-    setDirty(true);
-    updateSelectionUi();
-    renderScore();
+    syncScoreViews();
   });
   el('edRedo').addEventListener('click', () => {
     if (!state.score || !state.redoStack.length) return;
     state.undoStack.push(cloneTabs(state.score.tab_notes));
     state.score.tab_notes = state.redoStack.pop()!;
     state.selIdx = Math.min(state.selIdx, state.score.tab_notes.length - 1);
-    setDirty(true);
-    updateSelectionUi();
-    renderScore();
+    syncScoreViews();
   });
   el('edAutoFret').addEventListener('click', () => void saveScore(true));
   el('edApplySave').addEventListener('click', () => void saveScore(false));

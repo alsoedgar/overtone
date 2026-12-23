@@ -26,6 +26,28 @@
       }
     },
     {
+      "name": "msvc-release",
+      "displayName": "MSVC 2019 Release (x64)",
+      "generator": "Visual Studio 16 2019",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build-msvc",
+      "cacheVariables": {
+        "OVERTONE_BUILD_TESTS": "ON",
+        "OVERTONE_BUILD_WEB": "ON"
+      }
+    },
+    {
+      "name": "msvc-debug",
+      "displayName": "MSVC 2019 Debug (x64)",
+      "generator": "Visual Studio 16 2019",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build-msvc-debug",
+      "cacheVariables": {
+        "OVERTONE_BUILD_TESTS": "ON",
+        "OVERTONE_BUILD_WEB": "ON"
+      }
+    },
+    {
       "name": "linux-release",
       "displayName": "Linux Release",
       "generator": "Ninja",
@@ -41,12 +63,26 @@
   "buildPresets": [
     { "name": "mingw-release", "configurePreset": "mingw-release" },
     { "name": "mingw-debug", "configurePreset": "mingw-debug" },
+    { "name": "msvc-release", "configurePreset": "msvc-release", "configuration": "Release" },
+    { "name": "msvc-debug", "configurePreset": "msvc-debug", "configuration": "Debug" },
     { "name": "linux-release", "configurePreset": "linux-release" }
   ],
   "testPresets": [
     {
       "name": "mingw-release",
       "configurePreset": "mingw-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "msvc-debug",
+      "configurePreset": "msvc-debug",
+      "configuration": "Debug",
       "output": { "outputOnFailure": true }
     },
     {

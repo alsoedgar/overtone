@@ -176,6 +176,7 @@ const state = {
   captionJob: 0,
   captionEngineAvailable: false,
   captionEnglishOnly: false,
+  captionStemUserChosen: false,
   transcribingTrack: false,
   useBrowserDecoder: false,
   spotifyUrl: '',
@@ -200,6 +201,7 @@ const state = {
     key: '',
   },
   rollMode: 'all' as RollMode,
+  rollArrangeMode: false,
   rollPlaying: false,
   rollSolo: false,
   rollLastSec: 0,
@@ -208,6 +210,7 @@ const state = {
   separatorName: '',
   transcriberName: '',
   deviceLabel: 'CPU',
+  gpuDeviceName: '',
   sampleRate: 44100,
   lastSnapshot: null as AnalysisSnapshot | null,
   lastWaveformArr: null as Float32Array | number[] | null,
@@ -737,18 +740,89 @@ function updateOnnxOption(
   available: boolean | undefined,
   baseLabel: string,
   fallbackValue: string,
+  onnxCompiled?: boolean,
+  modelFound?: boolean,
 ): void {
   const sel = el<HTMLSelectElement>(selectId);
   const opt = sel.querySelector('option[value="onnx"]') as HTMLOptionElement | null;
   if (!opt) return;
   if (available === false) {
     opt.disabled = true;
-    opt.textContent = `${baseLabel} (build w/ ONNX)`;
+    if (onnxCompiled === false) {
+      opt.textContent = `${baseLabel} (not built w/ ONNX)`;
+    } else if (modelFound === false) {
+      opt.textContent = `${baseLabel} (missing model)`;
+    } else {
+      opt.textContent = `${baseLabel} (not built w/ ONNX)`;
+    }
     if (sel.value === 'onnx') sel.value = fallbackValue;
   } else {
     opt.disabled = false;
     opt.textContent = baseLabel;
   }
+}
+
+function isGpuProviderName(raw: string): boolean {
+  const p = raw.trim();
+  if (!p) return false;
+  return /^(cuda|dml|directml|rocm|coreml|tensorrt|openvino|metal)/i.test(p);
+}
+
+function formatBackendLabel(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^Active:\s*/i, '')
+    .replace(/^ONNX:\s*/i, '')
+    .replace(/^Provider listed:\s*/i, '')
+    .trim();
+  if (!cleaned || /^dsp(\s*\/\s*cpu)?$/i.test(cleaned) || /^none$/i.test(cleaned)) return 'CPU';
+  if (/dml|directml/i.test(cleaned)) return 'DirectML';
+  if (/cuda/i.test(cleaned)) return 'CUDA';
+  if (/rocm/i.test(cleaned)) return 'ROCm';
+  if (/coreml/i.test(cleaned)) return 'CoreML';
+  if (/^cpu$/i.test(cleaned)) return 'CPU';
+  return cleaned;
+}
+
+function updateEngineBadge(): void {
+  const badge = document.getElementById('engineBadge');
+  if (!badge) return;
+  const info = state.pipelineInfo;
+  const rawSep = (
+    info?.separator ||
+    state.separatorName ||
+    el<HTMLSelectElement>('selSeparator').value ||
+    'hpss'
+  )
+    .trim()
+    .toLowerCase();
+  let sepLabel = 'HPSS';
+  if (rawSep.includes('htdemucs') && rawSep.includes('6')) {
+    sepLabel = 'HTDemucs 6s';
+  } else if (rawSep === 'onnx' || rawSep.includes('htdemucs')) {
+    const has6 =
+      state.availableStems.includes('piano') ||
+      state.availableStems.includes('guitar') ||
+      Object.prototype.hasOwnProperty.call(state.stemPresence, 'piano') ||
+      Object.prototype.hasOwnProperty.call(state.stemPresence, 'guitar');
+    sepLabel = has6 ? 'HTDemucs 6s' : 'HTDemucs';
+  } else if (rawSep === 'unet' || rawSep.includes('u-net')) {
+    sepLabel = 'U-Net';
+  }
+
+  const rawProv = (info?.provider || state.deviceLabel || 'CPU').trim();
+  const backendLabel = formatBackendLabel(rawProv);
+  const isGpu = isGpuProviderName(backendLabel);
+  badge.textContent = `${sepLabel} · ${backendLabel}`;
+  badge.classList.toggle('is-gpu', isGpu);
+
+  const gpuName = (info?.gpu_device_name || state.gpuDeviceName || '').trim();
+  const parts: string[] = [`${sepLabel} on ${backendLabel}`];
+  if (gpuName) parts.push(gpuName);
+  if (!isGpu || sepLabel === 'HPSS') {
+    parts.push('Run .\\scripts\\setup-onnx.ps1 for 6-stem piano & GPU');
+  }
+  badge.title = parts.join(' · ');
 }
 
 function updateToolStatus(st?: ServerStatus): void {
@@ -774,6 +848,7 @@ function updateToolStatus(st?: ServerStatus): void {
     onnxLabel.textContent = 'ONNX: --';
     updateOnnxOption('selSeparator', undefined, 'ONNX (HTDemucs)', 'hpss');
     updateOnnxOption('selTranscriber', undefined, 'ONNX (Basic Pitch)', 'poly');
+    updateEngineBadge();
     return;
   }
 
@@ -783,8 +858,22 @@ function updateToolStatus(st?: ServerStatus): void {
     typeof st.onnx_transcribe_available === 'boolean'
       ? st.onnx_transcribe_available
       : st.onnx_available;
-  updateOnnxOption('selSeparator', sepOnnxAvail, 'ONNX (HTDemucs)', 'hpss');
-  updateOnnxOption('selTranscriber', trOnnxAvail, 'ONNX (Basic Pitch)', 'poly');
+  updateOnnxOption(
+    'selSeparator',
+    sepOnnxAvail,
+    'ONNX (HTDemucs)',
+    'hpss',
+    st.onnx_compiled,
+    st.onnx_sep_model_found,
+  );
+  updateOnnxOption(
+    'selTranscriber',
+    trOnnxAvail,
+    'ONNX (Basic Pitch)',
+    'poly',
+    st.onnx_compiled,
+    st.onnx_transcribe_model_found,
+  );
 
   if (typeof st.ffmpeg_available === 'boolean') {
     const ffAuto = st.auto_detected_ffmpeg ? ' (auto-detected)' : '';
@@ -846,29 +935,60 @@ function updateToolStatus(st?: ServerStatus): void {
   }
 
   const provider = (st.onnx_provider ?? '').trim();
-  const gpuName = (st.gpu_device_name ?? '').trim();
+  const activeProvider = (st.pipeline_info?.provider ?? state.pipelineInfo?.provider ?? '').trim();
+  const gpuName = (
+    st.gpu_device_name ??
+    st.pipeline_info?.gpu_device_name ??
+    state.pipelineInfo?.gpu_device_name ??
+    ''
+  ).trim();
+  state.gpuDeviceName = gpuName;
+  const listedGpuProvider =
+    st.onnx_providers?.find((p) => isGpuProviderName(p))?.trim() ?? '';
+  const activeIsGpu = isGpuProviderName(activeProvider);
   const isGpu =
     st.onnx_gpu_available === true ||
-    (provider.length > 0 && provider.toUpperCase() !== 'CPU' && provider.toLowerCase() !== 'none');
-  if (isGpu && provider && provider.toLowerCase() !== 'none') {
+    activeIsGpu ||
+    isGpuProviderName(provider) ||
+    Boolean(listedGpuProvider);
+  const displayProvider =
+    (activeIsGpu ? activeProvider : '') ||
+    (isGpuProviderName(provider) ? provider : '') ||
+    listedGpuProvider ||
+    (provider && provider.toLowerCase() !== 'none' ? provider : 'GPU');
+  const setupHint = 'Run .\\scripts\\setup-onnx.ps1 for 6-stem piano & GPU';
+
+  if (activeIsGpu) {
     apply(
       onnxEl,
-      'is-warn',
-      `GPU provider ${provider} is listed; session use is not yet verified`,
+      'is-ok',
+      `Active: ${activeProvider}${gpuName ? ` (${gpuName})` : ''}`,
     );
-    onnxLabel.textContent = `Provider listed: ${provider}`;
-    state.deviceLabel = `Provider listed: ${provider}`;
-  } else if (provider.toUpperCase() === 'CPU' || st.onnx_available === true) {
+    onnxLabel.textContent = `Active: ${activeProvider}`;
+    state.deviceLabel = `Active: ${activeProvider}`;
+  } else if (isGpu) {
+    apply(
+      onnxEl,
+      'is-ok',
+      `ONNX: ${displayProvider}${gpuName ? ` (${gpuName})` : ''}`,
+    );
+    onnxLabel.textContent = `ONNX: ${displayProvider}`;
+    state.deviceLabel = `ONNX: ${displayProvider}`;
+  } else if (
+    provider.toUpperCase() === 'CPU' ||
+    st.onnx_available === true ||
+    st.onnx_compiled === true
+  ) {
     const cpuTip = gpuName
-      ? `ONNX CPU provider listed (hardware detected: ${gpuName})`
-      : 'ONNX CPU provider listed; no GPU provider listed';
+      ? `ONNX CPU provider (${gpuName}) · ${setupHint}`
+      : `ONNX CPU provider · ${setupHint}`;
     apply(onnxEl, 'is-warn', cpuTip);
     onnxLabel.textContent = 'ONNX: CPU';
     state.deviceLabel = 'ONNX: CPU';
   } else {
     const offTip = gpuName
-      ? `ONNX Runtime unavailable (detected ${gpuName}); built-in DSP pipelines are active`
-      : 'ONNX Runtime unavailable; built-in DSP pipelines are active';
+      ? `ONNX Runtime unavailable (detected ${gpuName}); built-in DSP pipelines are active. ${setupHint}`
+      : `ONNX Runtime unavailable; built-in DSP pipelines are active. ${setupHint}`;
     apply(onnxEl, 'is-off', offTip);
     onnxLabel.textContent = 'ONNX: off';
     state.deviceLabel = 'DSP / CPU';
@@ -962,14 +1082,54 @@ function applyStemPresence(
   return changed;
 }
 
-function setPianoRollNote(text: string): void {
+const ROLL_MODE_OPTIONS: ReadonlyArray<{ mode: RollMode; label: string }> = [
+  { mode: 'piano', label: 'Piano' },
+  { mode: 'guitar', label: 'Guitar' },
+  { mode: 'dropd', label: 'Drop D' },
+  { mode: 'bass', label: 'Bass' },
+  { mode: 'ukulele', label: 'Ukulele' },
+  { mode: 'vocals', label: 'Vocals' },
+];
+
+function setPianoRollArrangeMode(on: boolean, mode: RollMode): void {
+  const pr = pianoRoll as unknown as {
+    setArrangeMode?: (enabled: boolean) => void;
+    setMode: (m: string) => void;
+  };
+  pr.setArrangeMode?.(on);
+  pr.setMode(mode);
+}
+
+function getRollModeLabel(mode: string): string {
+  return ROLL_MODE_OPTIONS.find((o) => o.mode === mode)?.label ?? mode;
+}
+
+function setPianoRollNote(text: string, isArrange = false): void {
   const noteEl = el('pianoRollNote');
   if (!text.trim()) {
     noteEl.textContent = '';
     noteEl.classList.add('hidden');
+    noteEl.classList.remove('is-arrange');
   } else {
     noteEl.textContent = text;
     noteEl.classList.remove('hidden');
+    noteEl.classList.toggle('is-arrange', isArrange);
+  }
+}
+
+function updateCaptionStemUi(): void {
+  const sel = document.getElementById('captionStem') as HTMLSelectElement | null;
+  if (!sel) return;
+  const vocOpt = sel.querySelector('option[value="vocals"]') as HTMLOptionElement | null;
+  const vocalsExplicitlyAbsent = state.stemPresence['vocals'] === false;
+  const vocalsDetected = state.stemPresence['vocals'] === true;
+  if (vocOpt) {
+    vocOpt.disabled = vocalsExplicitlyAbsent;
+  }
+  if (vocalsExplicitlyAbsent && sel.value === 'vocals') {
+    sel.value = 'mix';
+  } else if (!state.captionStemUserChosen) {
+    sel.value = vocalsDetected ? 'vocals' : 'mix';
   }
 }
 
@@ -1007,21 +1167,78 @@ function updateStemDetectionUi(): void {
     switchStem('mix');
   }
 
+  const scoreInstruments = new Set<string>();
+  for (const n of state.score?.notes ?? []) {
+    const key = normalizeInstrumentKey(n.instrument);
+    if (key) scoreInstruments.add(key);
+  }
+  const isDropDTuning = /drop[\s_-]*d/i.test(state.score?.tuning_name ?? '');
+  const isRollModePresent = (mode: string): boolean => {
+    if (mode === 'all') return true;
+    if (mode === 'dropd') {
+      return (
+        isDropDTuning &&
+        (state.stemPresence['guitar'] === true ||
+          scoreInstruments.has('guitar') ||
+          scoreInstruments.has('dropd'))
+      );
+    }
+    return state.stemPresence[mode] === true || scoreInstruments.has(mode);
+  };
+
+  if (state.rollArrangeMode && isRollModePresent(state.rollMode)) {
+    state.rollArrangeMode = false;
+    setPianoRollArrangeMode(false, state.rollMode);
+    setPianoRollNote('');
+  } else if (!state.rollArrangeMode && state.rollMode !== 'all' && !isRollModePresent(state.rollMode)) {
+    state.rollMode = 'all';
+    setPianoRollArrangeMode(false, 'all');
+    setPianoRollNote('');
+  }
+
   document.querySelectorAll('#rollModeSwitcher button').forEach((b) => {
     const btn = b as HTMLButtonElement;
     const mode = btn.dataset.rollmode || 'all';
     const label = btn.textContent?.trim() || mode;
-    const status = mode === 'all' ? true : isStemDetected(mode);
-    btn.classList.toggle('is-not-detected', status === false);
-    btn.classList.toggle('is-unseparated', status === undefined);
-    if (status === false) {
-      btn.title = 'Not detected in this track';
-    } else if (status === undefined) {
-      btn.title = 'Not separated (4-stem)';
-    } else {
-      btn.title = `Show ${label}`;
-    }
+    const present = isRollModePresent(mode);
+    btn.hidden = mode !== 'all' && !present;
+    btn.disabled = false;
+    btn.classList.remove('is-not-detected', 'is-unseparated');
+    btn.classList.toggle('is-active', !state.rollArrangeMode && mode === state.rollMode);
+    btn.setAttribute('aria-pressed', String(!state.rollArrangeMode && mode === state.rollMode));
+    btn.title = present ? `Show ${label}` : '';
   });
+
+  const selArrange = document.getElementById('selRollArrange') as HTMLSelectElement | null;
+  if (selArrange) {
+    clearEl(selArrange);
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = 'Arrange for…';
+    selArrange.appendChild(placeholder);
+    let arrangeCount = 0;
+    for (const optDef of ROLL_MODE_OPTIONS) {
+      if (!isRollModePresent(optDef.mode)) {
+        const opt = document.createElement('option');
+        opt.value = optDef.mode;
+        opt.textContent = optDef.label;
+        selArrange.appendChild(opt);
+        arrangeCount += 1;
+      }
+    }
+    selArrange.hidden = arrangeCount === 0;
+    selArrange.value = state.rollArrangeMode ? state.rollMode : '';
+    selArrange.classList.toggle('is-active', state.rollArrangeMode);
+  }
+
+  document.querySelectorAll<HTMLElement>('.piano-roll-legend .legend-item').forEach((item) => {
+    const key = (item.dataset.legend || '').trim().toLowerCase();
+    if (!key) return;
+    const present = state.stemPresence[key] === true || scoreInstruments.has(key);
+    item.hidden = !present;
+  });
+
+  updateCaptionStemUi();
 }
 
 function updatePipelineVizMeta(): void {
@@ -1036,6 +1253,7 @@ function updatePipelineVizMeta(): void {
   parts.push(sep, tr);
   if (state.deviceLabel) parts.push(state.deviceLabel);
   metaEl.textContent = parts.join(' · ');
+  updateEngineBadge();
 }
 
 function updatePipelineViz(
@@ -1460,23 +1678,123 @@ function updateActiveLyric(sec: number): void {
 
 function refreshCaptionControls(): void {
   const btn = el<HTMLButtonElement>('captionTrack');
+  const ytBtn = document.getElementById('btnCaptionYoutube') as HTMLButtonElement | null;
   const lang = el<HTMLSelectElement>('selCapLang');
   const needsModel = state.captionEnglishOnly && !lang.value.startsWith('en-');
+  const isYoutube = state.activeMeta.provider === 'youtube';
   btn.disabled = !state.durationSec || !state.captionEngineAvailable ||
     state.liveCaptionsOn || state.transcribingTrack || needsModel;
   btn.textContent = state.transcribingTrack ? 'Transcribing…' : 'Transcribe track';
+  if (ytBtn) {
+    ytBtn.hidden = !isYoutube;
+    ytBtn.disabled = state.liveCaptionsOn || state.transcribingTrack || (!state.durationSec && !state.activeMeta.sourceUrl);
+  }
   lang.disabled = state.transcribingTrack;
   el<HTMLSelectElement>('captionStem').disabled = state.transcribingTrack;
   el<HTMLButtonElement>('btnLiveCaptions').disabled = state.transcribingTrack;
+  updateCaptionStemUi();
   let help = 'Whisper runs locally. Review sung words and timing before exporting.';
   if (!state.captionEngineAvailable) {
-    help = 'Local Whisper is unavailable. See the README for setup, or import timed lyrics.';
+    help = isYoutube
+      ? 'Local Whisper is unavailable. Try YouTube captions or import timed lyrics.'
+      : 'Local Whisper is unavailable. See the README for setup, or import timed lyrics.';
   } else if (needsModel) {
     help = 'This model supports English only. Set up the multilingual model in the README or import timed lyrics.';
   } else if (!state.durationSec) {
     help = 'Load a track or analyze a recording first.';
   }
   el('captionHelp').textContent = help;
+}
+
+async function fetchYoutubeCaptions(): Promise<void> {
+  if (state.lyricsEditorOpen) {
+    setNotice('Save your edits or close the editor before loading YouTube captions.', 'warn');
+    return;
+  }
+  const rev = state.sessionRev;
+  const job = ++state.captionJob;
+  const original = state.lyricLines;
+  state.transcribingTrack = true;
+  refreshCaptionControls();
+  setCapStatus('Fetching YouTube…', 'ok');
+  try {
+    const res = await apiFetch<
+      Partial<LyricsResponse> & { error?: string; code?: string; message?: string }
+    >('/api/captions/youtube', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_rev: rev,
+        language: el<HTMLSelectElement>('selCapLang').value.split('-')[0],
+        source_url: state.activeMeta.sourceUrl || undefined,
+      }),
+    });
+    if (job !== state.captionJob || rev !== state.sessionRev) return;
+    if (!res.ok) {
+      const errMsg = res.data?.error || res.data?.message || res.error || 'Could not fetch YouTube captions.';
+      const missingBin = /yt-?dlp/i.test(errMsg) || res.data?.code === 'no_ytdlp';
+      setCapStatus(missingBin ? 'yt-dlp missing' : 'Unavailable', 'warn');
+      setNotice(
+        missingBin
+          ? 'yt-dlp is required to fetch YouTube captions. Run start-overtone.bat or install yt-dlp, or try Transcribe track.'
+          : errMsg,
+        'warn',
+      );
+      return;
+    }
+    if (res.data?.session_rev !== undefined && res.data.session_rev !== rev) return;
+    const lines = Array.isArray(res.data?.lines)
+      ? res.data.lines
+          .filter((l) => typeof l?.text === 'string' && l.text.trim().length > 0)
+          .map((l) => ({
+            time_sec: Math.max(0, Number(l.time_sec) || 0),
+            ...(typeof l.end_sec === 'number' && Number.isFinite(l.end_sec)
+              ? { end_sec: l.end_sec }
+              : {}),
+            text: l.text.trim(),
+          }))
+          .sort((a, b) => a.time_sec - b.time_sec)
+      : [];
+    if (!lines.length) {
+      setCapStatus('No captions found', 'warn');
+      setNotice(
+        'No YouTube subtitles or auto-captions were found for this track. Try Transcribe track or import timed lyrics.',
+        'info',
+      );
+      return;
+    }
+    if (state.lyricsEditorOpen || state.lyricLines !== original) {
+      setCapStatus('Edits kept', 'warn');
+      setNotice('Captions changed while fetching. Your edits were kept.', 'info');
+      return;
+    }
+    if (original.length && !window.confirm('Replace the existing captions with YouTube captions?')) {
+      setCapStatus('Original kept');
+      return;
+    }
+    state.captionsVisible = true;
+    applyLyricsPayload({
+      ok: true,
+      session_rev: rev,
+      lines,
+      vocal_phrases: Array.isArray(res.data?.vocal_phrases)
+        ? res.data.vocal_phrases
+        : state.vocalPhrases,
+    });
+    if (await saveLyrics(lines, 'YouTube captions')) {
+      setNotice('YouTube captions loaded. Play or select a line to follow along.', 'ok');
+    }
+  } catch {
+    if (job === state.captionJob) {
+      setCapStatus('Error', 'err');
+      setNotice('Connection lost while fetching YouTube captions.', 'err');
+    }
+  } finally {
+    if (job === state.captionJob) {
+      state.transcribingTrack = false;
+      refreshCaptionControls();
+    }
+  }
 }
 
 async function transcribeTrack(): Promise<void> {
@@ -1508,8 +1826,14 @@ async function transcribeTrack(): Promise<void> {
     }
     const lines = res.data.lines;
     if (!lines.length) {
+      const currentStem = el<HTMLSelectElement>('captionStem').value;
+      const otherStemLabel = currentStem === 'vocals' ? 'Full mix' : 'Vocals only';
+      const ytHint = state.activeMeta.provider === 'youtube' ? ' or try YouTube captions' : '';
       setCapStatus('No speech detected', 'warn');
-      setNotice('No words detected. Try another stem or import timed lyrics.', 'info');
+      setNotice(
+        `No words detected. Try ${otherStemLabel}${ytHint}, or import timed lyrics.`,
+        'info',
+      );
       return;
     }
     if (state.lyricsEditorOpen || state.lyricLines !== original) {
@@ -2548,9 +2872,8 @@ async function fetchScore(): Promise<void> {
   }
   if (res.data.separator_name) state.separatorName = res.data.separator_name;
   if (res.data.transcriber_name) state.transcriberName = res.data.transcriber_name;
-  if (applyStemPresence(res.data.stem_presence, res.data.detected_stems)) {
-    updateStemDetectionUi();
-  }
+  applyStemPresence(res.data.stem_presence, res.data.detected_stems);
+  updateStemDetectionUi();
   pianoRoll.setScore(state.score);
   if (res.data.key?.name) {
     state.activeMeta.key = res.data.key.name;
@@ -2589,6 +2912,8 @@ async function applyStatus(st: ServerStatus): Promise<void> {
   if (changed) {
     ++state.captionJob;
     state.transcribingTrack = false;
+    state.captionStemUserChosen = false;
+    state.rollArrangeMode = false;
     window.clearTimeout(state.lyricsSaveTimer);
     state.lyricsDirtySave = false;
     stopLiveCaptions();
@@ -3978,7 +4303,7 @@ function showView(view: string): void {
   document.querySelectorAll<HTMLElement>('[data-screen]').forEach((panel) => {
     panel.hidden = panel.dataset.screen !== view;
   });
-  document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((button) => {
+  document.querySelectorAll<HTMLButtonElement>('[data-view]:not(#viewSwitcher [data-view])').forEach((button) => {
     button.setAttribute('aria-pressed', String(button.dataset.view === view));
   });
   if (view === 'score') renderScore();
@@ -4000,7 +4325,7 @@ function bindEvents(): void {
     setDrawer('capture');
     el('btnMic').focus();
   });
-  document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((button) => {
+  document.querySelectorAll<HTMLButtonElement>('[data-view]:not(#viewSwitcher [data-view])').forEach((button) => {
     button.addEventListener('click', () => showView(button.dataset.view!));
   });
   document.querySelectorAll<HTMLButtonElement>('[data-drawer]').forEach((button) => {
@@ -4275,6 +4600,10 @@ function bindEvents(): void {
   });
 
   el('captionTrack').addEventListener('click', () => void transcribeTrack());
+  document.getElementById('btnCaptionYoutube')?.addEventListener('click', () => void fetchYoutubeCaptions());
+  el<HTMLSelectElement>('captionStem').addEventListener('change', () => {
+    state.captionStemUserChosen = true;
+  });
   el('openReference').addEventListener('click', () => {
     const cached = state.spotifyMeta?.official_url === state.spotifyUrl ? state.spotifyMeta : null;
     renderSpotifyCard(cached ?? { official_url: state.spotifyUrl });
@@ -4509,27 +4838,55 @@ function bindEvents(): void {
       const btn = b as HTMLButtonElement;
       const mode = (btn.dataset.rollmode || 'all') as RollMode;
       state.rollMode = mode;
+      state.rollArrangeMode = false;
+      const selArrange = document.getElementById('selRollArrange') as HTMLSelectElement | null;
+      if (selArrange) {
+        selArrange.value = '';
+        selArrange.classList.remove('is-active');
+      }
       document
         .querySelectorAll('#rollModeSwitcher button')
-        .forEach((x) => x.classList.toggle('is-active', x === b));
-      pianoRoll.setMode(mode);
-      const status = mode === 'all' ? true : isStemDetected(mode);
-      if (status === false) {
-        const label = btn.textContent?.trim() || mode;
-        const msg = `${label} was not detected in this track.`;
-        setPianoRollNote(msg);
-        setNotice(msg, 'info');
-      } else if (status === undefined) {
-        const label = btn.textContent?.trim() || mode;
-        const msg = `${label} is not separated in this 4-stem mode. Showing closest available notes.`;
-        setPianoRollNote(msg);
-      } else {
-        setPianoRollNote('');
-      }
+        .forEach((x) => {
+          x.classList.toggle('is-active', x === b);
+          x.setAttribute('aria-pressed', String(x === b));
+        });
+      setPianoRollArrangeMode(false, mode);
+      setPianoRollNote('');
       if (state.rollPlaying) {
         startRollPlayFrom(state.rollLastSec || audioEl.currentTime || 0);
       }
     });
+  });
+
+  document.getElementById('selRollArrange')?.addEventListener('change', (ev) => {
+    const sel = ev.target as HTMLSelectElement;
+    const target = sel.value as RollMode | '';
+    if (!target) {
+      state.rollArrangeMode = false;
+      state.rollMode = 'all';
+      sel.classList.remove('is-active');
+      document.querySelectorAll('#rollModeSwitcher button').forEach((x) => {
+        const active = (x as HTMLButtonElement).dataset.rollmode === 'all';
+        x.classList.toggle('is-active', active);
+        x.setAttribute('aria-pressed', String(active));
+      });
+      setPianoRollArrangeMode(false, 'all');
+      setPianoRollNote('');
+    } else {
+      state.rollArrangeMode = true;
+      state.rollMode = target;
+      sel.classList.add('is-active');
+      document.querySelectorAll('#rollModeSwitcher button').forEach((x) => {
+        x.classList.remove('is-active');
+        x.setAttribute('aria-pressed', 'false');
+      });
+      setPianoRollArrangeMode(true, target);
+      const label = getRollModeLabel(target);
+      setPianoRollNote(`Arranged for ${label} (not detected as a separate stem)`, true);
+    }
+    if (state.rollPlaying) {
+      startRollPlayFrom(state.rollLastSec || audioEl.currentTime || 0);
+    }
   });
 
   el<HTMLSelectElement>('selRollLookahead').addEventListener('change', (ev) => {
@@ -4596,10 +4953,13 @@ function bindEvents(): void {
 
   document.querySelectorAll('#viewSwitcher button').forEach((b) => {
     b.addEventListener('click', () => {
-      state.scoreView = ((b as HTMLButtonElement).dataset.view || 'both') as ScoreViewMode;
-      document
-        .querySelectorAll('#viewSwitcher button')
-        .forEach((x) => x.classList.toggle('is-active', x === b));
+      const btn = b as HTMLButtonElement;
+      state.scoreView = (btn.dataset.scoreView || 'both') as ScoreViewMode;
+      document.querySelectorAll('#viewSwitcher button').forEach((x) => {
+        const active = x === b;
+        x.classList.toggle('is-active', active);
+        x.setAttribute('aria-pressed', String(active));
+      });
       renderScore();
     });
   });
@@ -4777,6 +5137,7 @@ async function boot(): Promise<void> {
   pianoRoll.setMode(state.rollMode);
   pianoRoll.setCapo(state.capo);
   pianoRoll.setLookAheadSec(Number(el<HTMLSelectElement>('selRollLookahead').value) || 3);
+  updateStemDetectionUi();
   pianoRoll.resize();
   pipelineViz.resize();
   updatePipelineVizMeta();

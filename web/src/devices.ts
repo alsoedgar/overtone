@@ -1,5 +1,11 @@
 import type { ServerStatus } from './types';
 
+const GPU_PROVIDERS = ['DML', 'CUDA', 'ROCM', 'CoreML'] as const;
+
+function isGpuProvider(provider: string): boolean {
+  return (GPU_PROVIDERS as readonly string[]).includes(provider);
+}
+
 function label(provider: string): string {
   switch (provider) {
     case 'none': return 'Idle';
@@ -29,7 +35,11 @@ export function describeDevices(status: Partial<ServerStatus>) {
   ];
   let tool = 'ONNX off';
   if (active !== 'none') {
-    tool = 'ONNX ' + (active === 'mixed' ? label(separator) + ' / ' + label(transcriber) : label(active));
+    tool = 'ONNX ' + (
+      active === 'mixed'
+        ? (separator !== transcriber ? label(separator) + ' / ' + label(transcriber) : label(separator))
+        : label(active)
+    );
     if (fallback) tool += ' fallback';
   } else if (status.onnx_available) {
     tool = 'ONNX ready';
@@ -41,11 +51,17 @@ export function describeDevices(status: Partial<ServerStatus>) {
   } else if (active === 'none' && status.onnx_available && status.onnx_candidate_provider) {
     details.push('Next ONNX preference ' + label(status.onnx_candidate_provider));
   }
-  if (status.gpu_device_name) details.push('Detected hardware ' + status.gpu_device_name);
+  if (status.gpu_device_name && !status.onnx_cpu_forced) {
+    details.push('Detected hardware ' + status.gpu_device_name);
+  }
+  const separatorGpu = isGpuProvider(separator);
+  const transcriberGpu = isGpuProvider(transcriber);
   return {
     separator, transcriber, summary, tool, details: details.join(' · '),
     separatorLabel: label(separator),
-    separatorGpu: ['DML', 'CUDA', 'ROCM', 'CoreML'].includes(separator),
+    separatorGpu,
+    transcriberGpu,
+    anyGpu: separatorGpu || transcriberGpu,
     tone: fallback ? 'is-warn' : active !== 'none' || status.onnx_available ? 'is-ok' : 'is-off',
   } as const;
 }

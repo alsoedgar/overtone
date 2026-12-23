@@ -28,7 +28,7 @@ interface ScheduledNoteItem {
   voice: string;
 }
 
-function normalizeSynthInstrument(raw?: string): string {
+export function normalizeSynthInstrument(raw?: string): string {
   const s = (raw ?? '').trim().toLowerCase();
   if (!s) return '';
   if (s === 'vocals' || s === 'vocal' || s === 'voice' || s === 'singing' || s === 'melody') {
@@ -45,17 +45,16 @@ function normalizeSynthInstrument(raw?: string): string {
   return 'other';
 }
 
-function filterScoreNotes(notes: ScoreNoteEvent[], filter: string): ScoreNoteEvent[] {
+export function filterScoreNotes(notes: ScoreNoteEvent[], filter: string): ScoreNoteEvent[] {
   const norm = normalizeSynthInstrument(filter);
   if (!norm || norm === 'all') return notes;
-  const exact = notes.filter((n) => {
+  return notes.filter((n) => {
     const inst = normalizeSynthInstrument(n.instrument);
     if (norm === 'guitar' || norm === 'dropd') {
       return inst === 'guitar' || inst === 'dropd';
     }
     return inst === norm;
   });
-  return exact.length > 0 ? exact : notes;
 }
 
 const kLookaheadSec = 0.25;
@@ -104,11 +103,17 @@ function schedulePitchBends(
   if (!bends.length) return;
   const rate = Math.max(0.25, speed);
   param.setValueAtTime(0, audioStart);
+  let lastRel = 0;
   for (const pt of bends) {
     const t = typeof pt.time_sec === 'number' ? pt.time_sec : noteStartSec;
     const rel = Math.max(0, (t - noteStartSec) / rate);
     const cents = clamp(Number(pt.cents) || 0, -1200, 1200);
-    param.linearRampToValueAtTime(cents, audioStart + rel);
+    if (rel <= 0.0001 || rel <= lastRel + 0.0001) {
+      param.setValueAtTime(cents, audioStart + Math.max(lastRel, rel));
+    } else {
+      param.linearRampToValueAtTime(cents, audioStart + rel);
+    }
+    lastRel = Math.max(lastRel, rel);
   }
 }
 
@@ -180,6 +185,12 @@ export class ScoreSynthEngine {
         filterNorm && filterNorm !== 'all'
           ? filterScoreNotes(opts.score.notes, filterNorm)
           : opts.score.notes;
+      if (!chosen.length) {
+        this.sortedNotes = [];
+        this.stop();
+        opts.onEnd?.();
+        return;
+      }
       this.sortedNotes = chosen
         .map((n) => {
           const t0 = Math.max(0, Number(n.start_sec) || 0);
@@ -405,6 +416,7 @@ export class ScoreSynthEngine {
       const osc = ctx.createOscillator();
       osc.type = mult === 1 ? 'triangle' : 'sine';
       osc.frequency.setValueAtTime(freq * mult, when);
+      schedulePitchBends(osc.detune, bends, noteStartSec, when, speed);
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.0001, when);
       g.gain.linearRampToValueAtTime(vel * amp, when + 0.007);

@@ -22,3 +22,9 @@ test('guitar short position', () => assert.equal(short(pos, 'guitar'), 'S2 F5'))
 const below = { ...pos, fret: 1, dispFret: 0, belowCapo: true };
 test('below capo position', () => assert.equal(label(below, 'guitar', 2), 'Str 2 Fret 1 (below capo)'));
 test('below capo short position', () => assert.equal(short(below, 'guitar'), 'S2 F1*'));
+test('full and all labels', () => {
+  assert.equal(label(null, 'full', 0), 'Full mix');
+  assert.equal(label(null, 'all', 0), 'Full mix');
+  assert.equal(short(null, 'full'), 'All');
+  assert.equal(short(null, 'all'), 'All');
+});

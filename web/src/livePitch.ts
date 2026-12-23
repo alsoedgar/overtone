@@ -76,6 +76,7 @@ export function formatPositionLabel(
   instrument: string,
   capo: number,
 ): string {
+  if (instrument === 'all' || instrument === 'full') return 'Full mix';
   if (instrument === 'piano') return 'Piano';
   if (instrument === 'vocals') return 'Vocal';
   if (!INSTRUMENT_OPEN_MIDI[instrument]) return 'Unknown';
@@ -88,6 +89,7 @@ export function formatPositionLabel(
 }
 
 export function formatPositionShort(pos: FretPosition | null, instrument: string): string {
+  if (instrument === 'all' || instrument === 'full') return 'All';
   if (instrument === 'piano') return 'Piano';
   if (instrument === 'vocals') return 'Vox';
   if (!INSTRUMENT_OPEN_MIDI[instrument]) return '?';

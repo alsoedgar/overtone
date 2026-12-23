@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <limits>
+#include <numbers>
 #include <unordered_map>
 #include <vector>
 
@@ -322,8 +323,10 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
     const std::size_t overlap_len = (seg_len > step) ? (seg_len - step) : 0u;
     const std::size_t fade = std::min<std::size_t>(seg_len / 2, overlap_len);
     for (std::size_t i = 0; i < fade; ++i) {
-      const float w =
-          static_cast<float>(i + 1) / static_cast<float>(fade + 1);
+      const double phase = std::numbers::pi_v<double> *
+                           (static_cast<double>(i) + 0.5) /
+                           static_cast<double>(fade);
+      const float w = static_cast<float>(0.5 * (1.0 - std::cos(phase)));
       win[i] = w;
       win[seg_len - 1 - i] = w;
     }
@@ -503,6 +506,38 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
     }
     if (buf.sample_rate != mix.sample_rate) {
       buf = overtone::core::ResampleAudio(buf, mix.sample_rate);
+    }
+    const std::size_t out_frames = buf.num_frames();
+    const std::size_t ch_count = static_cast<std::size_t>(buf.channels);
+    if (out_frames > 0 && ch_count > 0) {
+      constexpr double kDcThreshold = 1e-4;
+      constexpr float kPeakCeiling = 0.999f;
+      float peak = 0.0f;
+      for (std::size_t ch = 0; ch < ch_count; ++ch) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < out_frames; ++i) {
+          const std::size_t idx = i * ch_count + ch;
+          const float s = finite_or_zero(buf.samples[idx]);
+          buf.samples[idx] = s;
+          sum += static_cast<double>(s);
+        }
+        const double mean = sum / static_cast<double>(out_frames);
+        const float dc =
+            (std::abs(mean) > kDcThreshold) ? static_cast<float>(mean) : 0.0f;
+        for (std::size_t i = 0; i < out_frames; ++i) {
+          const std::size_t idx = i * ch_count + ch;
+          const float s = buf.samples[idx] - dc;
+          buf.samples[idx] = s;
+          const float a = std::abs(s);
+          if (a > peak) peak = a;
+        }
+      }
+      if (peak > kPeakCeiling && std::isfinite(peak)) {
+        const float gain = kPeakCeiling / peak;
+        for (float& s : buf.samples) {
+          s *= gain;
+        }
+      }
     }
     return buf;
   };

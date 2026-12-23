@@ -141,7 +141,12 @@ export interface AnalysisSnapshot {
 
 export interface ServerStatus {
   session_rev: number;
+  active_track_id?: string;
   track_title: string;
+  artist?: string;
+  thumbnail_url?: string;
+  source_url?: string;
+  provider?: string;
   duration_sec: number;
   sample_rate: number;
   channels?: number;
@@ -161,7 +166,29 @@ export interface ServerStatus {
   onnx_transcribe_available?: boolean;
   onnx_provider?: string;
   onnx_gpu_available?: boolean;
+  gpu_device_name?: string;
   supported_providers?: string[];
+}
+
+export interface TrackSummary {
+  id: string;
+  title: string;
+  artist?: string;
+  thumbnail_url?: string;
+  source_url?: string;
+  provider?: string;
+  duration_sec: number;
+  bpm: number;
+  key?: string;
+  instrument: string;
+  separator: string;
+  transcriber: string;
+}
+
+export interface TracksResponse {
+  ok: boolean;
+  active_id: string;
+  tracks: TrackSummary[];
 }
 
 export interface ImportUrlLink {
@@ -178,6 +205,7 @@ export interface ImportUrlResponse {
   title?: string;
   artist?: string;
   thumbnail_url?: string;
+  source_url?: string;
   official_url?: string;
   youtube_search_url?: string;
   supports_live_tab_capture?: boolean;
@@ -185,6 +213,7 @@ export interface ImportUrlResponse {
   message?: string;
   error?: string;
   session_rev?: number;
+  active_track_id?: string;
   track_title?: string;
   duration_sec?: number;
   sample_rate?: number;
@@ -194,6 +223,7 @@ export interface ImportUrlResponse {
   separator?: string;
   transcriber?: string;
   fallback_note?: string;
+  stems?: string[];
   ffmpeg_available?: boolean;
   ytdlp_allowed?: boolean;
   ytdlp_available?: boolean;
@@ -204,6 +234,7 @@ export interface ImportUrlResponse {
   onnx_transcribe_available?: boolean;
   onnx_provider?: string;
   onnx_gpu_available?: boolean;
+  gpu_device_name?: string;
   supported_providers?: string[];
 }
 

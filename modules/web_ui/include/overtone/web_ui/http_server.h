@@ -56,6 +56,13 @@ struct ByteRange {
   std::uint64_t end = 0;
 };
 
+struct TrackMeta {
+  std::string artist;
+  std::string thumbnail_url;
+  std::string source_url;
+  std::string provider;
+};
+
 bool ParseHttpRequest(const std::string& raw, HttpRequest* out_req);
 ByteRange ParseHttpByteRange(const std::string& range_header,
                              std::uint64_t total_len);
@@ -81,7 +88,14 @@ class WebServer {
   bool running() const { return running_.load(); }
 
  private:
+  static constexpr std::size_t kMaxLibraryTracks = 8;
   using WavBytesPtr = std::shared_ptr<const std::vector<std::uint8_t>>;
+  struct TrackEntry {
+    std::string id;
+    std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer;
+    std::vector<overtone::analysis::LyricLine> lyrics;
+    TrackMeta meta;
+  };
   struct ClientEntry {
     SocketHandle sock = kInvalidSocket;
     std::atomic<bool> done{false};
@@ -102,6 +116,10 @@ class WebServer {
   std::string BuildProgressJson();
   void HandleLyricsGet(SocketHandle client);
   void HandleLyricsPost(SocketHandle client, const HttpRequest& req);
+  void HandleTracksGet(SocketHandle client);
+  void HandleTracksSelect(SocketHandle client, const HttpRequest& req);
+  void HandleTracksDelete(SocketHandle client, const HttpRequest& req);
+  void RemoveActiveTrackAndRespond(SocketHandle client);
 
   void PlaybackLoop();
   void AcceptLoop();
@@ -126,18 +144,29 @@ class WebServer {
   void FinalizeImportedAudio(SocketHandle client, const std::string& path,
                              const std::string& title,
                              const std::string& instrument,
-                             const std::string& sep, const std::string& tr);
+                             const std::string& sep, const std::string& tr,
+                             const TrackMeta& meta = {});
 
   std::shared_ptr<overtone::analysis::LiveAnalyzer> GetActiveAnalyzer(
-      std::uint64_t* out_rev = nullptr);
+      std::uint64_t* out_rev = nullptr, std::string* out_id = nullptr,
+      TrackMeta* out_meta = nullptr);
   WavBytesPtr GetOrEncodeStemWav(const std::string& stem);
   std::uint64_t EstimateStemWavBytes(const std::string& stem,
                                      std::uint64_t* out_rev);
   std::string BuildStatusJson(
       std::uint64_t rev,
-      const overtone::analysis::LiveAnalyzer& analyzer) const;
-  void ReplaceSession(std::shared_ptr<overtone::analysis::LiveAnalyzer> next);
+      const overtone::analysis::LiveAnalyzer& analyzer,
+      const std::string& active_track_id, const TrackMeta& meta) const;
+  std::string BuildTracksJson();
+  std::string MakeUniqueTrackIdLocked() const;
+  void AddOrReplaceTrack(
+      std::shared_ptr<overtone::analysis::LiveAnalyzer> next,
+      const TrackMeta& meta = {});
+  void ReplaceSession(std::shared_ptr<overtone::analysis::LiveAnalyzer> next,
+                      bool preserve_lyrics = false);
   std::string CurrentSnapshotJson();
+  std::string DefaultSeparatorBackend() const;
+  std::string DefaultTranscriberBackend() const;
   std::string ResolveModelPath(const std::string& backend,
                                bool is_separator) const;
   bool ValidatePipelineSelection(const std::string& instrument,
@@ -156,6 +185,9 @@ class WebServer {
   std::atomic<bool> import_busy_{false};
   std::thread playback_thread_;
   std::thread accept_thread_;
+  std::thread gpu_probe_thread_;
+  mutable std::mutex gpu_mutex_;
+  std::string gpu_device_name_;
   std::mutex clients_mutex_;
   std::vector<std::unique_ptr<ClientEntry>> clients_;
 
@@ -164,6 +196,9 @@ class WebServer {
   std::mutex progress_mutex_;
   JobProgress progress_;
   std::shared_ptr<overtone::analysis::LiveAnalyzer> active_analyzer_;
+  std::vector<TrackEntry> tracks_;
+  std::string active_track_id_;
+  TrackMeta active_meta_;
   std::uint64_t session_rev_ = 1;
   std::unordered_map<std::string, WavBytesPtr> stem_wav_cache_;
   std::vector<overtone::analysis::LyricLine> lyrics_;

@@ -429,6 +429,12 @@ OVT_TEST(audio_format_detection_magic_and_extension) {
                               'y', 'p', 'M', '4',  'A', ' '};
   OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(m4a, sizeof(m4a)) ==
                   AudioFormat::kM4a);
+  const std::uint8_t mp4_isom[] = {0,   0,   0,   0x20, 'f', 't',
+                                   'y', 'p', 'i', 's',  'o', 'm'};
+  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(mp4_isom, sizeof(mp4_isom)) ==
+                  AudioFormat::kM4a);
+  OVT_EXPECT_EQ(std::string(overtone::core::AudioFormatName(AudioFormat::kM4a)),
+                std::string("M4A"));
 
   const std::uint8_t unknown[] = {1, 2, 3, 4};
   OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(unknown, sizeof(unknown)) ==
@@ -510,6 +516,17 @@ OVT_TEST(audio_io_wav_and_ffmpeg_fallback) {
   OVT_EXPECT_TRUE(err_msg.find("MP3") != std::string::npos);
   OVT_EXPECT_TRUE(err_msg.find("WAV") != std::string::npos);
 
+  err_msg.clear();
+  try {
+    DecodeOptions no_ff;
+    no_ff.allow_ffmpeg = false;
+    (void)ReadAudio("sample.m4a", no_ff);
+  } catch (const std::exception& e) {
+    err_msg = e.what();
+  }
+  OVT_EXPECT_TRUE(err_msg.find("M4A") != std::string::npos);
+  OVT_EXPECT_TRUE(err_msg.find("WAV") != std::string::npos);
+
   if (IsFfmpegAvailable()) {
     FfmpegDecoder decoder;
     const auto tmp_src =
@@ -523,6 +540,14 @@ OVT_TEST(audio_io_wav_and_ffmpeg_fallback) {
     OVT_EXPECT_EQ(ff_buf.sample_rate, 16000);
     OVT_EXPECT_EQ(ff_buf.channels, 1);
     OVT_EXPECT_TRUE(ff_buf.num_frames() > 0);
+
+    // Verify ffmpeg-based metadata probe fallback when ffprobe is unavailable.
+    DecodeOptions fallback_opts;
+    fallback_opts.ffprobe_path = "ovt_nonexistent_ffprobe_9f8e7d";
+    const AudioBuffer probed_buf = decoder.Decode(tmp_src, fallback_opts);
+    OVT_EXPECT_EQ(probed_buf.sample_rate, src.sample_rate);
+    OVT_EXPECT_EQ(probed_buf.channels, src.channels);
+    OVT_EXPECT_TRUE(probed_buf.num_frames() > 0);
     std::filesystem::remove(tmp_src);
   } else {
     FfmpegDecoder decoder;

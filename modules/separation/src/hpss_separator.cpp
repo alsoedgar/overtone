@@ -490,15 +490,38 @@ HpssDiagnostics RunSeparate(const AudioBuffer& mix, const HpssConfig& cfg,
   std::vector<float> center_w;
   if (is_stereo) {
     center_w.resize(total_bins, 0.5f);
-    for (std::size_t idx = 0; idx < total_bins; ++idx) {
-      const std::complex<float> xl = hpss.specs[0].data[idx];
-      const std::complex<float> xr = hpss.specs[1].data[idx];
+    auto mid_total_power = [&](std::size_t pos) {
+      const std::complex<float> xl = hpss.specs[0].data[pos];
+      const std::complex<float> xr = hpss.specs[1].data[pos];
       const std::complex<float> mid = 0.5f * (xl + xr);
       const std::complex<float> side = 0.5f * (xl - xr);
       const float mid_pow = std::norm(mid);
-      const float total_pow = mid_pow + std::norm(side);
-      center_w[idx] =
-          (total_pow > kMidSidePowerEpsilon) ? (mid_pow / total_pow) : 0.5f;
+      return std::pair<float, float>{mid_pow, mid_pow + std::norm(side)};
+    };
+    for (int f = 0; f < num_frames; ++f) {
+      const int f_prev = std::max(0, f - 1);
+      const int f_next = std::min(num_frames - 1, f + 1);
+      const std::size_t row = static_cast<std::size_t>(f) * bins_sz;
+      const std::size_t row_prev = static_cast<std::size_t>(f_prev) * bins_sz;
+      const std::size_t row_next = static_cast<std::size_t>(f_next) * bins_sz;
+      for (int b = 0; b < num_bins; ++b) {
+        const std::size_t bs = static_cast<std::size_t>(b);
+        const std::size_t idx = row + bs;
+        // 3-frame temporal smoothing reduces bin-to-bin phase chatter while
+        // quadratic center focus suppresses panned guitar/key bleed in vocals.
+        const auto [mp_p, tp_p] = mid_total_power(row_prev + bs);
+        const auto [mp_c, tp_c] = mid_total_power(idx);
+        const auto [mp_n, tp_n] = mid_total_power(row_next + bs);
+        const float mid_pow = 0.25f * mp_p + 0.5f * mp_c + 0.25f * mp_n;
+        const float total_pow = 0.25f * tp_p + 0.5f * tp_c + 0.25f * tp_n;
+        float cw = 0.5f;
+        if (std::isfinite(mid_pow) && std::isfinite(total_pow) &&
+            total_pow > kMidSidePowerEpsilon) {
+          const float ratio = std::clamp(mid_pow / total_pow, 0.0f, 1.0f);
+          cw = ratio * ratio;
+        }
+        center_w[idx] = cw;
+      }
     }
   }
 

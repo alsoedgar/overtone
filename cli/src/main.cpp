@@ -1103,10 +1103,24 @@ int CmdServe(int argc, char** argv) {
   LiveAnalyzerConfig cfg;
   cfg.track_title = has_audio_arg ? fs::path(audio_path).stem().string()
                                   : "Demo C Major";
-  cfg.separator_backend = GetFlagValue(argc, argv, "--sep", "hpss");
+  const std::string auto_sep_model = DiscoverOnnxModelPath(true, {});
+  const std::string auto_tr_model = DiscoverOnnxModelPath(false, {});
+  const std::string default_sep =
+      (OnnxDemucsSeparator::IsAvailable() && !auto_sep_model.empty()) ? "onnx"
+                                                                      : "hpss";
+  const std::string default_tr =
+      (OnnxBasicPitchTranscriber::IsAvailable() && !auto_tr_model.empty())
+          ? "onnx"
+          : "poly";
+  cfg.separator_backend = HasFlag(argc, argv, "--sep")
+                              ? GetFlagValue(argc, argv, "--sep", "hpss")
+                              : default_sep;
   cfg.separator_model_path = ResolveModelPath(
       cfg.separator_backend, explicit_sep_model, OVT_DEFAULT_UNET_MODEL, true);
-  cfg.transcriber_backend = GetFlagValue(argc, argv, "--transcribe", "poly");
+  cfg.transcriber_backend =
+      HasFlag(argc, argv, "--transcribe")
+          ? GetFlagValue(argc, argv, "--transcribe", "poly")
+          : default_tr;
   cfg.transcriber_model_path = ResolveModelPath(
       cfg.transcriber_backend, explicit_tr_model, OVT_DEFAULT_CNN_MODEL, false);
   cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
@@ -1119,13 +1133,24 @@ int CmdServe(int argc, char** argv) {
     ValidateOnnxTranscriber(cfg.transcriber_model_path);
   }
 
+  std::string startup_provider = "none";
+  bool startup_gpu = false;
+  if (OnnxDemucsSeparator::IsAvailable()) {
+    startup_provider = OnnxDemucsSeparator::DetectExecutionProvider();
+    startup_gpu = OnnxDemucsSeparator::IsGpuAvailable();
+  } else if (OnnxBasicPitchTranscriber::IsAvailable()) {
+    startup_provider = OnnxBasicPitchTranscriber::DetectExecutionProvider();
+    startup_gpu = OnnxBasicPitchTranscriber::IsGpuAvailable();
+  }
+
   overtone::core::DecodeOptions dopts;
   dopts.ffmpeg_path = ffmpeg_path;
   const AudioBuffer mix =
       has_audio_arg ? ReadAudio(audio_path, dopts) : BuildDemoMix();
   std::cout << "Analyzing \"" << cfg.track_title << "\" via "
             << cfg.separator_backend << " + " << cfg.transcriber_backend
-            << "...\n";
+            << " (provider=" << startup_provider
+            << ", gpu=" << (startup_gpu ? "yes" : "no") << ")...\n";
   auto analyzer = std::make_shared<LiveAnalyzer>(mix, cfg);
 
   overtone::web_ui::WebServerConfig wcfg;
@@ -1188,6 +1213,10 @@ int CmdServe(int argc, char** argv) {
   } else {
     std::cout << "URL import disabled (--no-ytdlp).\n";
   }
+  std::cout << "Backends: separator=" << cfg.separator_backend
+            << " | transcriber=" << cfg.transcriber_backend
+            << " | provider=" << startup_provider
+            << " | gpu=" << (startup_gpu ? "yes" : "no") << "\n";
   std::cout << "Tools: yt-dlp=" << (ytdlp_ok ? ytdlp_path : "not found")
             << " | ffmpeg=" << (ffmpeg_ok ? ffmpeg_path : "not found")
             << " | onnx_sep="

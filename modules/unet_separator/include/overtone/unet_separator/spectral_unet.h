@@ -80,6 +80,9 @@ class SpectralUNet {
   // Input shape: [N, 1, H, W] with H, W >= 4 and divisible by 4.
   // Output shape: [N, 4, H, W] with mask values in (0, 1).
   overtone::ml::Tensor Forward(const overtone::ml::Tensor& input);
+  // Thread-safe inference pass without caching training activations.
+  overtone::ml::Tensor ForwardInference(
+      const overtone::ml::Tensor& input) const;
   overtone::ml::Tensor Backward(const overtone::ml::Tensor& d_out);
 
   std::vector<overtone::ml::Parameter*> Parameters();

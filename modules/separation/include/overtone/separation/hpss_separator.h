@@ -22,6 +22,9 @@ struct HpssConfig {
   // Harmonic mid-band vocal routing weight for mono mixes, in [0.0f, 1.0f].
   // Stereo mixes use mid/side center power weighting instead.
   float mono_vocal_weight = 0.6f;
+  // When true, extends the vocal band upper taper to capture sibilance
+  // (~4-8.8 kHz) while keeping the default baseline unchanged when false.
+  bool include_vocal_sibilance = false;
 };
 
 struct HpssResult {

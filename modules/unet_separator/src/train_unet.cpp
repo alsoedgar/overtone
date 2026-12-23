@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <numbers>
 #include <numeric>
 #include <random>
 #include <string>
@@ -51,6 +53,7 @@ struct TrainArgs {
   float mag_weight = 0.0f;
   int stride_frames = 0;  // 0 uses config.patch_frames.
   bool augment = false;
+  bool cosine_lr = false;
   std::string output = "modules/unet_separator/models/unet_synth.ovtmlw";
 };
 
@@ -105,6 +108,8 @@ ParseStatus ParseArgs(int argc, char** argv, TrainArgs& args) {
       args.stride_frames = std::atoi(v);
     } else if (flag == "--augment") {
       args.augment = true;
+    } else if (flag == "--cosine-lr") {
+      args.cosine_lr = true;
     } else if (flag == "--output") {
       const char* v = need_value("--output");
       if (!v) return ParseStatus::kError;
@@ -112,7 +117,7 @@ ParseStatus ParseArgs(int argc, char** argv, TrainArgs& args) {
     } else if (flag == "--help" || flag == "-h") {
       std::cout << "Usage: train_unet [--epochs N] [--train-clips N] "
                    "[--val-clips N] [--lr F] [--seed U] [--duration SEC] "
-                   "[--mag-weight F] [--stride N] [--augment] "
+                   "[--mag-weight F] [--stride N] [--augment] [--cosine-lr] "
                    "[--output PATH]\n";
       return ParseStatus::kHelp;
     } else {
@@ -141,73 +146,102 @@ float WeightedMaskMseLoss(const Tensor& pred, const Tensor& target,
   d_pred = Tensor(pred.n, pred.c, pred.h, pred.w);
   const std::size_t hw =
       static_cast<std::size_t>(pred.h) * static_cast<std::size_t>(pred.w);
+  const std::size_t c_sz = static_cast<std::size_t>(pred.c);
   double weighted_sq_sum = 0.0;
-  double weight_sum = 0.0;
+  double weight_sum_per_ch = 0.0;
+  // Compute w once per TF pixel across all channels instead of C times.
   for (int ni = 0; ni < pred.n; ++ni) {
     const std::size_t in_base = static_cast<std::size_t>(ni) * hw;
-    for (int ci = 0; ci < pred.c; ++ci) {
-      const std::size_t out_base =
-          (static_cast<std::size_t>(ni) * static_cast<std::size_t>(pred.c) +
-           static_cast<std::size_t>(ci)) *
-          hw;
-      for (std::size_t p = 0; p < hw; ++p) {
-        const float w = 0.1f + mag_weight * input_mag.data[in_base + p];
-        const float diff = pred.data[out_base + p] - target.data[out_base + p];
+    const std::size_t n_base = static_cast<std::size_t>(ni) * c_sz * hw;
+    for (std::size_t p = 0; p < hw; ++p) {
+      const float w = 0.1f + mag_weight * input_mag.data[in_base + p];
+      weight_sum_per_ch += static_cast<double>(w);
+      for (std::size_t ci = 0; ci < c_sz; ++ci) {
+        const std::size_t idx = n_base + ci * hw + p;
+        const float diff = pred.data[idx] - target.data[idx];
         weighted_sq_sum += static_cast<double>(w * diff * diff);
-        weight_sum += static_cast<double>(w);
+        d_pred.data[idx] = w * diff;
       }
     }
   }
+  const double weight_sum = weight_sum_per_ch * static_cast<double>(pred.c);
   const float scale =
       (weight_sum > 0.0) ? static_cast<float>(2.0 / weight_sum) : 0.0f;
-  for (int ni = 0; ni < pred.n; ++ni) {
-    const std::size_t in_base = static_cast<std::size_t>(ni) * hw;
-    for (int ci = 0; ci < pred.c; ++ci) {
-      const std::size_t out_base =
-          (static_cast<std::size_t>(ni) * static_cast<std::size_t>(pred.c) +
-           static_cast<std::size_t>(ci)) *
-          hw;
-      for (std::size_t p = 0; p < hw; ++p) {
-        const float w = 0.1f + mag_weight * input_mag.data[in_base + p];
-        const float diff = pred.data[out_base + p] - target.data[out_base + p];
-        d_pred.data[out_base + p] = scale * w * diff;
-      }
-    }
+  for (float& g : d_pred.data) {
+    g *= scale;
   }
   return (weight_sum > 0.0) ? static_cast<float>(weighted_sq_sum / weight_sum)
                             : 0.0f;
 }
 
-float EvaluateMaskLoss(SpectralUNet& model,
-                       const std::vector<SpectralPatchSample>& patches) {
-  if (patches.empty()) return 0.0f;
-  double sum = 0.0;
+struct ValMetrics {
+  float weighted_loss = 0.0f;
+  float unweighted_mse = 0.0f;
+};
+
+ValMetrics EvaluateMaskLoss(const SpectralUNet& model,
+                            const std::vector<SpectralPatchSample>& patches,
+                            float mag_weight) {
+  if (patches.empty()) return {};
+  double weighted_sum = 0.0;
+  double unweighted_sum = 0.0;
   Tensor d_pred;
   for (const SpectralPatchSample& p : patches) {
-    const Tensor pred = model.Forward(p.input);
-    sum += static_cast<double>(MseLoss(pred, p.target, d_pred));
+    const Tensor pred = model.ForwardInference(p.input);
+    unweighted_sum += static_cast<double>(MseLoss(pred, p.target, d_pred));
+    if (mag_weight > 0.0f) {
+      weighted_sum += static_cast<double>(WeightedMaskMseLoss(
+          pred, p.target, p.input, mag_weight, d_pred));
+    }
   }
-  return static_cast<float>(sum / static_cast<double>(patches.size()));
+  const double inv = 1.0 / static_cast<double>(patches.size());
+  const float unweighted = static_cast<float>(unweighted_sum * inv);
+  const float weighted =
+      (mag_weight > 0.0f) ? static_cast<float>(weighted_sum * inv) : unweighted;
+  return {weighted, unweighted};
 }
 
-std::array<double, kNumStems> EvaluateDatasetSdr(
-    const SpectralUNet& model, const UNetConfig& config,
-    const std::vector<SyntheticClip>& clips) {
-  std::array<double, kNumStems> sums = {0.0, 0.0, 0.0, 0.0};
-  if (clips.empty()) return sums;
+struct EvalSummary {
+  std::array<double, kNumStems> stem_sdr = {0.0, 0.0, 0.0, 0.0};
+  double mute_vocals_sdr = 0.0;
+  double half_vocals_sdr = 0.0;
+};
+
+EvalSummary EvaluateDatasetSdr(const SpectralUNet& model,
+                               const UNetConfig& config,
+                               const std::vector<SyntheticClip>& clips) {
+  EvalSummary out;
+  if (clips.empty()) return out;
   const UNetSeparator sep(model, config);
   for (const SyntheticClip& clip : clips) {
     const StemSet est = sep.Separate(clip.mix);
-    sums[kStemVocals] += EvaluateSdrDb(clip.stems.vocals, est.vocals);
-    sums[kStemBass] += EvaluateSdrDb(clip.stems.bass, est.bass);
-    sums[kStemDrums] += EvaluateSdrDb(clip.stems.drums, est.drums);
-    sums[kStemOther] += EvaluateSdrDb(clip.stems.other, est.other);
+    out.stem_sdr[kStemVocals] += EvaluateSdrDb(clip.stems.vocals, est.vocals);
+    out.stem_sdr[kStemBass] += EvaluateSdrDb(clip.stems.bass, est.bass);
+    out.stem_sdr[kStemDrums] += EvaluateSdrDb(clip.stems.drums, est.drums);
+    out.stem_sdr[kStemOther] += EvaluateSdrDb(clip.stems.other, est.other);
+
+    overtone::core::AudioBuffer ref_mute = clip.mix;
+    overtone::core::AudioBuffer est_mute = clip.mix;
+    overtone::core::AudioBuffer ref_half = clip.mix;
+    overtone::core::AudioBuffer est_half = clip.mix;
+    for (std::size_t i = 0; i < clip.mix.samples.size(); ++i) {
+      const float rv = clip.stems.vocals.samples[i];
+      const float ev = est.vocals.samples[i];
+      ref_mute.samples[i] -= rv;
+      est_mute.samples[i] -= ev;
+      ref_half.samples[i] -= 0.5f * rv;
+      est_half.samples[i] -= 0.5f * ev;
+    }
+    out.mute_vocals_sdr += EvaluateSdrDb(ref_mute, est_mute);
+    out.half_vocals_sdr += EvaluateSdrDb(ref_half, est_half);
   }
   const double inv_n = 1.0 / static_cast<double>(clips.size());
-  for (double& v : sums) {
+  for (double& v : out.stem_sdr) {
     v *= inv_n;
   }
-  return sums;
+  out.mute_vocals_sdr *= inv_n;
+  out.half_vocals_sdr *= inv_n;
+  return out;
 }
 
 std::array<double, kNumStems> EvaluateOracleIrmSdr(
@@ -310,7 +344,7 @@ void PrintSdrLine(const char* label,
   std::cout << " | mean=" << std::fixed << std::setprecision(2) << mean << "\n";
 }
 
-void PrintStemMaskStats(SpectralUNet& model,
+void PrintStemMaskStats(const SpectralUNet& model,
                         const std::vector<SpectralPatchSample>& patches) {
   if (patches.empty()) return;
   std::array<double, kNumStems> mse = {0.0, 0.0, 0.0, 0.0};
@@ -318,7 +352,7 @@ void PrintStemMaskStats(SpectralUNet& model,
   std::array<double, kNumStems> p_mean = {0.0, 0.0, 0.0, 0.0};
   std::size_t count = 0;
   for (const SpectralPatchSample& patch : patches) {
-    const Tensor pred = model.Forward(patch.input);
+    const Tensor pred = model.ForwardInference(patch.input);
     const std::size_t hw =
         static_cast<std::size_t>(pred.h) * static_cast<std::size_t>(pred.w);
     for (int s = 0; s < kNumStems; ++s) {
@@ -398,32 +432,57 @@ int main(int argc, char** argv) {
             << " train_patches=" << train_patches.size()
             << " val_patches=" << val_patches.size()
             << " epochs=" << args.epochs << " lr=" << args.lr
+            << " cosine_lr=" << (args.cosine_lr ? "on" : "off")
             << " mag_weight=" << args.mag_weight
             << " stride=" << train_stride << " seed=" << args.seed << "\n";
 
-  const float init_val_loss = EvaluateMaskLoss(model, val_patches);
-  const auto init_sdr = EvaluateDatasetSdr(model, config, val_clips);
+  const ValMetrics init_val =
+      EvaluateMaskLoss(model, val_patches, args.mag_weight);
+  const EvalSummary init_eval = EvaluateDatasetSdr(model, config, val_clips);
   const auto oracle_sdr = EvaluateOracleIrmSdr(config, mapping, val_clips);
   PrintSdrLine("Oracle", oracle_sdr);
-  std::cout << "Before training | val_mse=" << std::fixed
-            << std::setprecision(5) << init_val_loss << "\n";
-  PrintSdrLine("Before", init_sdr);
+  std::cout << "Before training | val_loss=" << std::fixed
+            << std::setprecision(5) << init_val.weighted_loss
+            << " | val_mse=" << init_val.unweighted_mse << "\n";
+  PrintSdrLine("Before", init_eval.stem_sdr);
+  std::cout << "Before remix SDR (dB): mute_vocals=" << std::fixed
+            << std::setprecision(2) << init_eval.mute_vocals_sdr
+            << " half_vocals=" << init_eval.half_vocals_sdr << "\n";
 
   AdamConfig adam_cfg;
   adam_cfg.learning_rate = args.lr;
   adam_cfg.grad_clip_norm = 5.0f;
-  AdamOptimizer optimizer(model.Parameters(), adam_cfg);
+  auto params = model.Parameters();
+  AdamOptimizer optimizer(params, adam_cfg);
+
+  std::vector<std::vector<float>> prev_weights;
+  if (args.cosine_lr) {
+    prev_weights.resize(params.size());
+    for (std::size_t i = 0; i < params.size(); ++i) {
+      prev_weights[i].resize(params[i]->value.data.size());
+    }
+  }
 
   std::vector<std::size_t> order(train_patches.size());
   std::iota(order.begin(), order.end(), 0);
   std::mt19937 shuffle_rng(args.seed + 777u);
   Tensor d_pred;
 
-  float best_val_loss = init_val_loss;
+  float best_val_loss = init_val.weighted_loss;
+  float best_val_mse = init_val.unweighted_mse;
   SpectralUNet best_model(args.seed, config.leaky_alpha);
   model.CopyWeightsTo(best_model);
 
   for (int epoch = 1; epoch <= args.epochs; ++epoch) {
+    const double cosine_t =
+        static_cast<double>(epoch - 1) /
+        static_cast<double>(std::max(1, args.epochs - 1));
+    const double lr_scale =
+        args.cosine_lr
+            ? (0.05 + 0.95 * 0.5 * (1.0 + std::cos(std::numbers::pi *
+                                                   cosine_t)))
+            : 1.0;
+
     std::shuffle(order.begin(), order.end(), shuffle_rng);
     double train_loss_sum = 0.0;
     for (std::size_t idx : order) {
@@ -433,33 +492,60 @@ int main(int argc, char** argv) {
       const float loss = WeightedMaskMseLoss(pred, patch.target, patch.input,
                                              args.mag_weight, d_pred);
       model.Backward(d_pred);
-      optimizer.Step();
+      if (args.cosine_lr && lr_scale < 1.0) {
+        for (std::size_t i = 0; i < params.size(); ++i) {
+          prev_weights[i] = params[i]->value.data;
+        }
+        optimizer.Step();
+        // Since AdamOptimizer uses weight_decay == 0, linearly scaling the
+        // step delta applies exact cosine LR decay without touching m/v state.
+        for (std::size_t i = 0; i < params.size(); ++i) {
+          auto& w = params[i]->value.data;
+          const auto& prev = prev_weights[i];
+          for (std::size_t j = 0; j < w.size(); ++j) {
+            const double p = static_cast<double>(prev[j]);
+            w[j] = static_cast<float>(
+                p + lr_scale * (static_cast<double>(w[j]) - p));
+          }
+        }
+      } else {
+        optimizer.Step();
+      }
       train_loss_sum += static_cast<double>(loss);
     }
 
     const float train_loss =
         static_cast<float>(train_loss_sum / static_cast<double>(order.size()));
-    const float val_loss = EvaluateMaskLoss(model, val_patches);
-    if (val_loss < best_val_loss) {
-      best_val_loss = val_loss;
+    const ValMetrics val =
+        EvaluateMaskLoss(model, val_patches, args.mag_weight);
+    if (val.weighted_loss < best_val_loss) {
+      best_val_loss = val.weighted_loss;
+      best_val_mse = val.unweighted_mse;
       model.CopyWeightsTo(best_model);
     }
 
     std::cout << "Epoch " << std::setw(2) << epoch << "/" << args.epochs
+              << " | lr=" << std::scientific << std::setprecision(2)
+              << (static_cast<double>(args.lr) * lr_scale)
               << " | train_loss=" << std::fixed << std::setprecision(5)
-              << train_loss << " | val_mse=" << val_loss << "\n";
+              << train_loss << " | val_loss=" << val.weighted_loss
+              << " | val_mse=" << val.unweighted_mse << "\n";
   }
 
   best_model.CopyWeightsTo(model);
-  const auto final_sdr = EvaluateDatasetSdr(model, config, val_clips);
+  const EvalSummary final_eval = EvaluateDatasetSdr(model, config, val_clips);
   const double elapsed_sec = std::chrono::duration<double>(
                                  std::chrono::steady_clock::now() - start_time)
                                  .count();
 
-  std::cout << "After training (best checkpoint) | val_mse=" << std::fixed
+  std::cout << "After training (best checkpoint) | val_loss=" << std::fixed
             << std::setprecision(5) << best_val_loss
+            << " | val_mse=" << best_val_mse
             << " | elapsed=" << std::setprecision(2) << elapsed_sec << "s\n";
-  PrintSdrLine("After ", final_sdr);
+  PrintSdrLine("After ", final_eval.stem_sdr);
+  std::cout << "After  remix SDR (dB): mute_vocals=" << std::fixed
+            << std::setprecision(2) << final_eval.mute_vocals_sdr
+            << " half_vocals=" << final_eval.half_vocals_sdr << "\n";
   PrintStemMaskStats(model, val_patches);
 
   const std::filesystem::path out_path(args.output);

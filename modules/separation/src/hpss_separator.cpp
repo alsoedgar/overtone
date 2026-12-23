@@ -8,6 +8,7 @@
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -26,7 +27,40 @@ constexpr float kMidSidePowerEpsilon = 1e-24f;
 constexpr float kNarrowMaskWeight = 0.228206f;
 constexpr float kVocalLowMinFadeHz = 100.0f;
 constexpr float kVocalHighMaxFadeHz = 400.0f;
+constexpr float kVocalSibilanceHighHz = 8000.0f;
+constexpr float kVocalSibilanceFadeHz = 1600.0f;
 constexpr int kTransposeBlock = 16;
+constexpr std::size_t kParallelMinCells = 32768u;
+
+std::size_t ChooseWorkerCount(std::size_t total_cells, int items) {
+  if (total_cells < kParallelMinCells || items < 2) return 1u;
+  const unsigned hw = std::thread::hardware_concurrency();
+  const std::size_t cap = hw ? static_cast<std::size_t>(hw) : 1u;
+  return std::max<std::size_t>(
+      1u, std::min<std::size_t>({cap, std::size_t{8},
+                                  static_cast<std::size_t>(items)}));
+}
+
+template <typename Fn>
+void ParallelForRange(int count, std::size_t num_threads, Fn&& fn) {
+  if (num_threads <= 1u || count < 2) {
+    fn(0, count);
+    return;
+  }
+  const int chunk =
+      static_cast<int>((static_cast<std::size_t>(count) + num_threads - 1u) /
+                       num_threads);
+  std::vector<std::thread> workers;
+  workers.reserve(num_threads - 1u);
+  for (std::size_t t = 1u; t < num_threads; ++t) {
+    const int begin = static_cast<int>(t) * chunk;
+    if (begin >= count) break;
+    const int end = std::min(count, begin + chunk);
+    workers.emplace_back([&fn, begin, end]() { fn(begin, end); });
+  }
+  fn(0, std::min(count, chunk));
+  for (auto& w : workers) w.join();
+}
 
 using overtone::core::AudioBuffer;
 using overtone::core::IsPowerOfTwo;
@@ -338,37 +372,47 @@ HpssAnalysis AnalyzeHpss(const AudioBuffer& mix, const HpssConfig& cfg,
   const std::size_t frames_sz = static_cast<std::size_t>(num_frames);
   const std::size_t bins_sz = static_cast<std::size_t>(num_bins);
 
-  std::vector<float> window;
-  window.reserve(static_cast<std::size_t>(std::max(h_kernel, v_kernel)));
+  const std::size_t window_cap =
+      static_cast<std::size_t>(std::max(h_kernel, v_kernel));
 
   // Truncate filter windows at boundaries instead of zero-padding so edges
   // and DC/low-bass bins are not pulled toward zero.
   // Pass 1 (percussive / frequency axis): write p_med into mask_h temporarily.
-  for (int f = 0; f < num_frames; ++f) {
-    const std::size_t row = static_cast<std::size_t>(f) * bins_sz;
-    const float* src_row = mag.data() + row;
-    float* dst_row = result.mask_h.data() + row;
-    RunSlidingMedian1D(src_row, num_bins, v_kernel, window,
-                       [dst_row](int b, float med) { dst_row[b] = med; });
-  }
+  const std::size_t pass1_threads = ChooseWorkerCount(total, num_frames);
+  ParallelForRange(num_frames, pass1_threads, [&](int f0, int f1) {
+    std::vector<float> window;
+    window.reserve(window_cap);
+    for (int f = f0; f < f1; ++f) {
+      const std::size_t row = static_cast<std::size_t>(f) * bins_sz;
+      const float* src_row = mag.data() + row;
+      float* dst_row = result.mask_h.data() + row;
+      RunSlidingMedian1D(src_row, num_bins, v_kernel, window,
+                         [dst_row](int b, float med) { dst_row[b] = med; });
+    }
+  });
 
   // Pass 2 (harmonic / time axis): transpose mag in 16x16 blocks for contiguous
   // reads along time, then overwrite p_med in place with the Wiener soft mask.
   std::vector<float> mag_t;
   TransposeBlocked(mag, num_frames, num_bins, mag_t);
-  for (int b = 0; b < num_bins; ++b) {
-    const float* src_col =
-        mag_t.data() + static_cast<std::size_t>(b) * frames_sz;
-    const std::size_t bin_offset = static_cast<std::size_t>(b);
-    RunSlidingMedian1D(
-        src_col, num_frames, h_kernel, window, [&](int f, float h_med) {
-          const std::size_t idx =
-              static_cast<std::size_t>(f) * bins_sz + bin_offset;
-          const float p_med = result.mask_h[idx];
-          result.mask_h[idx] =
-              ComputeWienerMaskH(h_med, p_med, use_square_power, wiener_exp);
-        });
-  }
+  const std::size_t pass2_threads = ChooseWorkerCount(total, num_bins);
+  ParallelForRange(num_bins, pass2_threads, [&](int b0, int b1) {
+    std::vector<float> window;
+    window.reserve(window_cap);
+    for (int b = b0; b < b1; ++b) {
+      const float* src_col =
+          mag_t.data() + static_cast<std::size_t>(b) * frames_sz;
+      const std::size_t bin_offset = static_cast<std::size_t>(b);
+      RunSlidingMedian1D(
+          src_col, num_frames, h_kernel, window, [&](int f, float h_med) {
+            const std::size_t idx =
+                static_cast<std::size_t>(f) * bins_sz + bin_offset;
+            const float p_med = result.mask_h[idx];
+            result.mask_h[idx] =
+                ComputeWienerMaskH(h_med, p_med, use_square_power, wiener_exp);
+          });
+    }
+  });
 
   if (compute_stats) {
     double harm_e = 0.0;
@@ -430,11 +474,18 @@ float VocalBandWeight(float hz, const HpssConfig& cfg, float w_bass) {
 
   // When vocal_low_hz <= bass_low_hz, (1 - w_bass) already provides the smooth
   // low-edge crossover ramp.
+  const float effective_high_hz =
+      cfg.include_vocal_sibilance
+          ? std::max(cfg.vocal_high_hz, kVocalSibilanceHighHz)
+          : cfg.vocal_high_hz;
+  const float max_fade_hz = cfg.include_vocal_sibilance ? kVocalSibilanceFadeHz
+                                                        : kVocalHighMaxFadeHz;
+
   float w_low = 1.0f;
   if (cfg.vocal_low_hz > cfg.bass_low_hz) {
     const float low_end = std::max(
         cfg.vocal_low_hz,
-        std::min(cfg.vocal_high_hz,
+        std::min(effective_high_hz,
                  std::max(cfg.bass_high_hz,
                           cfg.vocal_low_hz + kVocalLowMinFadeHz)));
     if (hz <= cfg.vocal_low_hz) {
@@ -446,12 +497,12 @@ float VocalBandWeight(float hz, const HpssConfig& cfg, float w_bass) {
   }
 
   float w_high = 1.0f;
-  const float high_bw = std::min(
-      kVocalHighMaxFadeHz, 0.25f * (cfg.vocal_high_hz - cfg.vocal_low_hz));
-  const float high_start = cfg.vocal_high_hz - 0.5f * high_bw;
-  const float high_end = cfg.vocal_high_hz + 0.5f * high_bw;
+  const float high_bw =
+      std::min(max_fade_hz, 0.25f * (effective_high_hz - cfg.vocal_low_hz));
+  const float high_start = effective_high_hz - 0.5f * high_bw;
+  const float high_end = effective_high_hz + 0.5f * high_bw;
   if (high_end <= high_start) {
-    w_high = (hz <= cfg.vocal_high_hz) ? 1.0f : 0.0f;
+    w_high = (hz <= effective_high_hz) ? 1.0f : 0.0f;
   } else if (hz >= high_end) {
     w_high = 0.0f;
   } else if (hz > high_start) {

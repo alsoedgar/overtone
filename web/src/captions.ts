@@ -215,6 +215,21 @@ export function alignLinesToPhrases(
   return result;
 }
 
+// Find the last cue that has started. Explicit ends preserve instrumental
+// gaps, while LRC files commonly specify just the start of each line.
+export function captionAt(lines: LyricLine[], sec: number): { current: number; next: number } {
+  let lo = 0;
+  let hi = lines.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (lines[mid].time_sec <= sec) lo = mid + 1;
+    else hi = mid;
+  }
+  const cue = lines[lo - 1];
+  const ended = cue && cue.end_sec !== undefined && cue.end_sec > cue.time_sec && sec >= cue.end_sec;
+  return { current: ended ? -1 : lo - 1, next: lo };
+}
+
 export interface LiveCaptionOptions {
   lang?: string;
   getTimestampSec: () => number;

@@ -155,6 +155,9 @@ export interface AnalysisSnapshot {
 }
 
 export interface ServerStatus {
+  spotify_url?: string;
+  caption_engine?: boolean;
+  caption_english_only?: boolean;
   session_rev: number;
   active_track_id?: string;
   track_title: string;

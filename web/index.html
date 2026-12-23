@@ -3,103 +3,115 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#141415" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#fbf5e9" />
     <title>Overtone Studio</title>
   </head>
-  <body>
-    <a class="skip-link" href="#scoreDesk">Skip to score</a>
-
+  <body class="at-home">
+    <a class="skip-link" href="#dropHost">Skip to workspace</a>
     <header class="topbar">
-      <div class="brand">
-        <svg class="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <rect x="1.5" y="1.5" width="17" height="17" rx="4" stroke="currentColor" stroke-width="1.4" opacity="0.45" />
-          <path d="M4.5 11.2c1.2-3.4 2.4-3.4 3.6 0 1.2 3.4 2.4-5.2 3.6-5.2 1.2 0 2.4 8.6 3.6 5.2" stroke="#e5a93c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-        <div class="brand-text">
-          <h1 class="wordmark" translate="no">Overtone</h1>
-          <span id="trackTitle" class="track-name mono" title="Loaded track">Loading…</span>
-        </div>
-      </div>
-
-      <dl class="readouts mono" aria-label="Track metrics">
-        <div class="readout-cell"><dt>Tempo</dt><dd id="bpm">--</dd></div>
-        <div class="readout-cell"><dt>Key</dt><dd id="keyName">--</dd></div>
-        <div class="readout-cell readout-chord"><dt>Chord</dt><dd id="chordName">--</dd></div>
-        <div class="readout-cell"><dt>A4</dt><dd id="refA4">440.0</dd></div>
-      </dl>
-
-      <div class="pipe-controls">
-        <label class="sr-only" for="selInstrument">Instrument tuning</label>
-        <select id="selInstrument" name="instrument" title="Instrument or vocal focus">
-          <option value="full">Full Score (All)</option>
-          <option value="vocals">Vocals</option>
-          <option value="guitar" selected>Guitar Standard</option>
-          <option value="dropd">Guitar Drop D</option>
-          <option value="piano">Piano</option>
-          <option value="bass">Bass 4-String</option>
-          <option value="ukulele">Ukulele</option>
-        </select>
-        <label class="sr-only" for="selSeparator">Stem separator</label>
-        <select id="selSeparator" name="separator" title="Stem separation engine">
-          <option value="hpss">HPSS</option>
-          <option value="unet">U-Net</option>
-          <option value="onnx">ONNX (HTDemucs)</option>
-        </select>
-        <label class="sr-only" for="selTranscriber">Note transcriber</label>
-        <select id="selTranscriber" name="transcriber" title="Note transcription engine">
-          <option value="poly">Polyphonic</option>
-          <option value="yin">YIN</option>
-          <option value="cnn">CQT CNN</option>
-          <option value="onnx">ONNX (Basic Pitch)</option>
-        </select>
-        <button id="btnReanalyze" class="btn-primary" type="button">Analyze</button>
+      <h1 class="brand">
+        <button type="button" data-view="home" aria-label="Overtone home" title="Home" aria-pressed="true">
+          <svg width="42" height="42" viewBox="0 0 48 48" aria-hidden="true">
+            <g fill="#423036" stroke="#423036" stroke-linejoin="round" stroke-width="3">
+              <path d="M6 23 7 4 20 11M28 11 41 4 42 23"/>
+              <circle cx="24" cy="26" r="19"/>
+              <circle cx="24" cy="26" r="11" fill="#ffab87"/>
+              <path d="M8 24Q9 18 14 15M40 28Q39 34 34 37" stroke="#fff3dd" stroke-width="2" stroke-linecap="round"/>
+              <path d="M20 24v1m8-1v1m-6 4q2 3 4 0" fill="none" stroke-width="2.5" stroke-linecap="round"/>
+            </g>
+          </svg>
+          <span translate="no">Overtone</span>
+        </button>
+      </h1>
+      <nav aria-label="Studio views">
+        <button type="button" id="view-analysis" data-view="analysis" aria-pressed="false">
+          <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 12h3l3-8 5 16 3-8h4" />
+          </svg>Analyzer
+        </button>
+        <button type="button" id="view-keys" data-view="keys" aria-pressed="false">
+          <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 5h18v14H3zM8 5v9m4-9v14m4-14v9" />
+          </svg>Instruments
+        </button>
+        <button type="button" id="view-score" data-view="score" aria-pressed="false">
+          <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 17V5l10-2v12M10 8l10-2M10 17a3.5 2.6 0 1 1-7 0 3.5 2.6 0 1 1 7 0M20 15a3.5 2.6 0 1 1-7 0 3.5 2.6 0 1 1 7 0" />
+          </svg>Score &amp; tab
+        </button>
+        <button type="button" id="view-captions" data-view="captions" aria-pressed="false">
+          <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2M10 10a2.5 2.5 0 1 0 0 4M18 10a2.5 2.5 0 1 0 0 4" />
+          </svg>Captions
+        </button>
+        <button type="button" id="view-pipeline" data-view="pipeline" aria-pressed="false">
+          <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 4h7v6H3zM14 14h7v6h-7zM6 10v5q0 2 2 2h6M10 7h6q2 0 2 2v5" />
+          </svg>Pipeline
+        </button>
+      </nav>
+      <div class="header-actions">
+        <button type="button" data-drawer="library" aria-controls="library" aria-expanded="false" aria-label="Session library" title="Session library">
+          <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 4h5v16H3zM8 6h4v14H8zM13 5l4-1 4 15-4 1zM4 8h3"/>
+          </svg><span>Library</span>
+        </button>
+        <button id="nightMode" type="button" aria-label="Night mode" aria-pressed="false" title="Night mode">
+          <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+            <path class="moon" d="M21 14A9.5 9.5 0 0 1 10 3a9.4 9.4 0 1 0 11 11ZM17 3v5m-2.5-2.5h5"/>
+            <path class="sun" d="M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/>
+          </svg>
+        </button>
+        <button type="button" class="btn-ghost" data-drawer="settings" aria-controls="settings" aria-expanded="false" title="Analysis settings" aria-label="Analysis settings">
+          <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 6h4m4 0h10M3 18h10m4 0h4M7 4h4v4H7zM13 16h4v4h-4z" />
+          </svg>
+        </button>
+        <button type="button" data-drawer="sources" class="btn-primary" aria-controls="sources" aria-expanded="false">
+          <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>Add audio
+        </button>
       </div>
     </header>
 
-    <section class="toolbar" aria-label="Audio input">
-      <input id="fileInput" type="file" class="sr-only" accept=".wav,.mp3,.flac,.ogg,.opus,.m4a,.webm" />
-      <div class="toolbar-row">
-        <div class="toolbar-group">
-          <button id="btnUpload" type="button">
-            <svg class="icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M8 10.5V2.5M8 2.5L5 5.5M8 2.5l3 3M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span>Load Audio</span>
-          </button>
-          <label class="sr-only" for="selRecSource">Recording source</label>
-          <select id="selRecSource" name="recSource" class="rec-source-select" title="Recording audio source">
-            <option value="mic">Mic</option>
-            <option value="tab">Tab</option>
+    <main id="dropHost" class="workspace" tabindex="-1">
+      <audio id="audioEl" preload="metadata" class="hidden"></audio>
+      <section id="settings" class="drawer" hidden aria-label="Analysis settings">
+        <div class="pipe-controls">
+          <label for="selInstrument">Instrument tuning</label>
+          <select id="selInstrument" name="instrument" title="Instrument or vocal focus">
+            <option value="full">Full Score (All)</option>
+            <option value="vocals">Vocals</option>
+            <option value="guitar" selected>Guitar Standard</option>
+            <option value="dropd">Guitar Drop D</option>
+            <option value="piano">Piano</option>
+            <option value="bass">Bass 4-String</option>
+            <option value="ukulele">Ukulele</option>
           </select>
-          <button id="btnRecord" type="button">
-            <span class="rec-dot" aria-hidden="true"></span>
-            <span id="btnRecordLabel">Record</span>
-          </button>
-          <span id="recTimer" class="rec-timer mono hidden" aria-live="polite">00:00.0</span>
-          <button id="btnRecDiscard" type="button" class="btn-ghost btn-danger hidden" title="Abort recording and clear buffer">Clear</button>
-          <button id="btnMic" type="button">Live Mic</button>
-          <button id="btnTabAudio" type="button">Tab Audio</button>
-          <button id="btnMonitor" type="button" class="hidden" aria-pressed="false" title="Hear captured audio through speakers">Hear Audio</button>
-          <button id="btnClearTrack" type="button" class="btn-ghost btn-danger" title="Clear current track and discard loaded sample">Clear Track</button>
+          <label for="selSeparator">Stem separator</label>
+          <select id="selSeparator" name="separator" title="Stem separation engine">
+            <option value="hpss">HPSS</option>
+            <option value="unet">U-Net</option>
+            <option value="onnx">ONNX (HTDemucs)</option>
+          </select>
+          <label for="selTranscriber">Note transcriber</label>
+          <select id="selTranscriber" name="transcriber" title="Note transcription engine">
+            <option value="poly">Polyphonic</option>
+            <option value="yin">YIN</option>
+            <option value="cnn">CQT CNN</option>
+            <option value="onnx">ONNX (Basic Pitch)</option>
+          </select>
+          <button id="btnReanalyze" class="btn-primary" type="button">Analyze</button>
         </div>
-
-        <form id="urlForm" class="url-form" autocomplete="off">
-          <label class="sr-only" for="urlInput">Song URL or search query</label>
-          <input
-            id="urlInput"
-            name="query"
-            type="text"
-            spellcheck="false"
-            placeholder="YouTube, SoundCloud, Bandcamp, Vimeo, direct audio, Spotify link, or song title…"
-          />
-          <label class="check-label check-rights">
-            <input id="chkRights" type="checkbox" name="confirm_rights" />
-            <span>Rights confirmed</span>
-          </label>
-          <button id="btnUrlGo" type="submit">Import</button>
-        </form>
-
         <div id="toolStatus" class="tool-status mono" aria-label="Import tool availability">
           <span class="tool-item" id="stFfmpeg" title="ffmpeg decoding status">
             <span class="status-dot" aria-hidden="true"></span>
@@ -121,10 +133,76 @@
             <span id="stOnnxLabel">ONNX: --</span>
           </span>
         </div>
-      </div>
+      </section>
+      <section id="sources" class="drawer" aria-label="Add audio">
+        <div class="source-body">
+          <div class="home-only welcome">
+            <h2 id="greeting">Hello there!</h2>
+            <p>Pick a song to explore its sound, find the chords, or follow along with captions.</p>
+          </div>
+          <div class="source-tools">
+            <div class="file-choice">
+              <input id="fileInput" type="file" class="sr-only" accept=".wav,.mp3,.flac,.ogg,.opus,.m4a,.webm" />
 
-      <p class="rights-note">Only import audio you own or have permission to analyze. For streaming tabs (e.g. Spotify), click <strong>Tab Audio</strong> or record with source set to <strong>Tab</strong>.</p>
-
+              <button id="btnUpload" type="button" class="btn-primary">
+                <svg class="icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M8 10.5V2.5M8 2.5L5 5.5M8 2.5l3 3M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Upload audio</span>
+              </button>
+              <button type="button" class="home-only" id="homeLive">
+                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none">
+                  <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3 0h6"/>
+                </svg>Live input
+              </button>
+              <span class="muted file-limit">or drop a file up to 64 MB</span>
+            </div>
+            <form id="urlForm" class="url-form" autocomplete="off">
+              <label class="sr-only" for="urlInput">Song URL or search query</label>
+              <input
+              id="urlInput"
+              name="query"
+              type="text"
+              spellcheck="false"
+              placeholder="Spotify link, audio URL or song title"
+            />
+              <label class="check-label check-rights">
+                <input id="chkRights" type="checkbox" name="confirm_rights" />
+                <span>I have permission to import this audio</span>
+              </label>
+              <button id="btnUrlGo" type="submit">Open</button>
+            </form>
+          </div>
+          <p class="rights-note">Spotify links open a player. Drop your own audio here to analyze it (up to 64 MB).</p>
+        </div>
+        <button class="home-only mascot" id="mascot" type="button" aria-label="Pet the studio cat" title="Pet the studio cat"></button>
+      </section>
+      <section id="capture" class="drawer" hidden aria-label="Live audio and recording">
+        <div class="toolbar-group">
+          <label class="sr-only" for="selRecSource">Recording source</label>
+          <select id="selRecSource" name="recSource" class="rec-source-select" title="Recording audio source">
+            <option value="mic">Mic</option>
+            <option value="tab">Tab</option>
+          </select>
+          <button id="btnRecord" type="button">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span id="btnRecordLabel">Record</span>
+          </button>
+          <span id="recTimer" class="rec-timer mono hidden" aria-live="polite">00:00.0</span>
+          <button id="btnRecDiscard" type="button" class="btn-ghost btn-danger hidden" title="Abort recording and clear buffer">Clear</button>
+          <button id="btnMic" type="button">Live Mic</button>
+          <button id="btnTabAudio" type="button">Tab Audio</button>
+          <button id="btnMonitor" type="button" class="hidden" aria-pressed="false" title="Hear captured audio through speakers">Hear Audio</button>
+        </div>
+      </section>
+      <section id="library" class="drawer" hidden aria-label="Session library">
+        <section id="trackLibrary" class="track-library hidden" aria-label="Analyzed songs library">
+          <span class="track-library-label">Library</span>
+          <div id="trackLibraryList" class="track-library-list" role="list"></div>
+        </section>
+        <span id="emptyLibrary">Your analyzed tracks will appear here.</span>
+        <button id="btnClearTrack" type="button" class="btn-ghost btn-danger">Clear track</button>
+      </section>
       <div id="recBar" class="rec-bar hidden" role="region" aria-label="Recorded clip">
         <audio id="recPreviewAudio" preload="metadata" class="hidden"></audio>
         <div class="rec-bar-info">
@@ -160,67 +238,464 @@
         <span id="noticeActions" class="notice-actions"></span>
         <button id="noticeDismiss" class="btn-ghost" type="button" aria-label="Dismiss message">Dismiss</button>
       </div>
-    </section>
 
-    <section id="trackLibrary" class="track-library hidden" aria-label="Analyzed songs library">
-      <span class="track-library-label">Library</span>
-      <div id="trackLibraryList" class="track-library-list" role="list"></div>
-    </section>
-
-    <main id="dropHost" class="workspace">
-      <audio id="audioEl" preload="metadata" class="hidden"></audio>
-
-      <section id="nowPlayingCard" class="now-playing-card hidden" aria-label="Now playing track details"></section>
-
-      <section class="transport" aria-label="Playback transport">
-        <div class="transport-controls">
-          <div class="transport-main">
-            <button id="btnPlay" class="btn-primary btn-play" type="button" aria-label="Play audio">
-              <svg id="playIcon" class="icon" width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-                <path d="M2.5 1.5l8 4.5-8 4.5V1.5z" />
+      <section class="home-only workbench" aria-label="Studio tools">
+        <h2>Studio tools</h2>
+        <div id="studioTools"></div>
+      </section>
+      <section class="track-header" aria-label="Current track">
+        <div class="track-identity">
+          <div class="track-art" id="trackArt" aria-hidden="true"></div>
+          <div class="track-heading">
+            <button type="button" class="btn-ghost" data-drawer="library" aria-expanded="false" aria-controls="library" title="Session library">
+              <span id="trackTitle">Choose a track</span><svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+                fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="m6 9 6 6 6-6" />
               </svg>
-              <span id="playLabel">Play</span>
             </button>
-            <button id="btnRestart" type="button">Restart</button>
-            <label class="sr-only" for="selSpeed">Playback speed</label>
-            <select id="selSpeed" name="speed" title="Playback speed" class="mono">
-              <option value="0.5">0.5×</option>
-              <option value="0.75">0.75×</option>
-              <option value="1" selected>1.0×</option>
-              <option value="1.25">1.25×</option>
-              <option value="1.5">1.5×</option>
-              <option value="2">2.0×</option>
-            </select>
-          </div>
-
-          <div class="segmented" id="stemSwitcher" role="group" aria-label="Stem audition">
-            <button data-stem="mix" class="is-active" type="button">Mix</button>
-            <button data-stem="vocals" type="button">Vocals</button>
-            <button data-stem="guitar" type="button" class="hidden">Guitar</button>
-            <button data-stem="piano" type="button" class="hidden">Piano</button>
-            <button data-stem="bass" type="button">Bass</button>
-            <button data-stem="drums" type="button">Drums</button>
-            <button data-stem="other" type="button">Other</button>
-          </div>
-
-          <div class="segmented" id="playbackModeSwitcher" role="group" aria-label="Playback source comparison">
-            <button data-pbmode="original" class="is-active" type="button" title="Play original uploaded or recorded audio">Original</button>
-            <button data-pbmode="simulated" type="button" title="Play simulated instrument demo of tabs and score">Simulated</button>
-            <button data-pbmode="blend" type="button" title="Blend original audio with simulated score for comparison">A/B Blend</button>
-          </div>
-
-          <div class="loop-controls" role="group" aria-label="A-B loop">
-            <button id="btnLoopA" type="button">Set A</button>
-            <button id="btnLoopB" type="button">Set B</button>
-            <button id="btnLoopToggle" type="button">Loop</button>
-            <button id="btnLoopClear" type="button">Clear</button>
-            <span id="loopInfo" class="mono muted loop-info"></span>
+            <div class="track-byline">
+              <span id="nowPlayingCard"></span>
+              <span id="statusFoot"></span>
+              <button class="btn-ghost hidden" type="button" id="openReference">Spotify ↗</button>
+            </div>
           </div>
         </div>
+        <dl class="readouts" aria-label="Track metrics">
+          <div class="readout-cell"><dt>Tempo</dt><dd><span id="bpm">--</span> <small>BPM</small></dd></div>
+          <div class="readout-cell"><dt>Key</dt><dd id="keyName">--</dd></div>
+          <div class="readout-cell readout-chord"><dt>Chord</dt><dd id="chordName">--</dd></div>
+          <div class="readout-cell"><dt>Tuning</dt><dd><span id="refA4">440.0</span> <small>Hz</small></dd></div>
+        </dl>
+        <button class="home-only" type="button" data-view="analysis">Open track →</button>
+        <button type="button" data-drawer="capture" aria-expanded="false" aria-controls="capture" id="liveInput">
+          <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6" />
+          </svg>Live input
+        </button>
+      </section>
 
+      <section class="analysis-grid" data-screen="analysis" aria-labelledby="view-analysis" hidden>
+        <div class="scopes">
+          <section class="panel spectrum-panel" aria-label="Spectrum">
+            <div class="panel-head">
+              <h2>Frequency spectrum</h2>
+              <div class="scope-actions">
+                <div class="segmented" role="group" aria-label="Spectrum view">
+                  <button type="button" id="showCurve" class="is-active" aria-pressed="true">Curve</button>
+                  <button type="button" id="showWaterfall" aria-pressed="false">Waterfall</button>
+                </div>
+                <button id="expandScope" type="button" class="btn-ghost" aria-label="Expand spectrum" title="Expand spectrum" aria-pressed="false">
+                  <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+                    fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div class="canvas-frame wf-frame">
+              <canvas id="waterfall" aria-label="Frequency spectrum in hertz and decibels"></canvas>
+              <span id="wfEmpty" class="canvas-empty">Load audio or start a live input</span>
+            </div>
+            <div class="spectrum-key">
+              <span id="spectrumLegend">Spectrum</span>
+              <span id="peakLegend">Peak hold</span>
+              <span id="modeBadge" class="meta">Track</span>
+            </div>
+          </section>
+          <section class="panel wave-panel" aria-label="Oscilloscope">
+            <div class="panel-head">
+              <h2>Waveform</h2>
+              <span class="meta">Flatness <span class="mono" id="flatBadge">0.00</span></span>
+              <div class="db-cell" aria-label="Output level">
+                <span id="lvlDb" class="db-readout">-96.0 dB</span>
+                <div class="db-bar" aria-hidden="true"><div id="lvlBar" class="db-bar-fill"></div></div>
+              </div>
+            </div>
+            <div class="canvas-frame osc-frame">
+              <canvas id="waveform" aria-label="Waveform oscilloscope"></canvas>
+              <span id="oscEmpty" class="canvas-empty">No waveform yet</span>
+            </div>
+          </section>
+        </div>
+        <aside class="instruments">
+          <section class="panel stem-panel" aria-label="Stem mixer">
+            <div class="panel-head">
+              <h2>Stem mixer</h2>
+              <button type="button" id="fullMix" class="btn-ghost" aria-pressed="true">Full mix</button>
+            </div>
+            <div class="hpn-track" aria-hidden="true">
+              <div id="hpnH" class="hpn-seg hpn-h"></div>
+              <div id="hpnP" class="hpn-seg hpn-p"></div>
+              <div id="hpnN" class="hpn-seg hpn-n"></div>
+            </div>
+            <div class="hpn-legend" aria-hidden="true">
+              <span><i class="swatch swatch-h"></i>Harmonic</span>
+              <span><i class="swatch swatch-p"></i>Percussive</span>
+              <span><i class="swatch swatch-n"></i>Noise</span>
+            </div>
+            <div id="stemsList" class="stems-list"></div>
+            <span id="hpnText" class="meta mono"></span>
+          </section>
+          <section class="panel frequencies" aria-label="Detected frequencies">
+            <div class="panel-head"><h2>Dominant frequencies</h2></div>
+            <table class="freq-table">
+              <thead>
+                <tr><th>Hz</th><th>Note</th><th>Cents</th><th class="num">dBFS</th></tr>
+              </thead>
+              <tbody id="freqRows" class="mono">
+                <tr class="freq-empty"><td colspan="4">No dominant peaks detected</td></tr>
+              </tbody>
+            </table>
+            <div id="activeNotes" class="active-notes mono" aria-live="off"></div>
+          </section>
+        </aside>
+      </section>
+      <div data-screen="keys" hidden>
+        <section id="pianoRollPanel" class="panel piano-roll-panel" aria-label="Live falling-tile visualizer">
+          <div class="piano-roll-head">
+            <div class="piano-roll-title-wrap">
+              <h2>Keys &amp; fretboard</h2>
+              <div class="piano-roll-legend" aria-label="Instrument color legend">
+                <span class="legend-item"><i class="swatch legend-vocals" aria-hidden="true"></i>Vocals</span>
+                <span class="legend-item"><i class="swatch legend-guitar" aria-hidden="true"></i>Guitar</span>
+                <span class="legend-item"><i class="swatch legend-piano" aria-hidden="true"></i>Piano</span>
+                <span class="legend-item"><i class="swatch legend-bass" aria-hidden="true"></i>Bass</span>
+                <span class="legend-item"><i class="swatch legend-ukulele" aria-hidden="true"></i>Ukulele</span>
+                <span class="legend-item"><i class="swatch legend-other" aria-hidden="true"></i>Other</span>
+              </div>
+            </div>
+
+            <div class="piano-roll-controls">
+              <div class="segmented" id="rollModeSwitcher" role="group" aria-label="Visualizer instrument mode">
+                <button data-rollmode="all" class="is-active" type="button">All</button>
+                <button data-rollmode="piano" type="button">Piano</button>
+                <button data-rollmode="guitar" type="button">Guitar</button>
+                <button data-rollmode="dropd" type="button">Drop D</button>
+                <button data-rollmode="bass" type="button">Bass</button>
+                <button data-rollmode="ukulele" type="button">Ukulele</button>
+                <button data-rollmode="vocals" type="button">Vocals</button>
+              </div>
+
+              <button id="btnRollPlay" type="button" class="btn-primary btn-roll-play" aria-label="Play transcribed roll">Play Roll</button>
+              <button id="btnRollSolo" type="button" aria-pressed="false" title="Solo selected instrument during roll playback">Solo</button>
+
+              <label class="inline-label" for="selRollLookahead">
+                <span class="sr-only">Look-ahead window</span>
+                <select id="selRollLookahead" name="rollLookahead" class="mono" title="Falling tile look-ahead window">
+                  <option value="2">2s</option>
+                  <option value="3" selected>3s</option>
+                  <option value="4">4s</option>
+                  <option value="5">5s</option>
+                </select>
+              </label>
+
+              <a class="btn-link" href="/api/score.mid" download="overtone_score.mid">Download MIDI</a>
+            </div>
+          </div>
+
+          <p id="pianoRollNote" class="piano-roll-note hidden" role="status" aria-live="polite"></p>
+
+          <div class="piano-roll-frame">
+            <canvas id="pianoRollCanvas" height="300" aria-label="Interactive falling-tile piano and fretboard visualizer"></canvas>
+          </div>
+        </section>
+        <section id="livePanel" class="panel live-panel" aria-label="Live transcription">
+          <div class="live-head">
+            <div class="live-title-wrap">
+              <h2>Pitch tracker</h2>
+              <span id="liveStatusMeta" class="meta mono">Idle</span>
+            </div>
+            <div class="live-controls">
+              <button id="btnLiveTranscribe" type="button" class="is-active" aria-pressed="true">Live Transcribe</button>
+              <button id="btnLiveSendScore" type="button" disabled title="Record a clip to generate full score and tab">Send to Score</button>
+              <button id="btnLiveClear" type="button" class="btn-ghost">Clear</button>
+            </div>
+          </div>
+
+          <div class="live-readout-row">
+            <div id="livePitchNote" class="live-pitch-note mono" aria-live="off">--</div>
+            <div class="live-readout-detail">
+              <div id="livePitchMeta" class="live-pitch-meta mono">Start Live Mic, Tab Audio, or Record to detect pitch in real time</div>
+              <div class="live-cents-wrap" aria-hidden="true">
+                <span class="mono live-cents-bound">-50c</span>
+                <div class="live-cents-track">
+                  <div class="live-cents-center"></div>
+                  <div id="liveCentsNeedle" class="live-cents-needle hidden"></div>
+                </div>
+                <span class="mono live-cents-bound">+50c</span>
+              </div>
+            </div>
+            <span id="liveSendHint" class="live-send-hint">Record a clip to send to Score &amp; Tab</span>
+          </div>
+
+          <div id="liveTranscriptStrip" class="live-transcript-strip mono" role="log" aria-live="polite" aria-label="Detected live notes">
+            <span id="liveStripEmpty" class="live-strip-empty">Detected notes appear here in real time (latest 40)</span>
+          </div>
+        </section>
+      </div>
+      <div data-screen="score" hidden>
+        <section class="score-desk" id="scoreDesk" aria-label="Sheet music and tablature">
+          <div class="score-head">
+            <div class="score-title-wrap">
+              <h2 id="scoreTitle">Score &amp; Tab</h2>
+              <span id="fallbackBadge" class="meta-badge hidden" role="status"></span>
+              <span id="saveBadge" class="save-badge hidden" role="status" aria-live="polite"></span>
+            </div>
+            <div class="score-actions">
+              <div class="segmented" id="viewSwitcher" role="group" aria-label="Notation view">
+                <button data-view="both" class="is-active" type="button">Both</button>
+                <button data-view="sheet" type="button">Sheet</button>
+                <button data-view="tab" type="button">Tab</button>
+                <button data-view="hidden" type="button">Hide</button>
+              </div>
+              <a class="btn-link" href="/api/score.musicxml" download="overtone_score.musicxml">MusicXML</a>
+              <a class="btn-link" href="/api/score.mid" download="overtone_score.mid">MIDI</a>
+            </div>
+          </div>
+
+          <div class="editor-bar" id="editorBar">
+            <div id="selInfo" class="sel-info mono" aria-live="polite">Select a note</div>
+
+            <div class="ed-divider" aria-hidden="true"></div>
+
+            <div class="ed-group capo-group">
+              <label class="inline-label" for="selCapo">Capo</label>
+              <select id="selCapo" name="capo" class="capo-select mono" title="Visual capo fret shift (preserves concert pitch)">
+                <option value="0" selected>0 (Open)</option>
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="5">5</option>
+                <option value="6">6</option>
+                <option value="7">7</option>
+                <option value="8">8</option>
+                <option value="9">9</option>
+                <option value="10">10</option>
+                <option value="11">11</option>
+                <option value="12">12</option>
+              </select>
+              <span id="capoWarn" class="capo-warn mono hidden" role="status" aria-live="polite"></span>
+            </div>
+
+            <div class="ed-group" role="group" aria-label="Pitch adjustment">
+              <button id="edOctDown" type="button" disabled title="Down 1 octave">-12</button>
+              <button id="edSemiDown" type="button" disabled title="Down 1 semitone">-1</button>
+              <button id="edSemiUp" type="button" disabled title="Up 1 semitone">+1</button>
+              <button id="edOctUp" type="button" disabled title="Up 1 octave">+12</button>
+            </div>
+
+            <div class="ed-group" role="group" aria-label="String and fret">
+              <button id="edStrUp" type="button" disabled>Str Up</button>
+              <button id="edStrDown" type="button" disabled>Str Down</button>
+              <label class="inline-label" for="edFret">Fret</label>
+              <input id="edFret" name="fret" class="fret-input mono" type="number" min="0" max="24" value="0" disabled />
+            </div>
+
+            <div class="ed-group" role="group" aria-label="Timing">
+              <button id="edStartMinus" type="button" disabled>Start -</button>
+              <button id="edStartPlus" type="button" disabled>Start +</button>
+              <button id="edDurMinus" type="button" disabled>Dur -</button>
+              <button id="edDurPlus" type="button" disabled>Dur +</button>
+            </div>
+
+            <div class="ed-group">
+              <button id="edAdd" type="button">Add Note</button>
+              <button id="edDel" class="btn-danger" type="button" disabled>Delete</button>
+              <button id="edUndo" type="button" disabled>Undo</button>
+              <button id="edRedo" type="button" disabled>Redo</button>
+            </div>
+
+            <div class="ed-group ed-group-end">
+              <button id="edAutoFret" type="button">Auto-Fret</button>
+              <button id="edApplySave" class="btn-primary" type="button">Save</button>
+              <button id="edPlayEdited" type="button">Play Edited</button>
+            </div>
+          </div>
+
+          <div id="chordStripWrap" class="chord-strip-wrap hidden" aria-label="Chord progression">
+            <span class="chord-strip-label">Chords</span>
+            <div id="chordStrip" class="chord-strip mono" role="group" aria-label="Detected chords synced to playback"></div>
+          </div>
+
+          <div id="scoreWrap" class="score-wrap">
+            <div id="vexScore" class="vex-score" tabindex="0" aria-label="Interactive engraved score and guitar tablature"></div>
+            <div id="scorePlayhead" class="score-playhead" aria-hidden="true"></div>
+          </div>
+
+          <p class="kbd-hint mono">
+            <span class="kbd-item"><kbd>Space</kbd> Play/pause</span>
+            <span class="kbd-item"><kbd>&larr;</kbd><kbd>&rarr;</kbd> Step notes</span>
+            <span class="kbd-item"><kbd>&uarr;</kbd><kbd>&darr;</kbd> Pitch &plusmn;1</span>
+            <span class="kbd-item"><kbd>Shift</kbd>+<kbd>&uarr;</kbd>/<kbd>&darr;</kbd> &plusmn;12</span>
+            <span class="kbd-item"><kbd>Del</kbd> Delete</span>
+            <span class="kbd-item"><kbd>Ctrl+Z</kbd> Undo</span>
+            <span class="kbd-item"><kbd>[</kbd><kbd>]</kbd> Loop A/B</span>
+          </p>
+        </section>
+      </div>
+      <div data-screen="captions" hidden>
+        <section id="lyricsPanel" class="panel lyrics-panel" aria-label="Lyrics and live captions">
+          <div class="lyrics-head">
+            <div class="lyrics-title-wrap">
+              <h2>Captions</h2>
+              <span id="capStatus" class="meta-badge mono">Idle</span>
+              <span id="vocalPhraseCount" class="meta mono">0 vocal phrases</span>
+            </div>
+            <div class="lyrics-controls">
+
+              <button id="btnLyricsEdit" type="button" aria-expanded="false">Edit / Align</button>
+              <input id="lrcFileInput" type="file" class="sr-only" accept=".lrc,.txt" />
+              <button id="btnLyricsImport" type="button">Import lyrics</button>
+              <button id="btnLyricsExportLrc" type="button">Export .lrc</button>
+              <button id="btnLyricsExportTxt" type="button">Export .txt</button>
+              <button id="btnLyricsCopy" type="button">Copy</button>
+              <button id="btnLyricsClear" type="button" class="btn-ghost btn-danger">Clear</button>
+            </div>
+          </div>
+
+          <div class="caption-source">
+            <div>
+              <h3>Transcribe this track</h3>
+              <p id="captionHelp">Create timed lines from the loaded audio with local Whisper.</p>
+            </div>
+            <div class="lyrics-controls">
+              <label class="sr-only" for="captionStem">Caption audio source</label>
+              <select id="captionStem">
+                <option value="mix">Full mix</option>
+                <option value="vocals">Vocals only</option>
+              </select>
+              <label class="sr-only" for="selCapLang">Caption language</label>
+              <select id="selCapLang" name="capLang" title="Recognition language">
+                <option value="en-US" selected>English (US)</option>
+                <option value="es-ES">Spanish (ES)</option>
+                <option value="fr-FR">French (FR)</option>
+                <option value="de-DE">German (DE)</option>
+                <option value="pt-BR">Portuguese (BR)</option>
+                <option value="it-IT">Italian (IT)</option>
+                <option value="ja-JP">Japanese (JP)</option>
+                <option value="ko-KR">Korean (KR)</option>
+                <option value="zh-CN">Chinese (CN)</option>
+              </select>
+              <button type="button" id="captionTrack" class="btn-primary">Transcribe track</button>
+              <button id="btnLiveCaptions" type="button" aria-pressed="false">Caption mic</button>
+            </div>
+          </div>
+          <div class="lyrics-stamp-row">
+            <label class="sr-only" for="lyricStampInput">Lyric line to stamp at playhead</label>
+            <input
+              id="lyricStampInput"
+              type="text"
+              placeholder="Type a lyric line and press Enter to stamp at current playhead…"
+            />
+            <button id="btnLyricStamp" type="button" class="btn-primary">Stamp Line</button>
+          </div>
+
+          <div id="capInterim" class="cap-interim hidden" role="status" aria-live="polite"></div>
+
+          <div id="lyricsEditor" class="lyrics-editor hidden" role="region" aria-label="Lyrics editor and alignment">
+            <label class="sr-only" for="lyricsTextarea">Paste plain lyrics or .lrc timestamps</label>
+            <textarea
+              id="lyricsTextarea"
+              class="lyrics-textarea mono"
+              rows="6"
+              placeholder="Paste plain lyrics (one line per phrase) or timestamped .lrc text ([00:12.40]Line text)…"
+            ></textarea>
+            <div class="lyrics-editor-actions">
+              <span class="meta">Plain lines are aligned evenly across detected vocal phrases.</span>
+              <div class="lyrics-editor-buttons">
+                <button id="btnLyricsAlign" type="button">Auto-Align to Vocals</button>
+                <button id="btnLyricsSave" type="button" class="btn-primary">Save</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="lyricsList" class="lyrics-list" role="region" aria-label="Synced lyrics">
+            <p class="lyrics-empty">Transcribe a track, caption the microphone or import timed lyrics.</p>
+          </div>
+        </section>
+      </div>
+      <div data-screen="pipeline" hidden>
+        <section id="pipelineVizPanel" class="panel pipeline-viz-panel" aria-label="FFT and model pipeline visualizer">
+          <div class="panel-head pipeline-viz-head">
+            <div class="pipeline-viz-title-wrap">
+              <h2>Signal pipeline</h2>
+              <span id="pipelineVizMeta" class="meta mono">STFT · Separation · Transcription</span>
+            </div>
+            <button id="btnTogglePipelineViz" type="button" class="btn-ghost" aria-expanded="true" aria-controls="pipelineVizBody">Hide</button>
+          </div>
+          <div id="pipelineVizBody" class="pipeline-viz-body">
+            <div class="pipeline-viz-frame">
+              <canvas id="pipelineVizCanvas" height="300" aria-label="Real-time FFT and model pipeline visualization"></canvas>
+            </div>
+          </div>
+        </section>
+      </div>
+      <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
+        <div class="drop-overlay-inner">Drop WAV, MP3, FLAC, OGG, Opus, M4A, or WebM to analyze</div>
+      </div>
+    </main>
+
+    <section class="transport" aria-label="Playback">
+      <button id="syncedLyricBar" type="button" class="synced-lyric-bar hidden" title="Jump to lyrics panel" aria-label="Active lyric line — click to jump to lyrics panel">
+        <span class="synced-lyric-badge mono">CC</span>
+        <span id="syncedLyricCurrent" class="synced-lyric-current"></span>
+        <span id="syncedLyricNext" class="synced-lyric-next"></span>
+      </button>
+      <div id="playOptions" class="transport-controls" hidden>
+        <div class="segmented" id="stemSwitcher" role="group" aria-label="Stem audition">
+          <button data-stem="mix" class="is-active" type="button">Mix</button>
+          <button data-stem="vocals" type="button">Vocals</button>
+          <button data-stem="guitar" type="button" class="hidden">Guitar</button>
+          <button data-stem="piano" type="button" class="hidden">Piano</button>
+          <button data-stem="bass" type="button">Bass</button>
+          <button data-stem="drums" type="button">Drums</button>
+          <button data-stem="other" type="button">Other</button>
+        </div>
+
+        <div class="segmented" id="playbackModeSwitcher" role="group" aria-label="Playback source comparison">
+          <button data-pbmode="original" class="is-active" type="button" title="Play original uploaded or recorded audio">Original</button>
+          <button data-pbmode="simulated" type="button" title="Play simulated instrument demo of tabs and score">Simulated</button>
+          <button data-pbmode="blend" type="button" title="Blend original audio with simulated score for comparison">A/B Blend</button>
+        </div>
+
+        <div class="loop-controls" role="group" aria-label="A-B loop">
+          <button id="btnLoopA" type="button">Set A</button>
+          <button id="btnLoopB" type="button">Set B</button>
+          <button id="btnLoopToggle" type="button">Loop</button>
+          <button id="btnLoopClear" type="button">Clear</button>
+          <span id="loopInfo" class="mono muted loop-info"></span>
+        </div>
+      </div>
+      <div class="transport-row">
+        <div class="transport-main">
+          <button id="btnPlay" class="btn-primary btn-play" type="button" aria-label="Play audio">
+            <svg id="playIcon" class="icon" width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+              <path d="M2.5 1.5l8 4.5-8 4.5V1.5z" />
+            </svg>
+            <span id="playLabel">Play</span>
+          </button>
+          <button id="btnRestart" type="button" aria-label="Restart" title="Restart">
+            <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+              fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 5v14M19 5 8 12l11 7z" />
+            </svg>
+          </button>
+          <label class="sr-only" for="selSpeed">Playback speed</label>
+          <select id="selSpeed" name="speed" title="Playback speed" class="mono">
+            <option value="0.5">0.5×</option>
+            <option value="0.75">0.75×</option>
+            <option value="1" selected>1.0×</option>
+            <option value="1.25">1.25×</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2.0×</option>
+          </select>
+        </div>
         <div class="scrubber-row mono">
           <span id="timeCur" class="time-stamp">00:00.0</span>
           <div class="scrub-wrap">
+            <canvas id="trackWave" aria-hidden="true"></canvas>
             <div class="scrub-track" aria-hidden="true">
               <div id="scrubFill" class="scrub-fill"></div>
               <div id="loopBand" class="loop-band hidden"></div>
@@ -229,345 +704,18 @@
             <input id="scrubber" type="range" min="0" max="1000" value="0" />
           </div>
           <span id="timeTot" class="time-stamp time-tot">00:00.0</span>
-          <div class="db-cell" aria-label="Output level">
-            <span id="lvlDb" class="db-readout">-96.0 dB</span>
-            <div class="db-bar" aria-hidden="true"><div id="lvlBar" class="db-bar-fill"></div></div>
-          </div>
         </div>
-
-        <button id="syncedLyricBar" type="button" class="synced-lyric-bar hidden" title="Jump to lyrics panel" aria-label="Active lyric line — click to jump to lyrics panel">
-          <span class="synced-lyric-badge mono">Lyrics</span>
-          <span id="syncedLyricCurrent" class="synced-lyric-current"></span>
-          <span id="syncedLyricNext" class="synced-lyric-next"></span>
-        </button>
-      </section>
-
-      <div class="analysis-grid">
-        <section class="panel spectrum-panel" aria-label="Spectrum and waveform">
-          <div class="panel-head">
-            <h2>Spectrum</h2>
-            <span id="modeBadge" class="meta mono">Track</span>
-          </div>
-          <div class="canvas-frame wf-frame">
-            <canvas id="waterfall" aria-label="Spectrum waterfall and live FFT curve"></canvas>
-            <span id="wfEmpty" class="canvas-empty">Press Play or enable Live Mic / Tab Audio</span>
-          </div>
-
-          <div class="panel-head sub-head">
-            <h2>Waveform</h2>
-            <span class="meta mono">Flatness <span id="flatBadge">0.00</span></span>
-          </div>
-          <div class="canvas-frame osc-frame">
-            <canvas id="waveform" aria-label="Waveform oscilloscope"></canvas>
-            <span id="oscEmpty" class="canvas-empty">No waveform frames yet</span>
-          </div>
-        </section>
-
-        <section class="panel side-panel" aria-label="Stem energy and detected frequencies">
-          <div class="panel-head">
-            <h2>Stem Split</h2>
-            <span id="hpnText" class="meta mono">H 0% · P 0% · N 0%</span>
-          </div>
-          <div class="hpn-track" aria-hidden="true">
-            <div id="hpnH" class="hpn-seg hpn-h"></div>
-            <div id="hpnP" class="hpn-seg hpn-p"></div>
-            <div id="hpnN" class="hpn-seg hpn-n"></div>
-          </div>
-          <div class="hpn-legend" aria-hidden="true">
-            <span><i class="swatch swatch-h"></i>Harmonic</span>
-            <span><i class="swatch swatch-p"></i>Percussive</span>
-            <span><i class="swatch swatch-n"></i>Noise</span>
-          </div>
-          <div id="stemsList" class="stems-list"></div>
-
-          <div class="panel-head sub-head">
-            <h2>Frequencies</h2>
-            <span class="meta mono">Hz · Note · Cents · dBFS</span>
-          </div>
-          <table class="freq-table">
-            <thead>
-              <tr><th>Hz</th><th>Note</th><th>Cents</th><th class="num">dBFS</th></tr>
-            </thead>
-            <tbody id="freqRows" class="mono">
-              <tr class="freq-empty"><td colspan="4">No dominant peaks detected</td></tr>
-            </tbody>
-          </table>
-          <div id="activeNotes" class="active-notes mono" aria-live="off"></div>
-        </section>
+        <div class="player-tools">
+          <button type="button" id="ccToggle" aria-label="Show captions" title="Show captions" aria-pressed="true">CC</button>
+          <button type="button" id="toggleOptions" aria-expanded="false" aria-controls="playOptions" title="Loop, stems and playback source">
+            <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
+              fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M17 2l4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3" />
+            </svg>Playback
+          </button>
+        </div>
       </div>
-
-      <section id="pipelineVizPanel" class="panel pipeline-viz-panel" aria-label="FFT and model pipeline visualizer">
-        <div class="panel-head pipeline-viz-head">
-          <div class="pipeline-viz-title-wrap">
-            <h2>Under the Hood · FFT &amp; Model Pipeline</h2>
-            <span id="pipelineVizMeta" class="meta mono">STFT · Separation · Transcription</span>
-          </div>
-          <button id="btnTogglePipelineViz" type="button" class="btn-ghost" aria-expanded="true" aria-controls="pipelineVizBody">Hide</button>
-        </div>
-        <div id="pipelineVizBody" class="pipeline-viz-body">
-          <div class="pipeline-viz-frame">
-            <canvas id="pipelineVizCanvas" height="300" aria-label="Real-time FFT and model pipeline visualization"></canvas>
-          </div>
-        </div>
-      </section>
-
-      <section id="livePanel" class="panel live-panel" aria-label="Live transcription">
-        <div class="live-head">
-          <div class="live-title-wrap">
-            <h2>Live Transcription</h2>
-            <span id="liveStatusMeta" class="meta mono">Idle</span>
-          </div>
-          <div class="live-controls">
-            <button id="btnLiveTranscribe" type="button" class="is-active" aria-pressed="true">Live Transcribe</button>
-            <button id="btnLiveSendScore" type="button" disabled title="Record a clip to generate full score and tab">Send to Score</button>
-            <button id="btnLiveClear" type="button" class="btn-ghost">Clear</button>
-          </div>
-        </div>
-
-        <div class="live-readout-row">
-          <div id="livePitchNote" class="live-pitch-note mono" aria-live="off">--</div>
-          <div class="live-readout-detail">
-            <div id="livePitchMeta" class="live-pitch-meta mono">Start Live Mic, Tab Audio, or Record to detect pitch in real time</div>
-            <div class="live-cents-wrap" aria-hidden="true">
-              <span class="mono live-cents-bound">-50c</span>
-              <div class="live-cents-track">
-                <div class="live-cents-center"></div>
-                <div id="liveCentsNeedle" class="live-cents-needle hidden"></div>
-              </div>
-              <span class="mono live-cents-bound">+50c</span>
-            </div>
-          </div>
-          <span id="liveSendHint" class="live-send-hint">Record a clip to send to Score &amp; Tab</span>
-        </div>
-
-        <div id="liveTranscriptStrip" class="live-transcript-strip mono" role="log" aria-live="polite" aria-label="Detected live notes">
-          <span id="liveStripEmpty" class="live-strip-empty">Detected notes appear here in real time (latest 40)</span>
-        </div>
-      </section>
-
-      <section id="pianoRollPanel" class="panel piano-roll-panel" aria-label="Live falling-tile visualizer">
-        <div class="piano-roll-head">
-          <div class="piano-roll-title-wrap">
-            <h2>Live Keys &amp; Fretboard</h2>
-            <div class="piano-roll-legend" aria-label="Instrument color legend">
-              <span class="legend-item"><i class="swatch legend-vocals" aria-hidden="true"></i>Vocals</span>
-              <span class="legend-item"><i class="swatch legend-guitar" aria-hidden="true"></i>Guitar</span>
-              <span class="legend-item"><i class="swatch legend-piano" aria-hidden="true"></i>Piano</span>
-              <span class="legend-item"><i class="swatch legend-bass" aria-hidden="true"></i>Bass</span>
-              <span class="legend-item"><i class="swatch legend-ukulele" aria-hidden="true"></i>Ukulele</span>
-              <span class="legend-item"><i class="swatch legend-other" aria-hidden="true"></i>Other</span>
-            </div>
-          </div>
-
-          <div class="piano-roll-controls">
-            <div class="segmented" id="rollModeSwitcher" role="group" aria-label="Visualizer instrument mode">
-              <button data-rollmode="all" class="is-active" type="button">All</button>
-              <button data-rollmode="piano" type="button">Piano</button>
-              <button data-rollmode="guitar" type="button">Guitar</button>
-              <button data-rollmode="dropd" type="button">Drop D</button>
-              <button data-rollmode="bass" type="button">Bass</button>
-              <button data-rollmode="ukulele" type="button">Ukulele</button>
-              <button data-rollmode="vocals" type="button">Vocals</button>
-            </div>
-
-            <button id="btnRollPlay" type="button" class="btn-primary btn-roll-play" aria-label="Play transcribed roll">Play Roll</button>
-            <button id="btnRollSolo" type="button" aria-pressed="false" title="Solo selected instrument during roll playback">Solo</button>
-
-            <label class="inline-label" for="selRollLookahead">
-              <span class="sr-only">Look-ahead window</span>
-              <select id="selRollLookahead" name="rollLookahead" class="mono" title="Falling tile look-ahead window">
-                <option value="2">2s</option>
-                <option value="3" selected>3s</option>
-                <option value="4">4s</option>
-                <option value="5">5s</option>
-              </select>
-            </label>
-
-            <a class="btn-link" href="/api/score.mid" download="overtone_score.mid">Download MIDI</a>
-          </div>
-        </div>
-
-        <p id="pianoRollNote" class="piano-roll-note hidden" role="status" aria-live="polite"></p>
-
-        <div class="piano-roll-frame">
-          <canvas id="pianoRollCanvas" height="300" aria-label="Interactive falling-tile piano and fretboard visualizer"></canvas>
-        </div>
-      </section>
-
-      <section class="score-desk" id="scoreDesk" aria-label="Sheet music and tablature">
-        <div class="score-head">
-          <div class="score-title-wrap">
-            <h2 id="scoreTitle">Score &amp; Tab</h2>
-            <span id="fallbackBadge" class="meta-badge hidden" role="status"></span>
-            <span id="saveBadge" class="save-badge hidden" role="status" aria-live="polite"></span>
-          </div>
-          <div class="score-actions">
-            <div class="segmented" id="viewSwitcher" role="group" aria-label="Notation view">
-              <button data-view="both" class="is-active" type="button">Both</button>
-              <button data-view="sheet" type="button">Sheet</button>
-              <button data-view="tab" type="button">Tab</button>
-              <button data-view="hidden" type="button">Hide</button>
-            </div>
-            <a class="btn-link" href="/api/score.musicxml" download="overtone_score.musicxml">MusicXML</a>
-            <a class="btn-link" href="/api/score.mid" download="overtone_score.mid">MIDI</a>
-          </div>
-        </div>
-
-        <div class="editor-bar" id="editorBar">
-          <div id="selInfo" class="sel-info mono" aria-live="polite">Select a note</div>
-
-          <div class="ed-divider" aria-hidden="true"></div>
-
-          <div class="ed-group capo-group">
-            <label class="inline-label" for="selCapo">Capo</label>
-            <select id="selCapo" name="capo" class="capo-select mono" title="Visual capo fret shift (preserves concert pitch)">
-              <option value="0" selected>0 (Open)</option>
-              <option value="1">1</option>
-              <option value="2">2</option>
-              <option value="3">3</option>
-              <option value="4">4</option>
-              <option value="5">5</option>
-              <option value="6">6</option>
-              <option value="7">7</option>
-              <option value="8">8</option>
-              <option value="9">9</option>
-              <option value="10">10</option>
-              <option value="11">11</option>
-              <option value="12">12</option>
-            </select>
-            <span id="capoWarn" class="capo-warn mono hidden" role="status" aria-live="polite"></span>
-          </div>
-
-          <div class="ed-group" role="group" aria-label="Pitch adjustment">
-            <button id="edOctDown" type="button" disabled title="Down 1 octave">-12</button>
-            <button id="edSemiDown" type="button" disabled title="Down 1 semitone">-1</button>
-            <button id="edSemiUp" type="button" disabled title="Up 1 semitone">+1</button>
-            <button id="edOctUp" type="button" disabled title="Up 1 octave">+12</button>
-          </div>
-
-          <div class="ed-group" role="group" aria-label="String and fret">
-            <button id="edStrUp" type="button" disabled>Str Up</button>
-            <button id="edStrDown" type="button" disabled>Str Down</button>
-            <label class="inline-label" for="edFret">Fret</label>
-            <input id="edFret" name="fret" class="fret-input mono" type="number" min="0" max="24" value="0" disabled />
-          </div>
-
-          <div class="ed-group" role="group" aria-label="Timing">
-            <button id="edStartMinus" type="button" disabled>Start -</button>
-            <button id="edStartPlus" type="button" disabled>Start +</button>
-            <button id="edDurMinus" type="button" disabled>Dur -</button>
-            <button id="edDurPlus" type="button" disabled>Dur +</button>
-          </div>
-
-          <div class="ed-group">
-            <button id="edAdd" type="button">Add Note</button>
-            <button id="edDel" class="btn-danger" type="button" disabled>Delete</button>
-            <button id="edUndo" type="button" disabled>Undo</button>
-            <button id="edRedo" type="button" disabled>Redo</button>
-          </div>
-
-          <div class="ed-group ed-group-end">
-            <button id="edAutoFret" type="button">Auto-Fret</button>
-            <button id="edApplySave" class="btn-primary" type="button">Save</button>
-            <button id="edPlayEdited" type="button">Play Edited</button>
-          </div>
-        </div>
-
-        <div id="chordStripWrap" class="chord-strip-wrap hidden" aria-label="Chord progression">
-          <span class="chord-strip-label">Chords</span>
-          <div id="chordStrip" class="chord-strip mono" role="group" aria-label="Detected chords synced to playback"></div>
-        </div>
-
-        <div id="scoreWrap" class="score-wrap">
-          <div id="vexScore" class="vex-score" tabindex="0" aria-label="Interactive engraved score and guitar tablature"></div>
-          <div id="scorePlayhead" class="score-playhead" aria-hidden="true"></div>
-        </div>
-
-        <p class="kbd-hint mono">
-          <span class="kbd-item"><kbd>Space</kbd> Play/pause</span>
-          <span class="kbd-item"><kbd>&larr;</kbd><kbd>&rarr;</kbd> Step notes</span>
-          <span class="kbd-item"><kbd>&uarr;</kbd><kbd>&darr;</kbd> Pitch &plusmn;1</span>
-          <span class="kbd-item"><kbd>Shift</kbd>+<kbd>&uarr;</kbd>/<kbd>&darr;</kbd> &plusmn;12</span>
-          <span class="kbd-item"><kbd>Del</kbd> Delete</span>
-          <span class="kbd-item"><kbd>Ctrl+Z</kbd> Undo</span>
-          <span class="kbd-item"><kbd>[</kbd><kbd>]</kbd> Loop A/B</span>
-        </p>
-      </section>
-
-      <section id="lyricsPanel" class="panel lyrics-panel" aria-label="Lyrics and live captions">
-        <div class="lyrics-head">
-          <div class="lyrics-title-wrap">
-            <h2>Lyrics &amp; Live Captions</h2>
-            <span id="capStatus" class="meta-badge mono">Idle</span>
-            <span id="vocalPhraseCount" class="meta mono">0 vocal phrases</span>
-          </div>
-          <div class="lyrics-controls">
-            <label class="sr-only" for="selCapLang">Caption language</label>
-            <select id="selCapLang" name="capLang" title="Live captions language">
-              <option value="en-US" selected>English (US)</option>
-              <option value="es-ES">Spanish (ES)</option>
-              <option value="fr-FR">French (FR)</option>
-              <option value="de-DE">German (DE)</option>
-              <option value="pt-BR">Portuguese (BR)</option>
-              <option value="it-IT">Italian (IT)</option>
-              <option value="ja-JP">Japanese (JP)</option>
-              <option value="ko-KR">Korean (KR)</option>
-              <option value="zh-CN">Chinese (CN)</option>
-            </select>
-            <button id="btnLiveCaptions" type="button" aria-pressed="false">Live Captions</button>
-            <button id="btnLyricsEdit" type="button" aria-expanded="false">Edit / Align</button>
-            <input id="lrcFileInput" type="file" class="sr-only" accept=".lrc,.txt" />
-            <button id="btnLyricsImport" type="button">Import .lrc</button>
-            <button id="btnLyricsExportLrc" type="button">Export .lrc</button>
-            <button id="btnLyricsExportTxt" type="button">Export .txt</button>
-            <button id="btnLyricsCopy" type="button">Copy</button>
-            <button id="btnLyricsClear" type="button" class="btn-ghost btn-danger">Clear</button>
-          </div>
-        </div>
-
-        <div class="lyrics-stamp-row">
-          <label class="sr-only" for="lyricStampInput">Lyric line to stamp at playhead</label>
-          <input
-            id="lyricStampInput"
-            type="text"
-            placeholder="Type a lyric line and press Enter to stamp at current playhead…"
-          />
-          <button id="btnLyricStamp" type="button" class="btn-primary">Stamp Line</button>
-        </div>
-
-        <div id="capInterim" class="cap-interim hidden" role="status" aria-live="polite"></div>
-
-        <div id="lyricsEditor" class="lyrics-editor hidden" role="region" aria-label="Lyrics editor and alignment">
-          <label class="sr-only" for="lyricsTextarea">Paste plain lyrics or .lrc timestamps</label>
-          <textarea
-            id="lyricsTextarea"
-            class="lyrics-textarea mono"
-            rows="6"
-            placeholder="Paste plain lyrics (one line per phrase) or timestamped .lrc text ([00:12.40]Line text)…"
-          ></textarea>
-          <div class="lyrics-editor-actions">
-            <span class="meta">Plain lines are aligned evenly across detected vocal phrases.</span>
-            <div class="lyrics-editor-buttons">
-              <button id="btnLyricsAlign" type="button">Auto-Align to Vocals</button>
-              <button id="btnLyricsSave" type="button" class="btn-primary">Save</button>
-            </div>
-          </div>
-        </div>
-
-        <div id="lyricsList" class="lyrics-list" role="region" aria-label="Synced lyrics">
-          <p class="lyrics-empty">No lyrics yet. Start Live Captions, stamp a line, import an .lrc file, or paste lyrics to align.</p>
-        </div>
-      </section>
-
-      <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
-        <div class="drop-overlay-inner">Drop WAV, MP3, FLAC, OGG, Opus, M4A, or WebM to analyze</div>
-      </div>
-    </main>
-
-    <footer class="footer">
-      <span>Local loopback studio · Drop WAV, MP3, FLAC, OGG, Opus, M4A, or WebM up to 64&nbsp;MB.</span>
-      <span id="statusFoot" class="mono"></span>
-    </footer>
+    </section>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

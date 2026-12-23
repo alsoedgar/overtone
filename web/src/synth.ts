@@ -1,5 +1,5 @@
 import { clamp, midiToHz } from './api';
-import { resolveNoteBends, tickToSec } from './score';
+import { resolveNoteBends, tickToSec } from './scoreTiming';
 import type { PitchBendPoint, ScoreData, ScoreNoteEvent } from './types';
 
 export type PlaybackSourceMode = 'original' | 'simulated' | 'blend';

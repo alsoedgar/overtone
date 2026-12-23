@@ -508,6 +508,7 @@ bool ExtractSpotifyResource(std::string_view path, std::string* out_type,
     }
   }
 
+  if (clean.starts_with("embed/")) clean.remove_prefix(6);
   const std::size_t slash = clean.find('/');
   if (slash == std::string_view::npos) return false;
   const std::string_view type = clean.substr(0, slash);
@@ -814,6 +815,22 @@ ClassifiedInput ClassifySongInput(std::string_view raw_input) {
 
   if (trimmed.size() >= 2 && trimmed[0] == '/' && trimmed[1] == '/') {
     return Unsupported("Protocol-relative URLs are not allowed");
+  }
+
+  if (trimmed.starts_with("spotify:")) {
+    const std::string_view resource = trimmed.substr(8);
+    const auto sep = resource.find(':');
+    if (sep == std::string_view::npos ||
+        !IsValidSpotifyId(resource.substr(sep + 1))) {
+      return Unsupported("Invalid Spotify URI");
+    }
+    const auto type = resource.substr(0, sep);
+    if (type != "track" && type != "album" && type != "playlist" &&
+        type != "episode") {
+      return Unsupported("Unsupported Spotify resource");
+    }
+    return ClassifySongInput("https://open.spotify.com/" + std::string(type) +
+                             "/" + std::string(resource.substr(sep + 1)));
   }
 
   const bool has_scheme_sep = trimmed.find("://") != std::string_view::npos;

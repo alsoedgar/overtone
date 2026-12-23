@@ -83,12 +83,20 @@ overtone/
     (including `font-src 'self' data:` for bundled VexFlow fonts), byte-range
     audio streaming, multipart upload, re-analysis, note editing, and compliant
     multi-provider URL import (`url_guard`: YouTube, SoundCloud, Bandcamp, and
-    Vimeo via opt-in `--allow-ytdlp`, SSRF-guarded direct public audio URLs, and
-    Spotify public oEmbed metadata + live Tab Audio capture fallback).
+    Vimeo via `yt-dlp`, guarded direct audio URLs, and Spotify links).
+  - Spotify uses a canonical player URL and optional public oEmbed title.
+    `POST /api/tracks/spotify` stores or removes a reference for the active
+    session track. Only the official embed path is allowed as a frame.
+  - `GET /api/waveform` returns the mix peak envelope for seeking.
+    `POST /api/captions` pins a track revision, pipes the chosen local mix or
+    vocal WAV to `ml/caption_audio.py` and returns a timed Whisper draft.
+    The frontend checks for intervening edits and persists accepted cues via
+    `POST /api/lyrics`. The server rejects stale revisions.
   - `web/` builds a Vite 6 + TypeScript + **VexFlow 5** frontend into
     `web/dist/` (auto-detected by `overtone serve` via
     `WebServerConfig::web_dist_dir`), while `ovt_web_ui` retains embedded
-    fallback assets.
+    fallback assets. The compact build shares the studio and timing code
+    with the standard build and substitutes SVG for VexFlow engraving.
 - **Offline ML & Benchmarks (`ml/`)**: `ml/training/` holds PyTorch scripts
   (`train_separator_onnx.py`, `train_transcriber_onnx.py`), GuitarSet
   preparation (`prepare_guitarset.py`), and pretrained ONNX downloaders

@@ -1,5 +1,5 @@
 import { clamp, midiName } from './api';
-import { tickToSec } from './score';
+import { tickToSec } from './scoreTiming';
 import type { PitchBendPoint, ScoreData, ScoreNoteEvent, TabNote } from './types';
 
 export type RollMode = 'all' | 'piano' | 'guitar' | 'dropd' | 'bass' | 'ukulele' | 'vocals';
@@ -19,13 +19,13 @@ export interface FallingTileOptions {
 }
 
 export const ROLL_COLORS: Record<RollInstrument, string> = {
-  vocals: '#e5a93c',
-  guitar: '#e08d4f',
-  dropd: '#e08d4f',
-  piano: '#82b6e6',
-  bass: '#c9814c',
+  vocals: '#6ee8ca',
+  guitar: '#f7b878',
+  dropd: '#f7b878',
+  piano: '#7fb5ff',
+  bass: '#ac94ff',
   ukulele: '#9b87f5',
-  other: '#4cc38a',
+  other: '#7ed0f5',
 };
 
 interface TuningPreset {
@@ -844,7 +844,7 @@ export class FallingTileVisualizer {
     const pxPerSec = strikeY / lookAhead;
 
     ctx.save();
-    ctx.font = '500 9px "IBM Plex Mono", ui-monospace, monospace';
+    ctx.font = '500 10px "IBM Plex Mono", ui-monospace, monospace';
     ctx.textBaseline = 'bottom';
 
     const drawLine = (beatSec: number, isDownbeat: boolean, measureNum: number) => {
@@ -919,7 +919,7 @@ export class FallingTileVisualizer {
       ctx.fillRect(kr.x, 0, kr.w, strikeY);
     }
 
-    ctx.font = '500 9px "IBM Plex Mono", ui-monospace, monospace';
+    ctx.font = '500 10px "IBM Plex Mono", ui-monospace, monospace';
     ctx.textBaseline = 'top';
     for (let m = this.minMidi; m <= this.maxMidi; m++) {
       if (((m % 12) + 12) % 12 !== 0) continue;
@@ -1043,7 +1043,7 @@ export class FallingTileVisualizer {
         // Tiny floating note label on taller tiles.
         if (tileH >= 22 && tileW >= 18) {
           ctx.save();
-          ctx.font = '600 9px "IBM Plex Mono", ui-monospace, monospace';
+          ctx.font = '600 11px "IBM Plex Mono", ui-monospace, monospace';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'bottom';
           ctx.fillStyle = isLightColor(baseColor)
@@ -1074,16 +1074,16 @@ export class FallingTileVisualizer {
       if (kr) {
         const cx = kr.x + kr.w * 0.5;
         const grad = ctx.createLinearGradient(0, 0, 0, strikeY);
-        grad.addColorStop(0, 'rgba(229, 169, 60, 0)');
-        grad.addColorStop(0.75, 'rgba(229, 169, 60, 0.08)');
-        grad.addColorStop(1, 'rgba(229, 169, 60, 0.28)');
+        grad.addColorStop(0, 'rgba(110, 232, 202, 0)');
+        grad.addColorStop(0.75, 'rgba(110, 232, 202, 0.08)');
+        grad.addColorStop(1, 'rgba(110, 232, 202, 0.28)');
         ctx.fillStyle = grad;
         ctx.fillRect(kr.x, 0, kr.w, strikeY);
 
         const glow = ctx.createRadialGradient(cx, strikeY, 2, cx, strikeY, Math.max(18, kr.w * 1.2));
         glow.addColorStop(0, 'rgba(244, 238, 225, 0.6)');
-        glow.addColorStop(0.5, 'rgba(229, 169, 60, 0.25)');
-        glow.addColorStop(1, 'rgba(229, 169, 60, 0)');
+        glow.addColorStop(0.5, 'rgba(110, 232, 202, 0.25)');
+        glow.addColorStop(1, 'rgba(110, 232, 202, 0)');
         ctx.fillStyle = glow;
         ctx.fillRect(cx - kr.w * 1.2, strikeY - kr.w * 1.2, kr.w * 2.4, kr.w * 1.2);
       }
@@ -1093,7 +1093,7 @@ export class FallingTileVisualizer {
 
     // Crisp strike line accent bar above the keyboard.
     const strikeGrad = ctx.createLinearGradient(0, strikeY - 2, 0, strikeY + 2);
-    strikeGrad.addColorStop(0, 'rgba(229, 169, 60, 0.16)');
+    strikeGrad.addColorStop(0, 'rgba(110, 232, 202, 0.16)');
     strikeGrad.addColorStop(0.5, 'rgba(244, 238, 225, 0.55)');
     strikeGrad.addColorStop(1, 'rgba(20, 20, 21, 0.9)');
     ctx.fillStyle = strikeGrad;
@@ -1134,11 +1134,11 @@ export class FallingTileVisualizer {
         fillGrad.addColorStop(1, liftHex(active.color, 0.3));
       } else if (flash > 0) {
         fillGrad = ctx.createLinearGradient(0, kr.y, 0, kr.y + kr.h);
-        fillGrad.addColorStop(0, '#e5a93c');
+        fillGrad.addColorStop(0, '#6ee8ca');
         fillGrad.addColorStop(1, '#f4eee1');
       } else if (isLive) {
         fillGrad = ctx.createLinearGradient(0, kr.y, 0, kr.y + kr.h);
-        fillGrad.addColorStop(0, '#e5a93c');
+        fillGrad.addColorStop(0, '#6ee8ca');
         fillGrad.addColorStop(0.65, '#f0d295');
         fillGrad.addColorStop(1, '#f4eee1');
       } else {
@@ -1163,7 +1163,7 @@ export class FallingTileVisualizer {
       // Label C keys for effortless orientation.
       if (((kr.midi % 12) + 12) % 12 === 0 && kr.w >= 12) {
         ctx.save();
-        ctx.font = '600 9px "IBM Plex Mono", ui-monospace, monospace';
+        ctx.font = '600 11px "IBM Plex Mono", ui-monospace, monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
         ctx.fillStyle = active
@@ -1198,15 +1198,15 @@ export class FallingTileVisualizer {
         grad.addColorStop(1, liftHex(active.color, 0.25));
       } else if (flash > 0) {
         grad.addColorStop(0, '#a3711d');
-        grad.addColorStop(1, '#e5a93c');
+        grad.addColorStop(1, '#6ee8ca');
       } else if (isLive) {
         grad.addColorStop(0, '#8d6219');
-        grad.addColorStop(0.6, '#e5a93c');
+        grad.addColorStop(0.6, '#6ee8ca');
         grad.addColorStop(1, '#f4eee1');
       } else {
         grad.addColorStop(0, '#2a2a2f');
         grad.addColorStop(0.65, '#1b1b1e');
-        grad.addColorStop(1, '#101012');
+        grad.addColorStop(1, '#111419');
       }
 
       ctx.fillStyle = grad;
@@ -1463,7 +1463,7 @@ export class FallingTileVisualizer {
     const nutGrad = ctx.createLinearGradient(0, strikeY, 0, h);
     nutGrad.addColorStop(0, '#222120');
     nutGrad.addColorStop(0.14, '#18181b');
-    nutGrad.addColorStop(1, '#101012');
+    nutGrad.addColorStop(1, '#111419');
     ctx.fillStyle = nutGrad;
     ctx.fillRect(0, strikeY, w, nutH);
 
@@ -1522,13 +1522,13 @@ export class FallingTileVisualizer {
       const tw = ctx.measureText(label).width + 14;
       const bx = w - tw - 12;
       const by = 10;
-      ctx.fillStyle = 'rgba(229, 169, 60, 0.16)';
-      ctx.strokeStyle = 'rgba(229, 169, 60, 0.55)';
+      ctx.fillStyle = 'rgba(110, 232, 202, 0.16)';
+      ctx.strokeStyle = 'rgba(110, 232, 202, 0.55)';
       ctx.lineWidth = 1;
       roundRectPath(ctx, bx, by, tw, 20, 10);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = '#e5a93c';
+      ctx.fillStyle = '#6ee8ca';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(label, bx + tw * 0.5, by + 10.5);
@@ -1562,7 +1562,7 @@ export class FallingTileVisualizer {
         if (p.end_sec < winStart || p.start_sec > winEnd) continue;
         const yBot = clamp(strikeY - (p.start_sec - curSec) * pxPerSec, 0, strikeY);
         const yTop = clamp(strikeY - (p.end_sec - curSec) * pxPerSec, 0, strikeY);
-        ctx.fillStyle = 'rgba(229, 169, 60, 0.045)';
+        ctx.fillStyle = 'rgba(110, 232, 202, 0.045)';
         ctx.fillRect(padX * 0.5, yTop, w - padX, Math.max(1, yBot - yTop));
       }
       ctx.restore();
@@ -1570,7 +1570,7 @@ export class FallingTileVisualizer {
 
     // Vertical semitone pitch guide lines.
     ctx.save();
-    ctx.font = '500 9px "IBM Plex Mono", ui-monospace, monospace';
+    ctx.font = '500 10px "IBM Plex Mono", ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     for (let m = this.minMidi; m <= this.maxMidi; m++) {
@@ -1579,7 +1579,7 @@ export class FallingTileVisualizer {
       const isC = pc === 0;
       const isNatural = !BLACK_SEMITONES.has(pc);
       ctx.strokeStyle = isC
-        ? 'rgba(229, 169, 60, 0.22)'
+        ? 'rgba(110, 232, 202, 0.22)'
         : isNatural
           ? 'rgba(244, 238, 225, 0.06)'
           : 'rgba(244, 238, 225, 0.025)';
@@ -1590,7 +1590,7 @@ export class FallingTileVisualizer {
       ctx.stroke();
 
       if (isC || (midiSpan <= 24 && (pc === 4 || pc === 7 || pc === 9))) {
-        ctx.fillStyle = isC ? 'rgba(229, 169, 60, 0.65)' : 'rgba(244, 238, 225, 0.3)';
+        ctx.fillStyle = isC ? 'rgba(110, 232, 202, 0.65)' : 'rgba(244, 238, 225, 0.3)';
         ctx.fillText(midiName(m), x, 6);
       }
     }
@@ -1704,7 +1704,7 @@ export class FallingTileVisualizer {
     ctx.fillStyle = stripGrad;
     ctx.fillRect(0, strikeY, w, stripH);
 
-    ctx.fillStyle = 'rgba(229, 169, 60, 0.45)';
+    ctx.fillStyle = 'rgba(110, 232, 202, 0.45)';
     ctx.fillRect(0, strikeY - 1, w, 2);
 
     // Subtle pitch rail tick marks across bottom strip.
@@ -1719,7 +1719,7 @@ export class FallingTileVisualizer {
     for (let m = this.minMidi; m <= this.maxMidi; m++) {
       const x = midiToX(m);
       const isC = ((m % 12) + 12) % 12 === 0;
-      ctx.strokeStyle = isC ? 'rgba(229, 169, 60, 0.48)' : 'rgba(244, 238, 225, 0.14)';
+      ctx.strokeStyle = isC ? 'rgba(110, 232, 202, 0.48)' : 'rgba(244, 238, 225, 0.14)';
       ctx.beginPath();
       ctx.moveTo(x, railY - (isC ? 7 : 4));
       ctx.lineTo(x, railY + (isC ? 7 : 4));

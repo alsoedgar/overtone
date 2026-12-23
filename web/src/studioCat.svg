@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 344" aria-hidden="true" fill="none" stroke="#402e33" stroke-width="4" stroke-linejoin="round" stroke-linecap="round">
+  <defs>
+    <g id="reel">
+      <circle r="15" fill="#ffefd0"/>
+      <path d="M0-12v5m0 14v5M-11-6l5 3m12 6 5 3M-11 6l5-3m12-6 5-3" stroke-width="5"/>
+    </g>
+    <g id="twinkle" fill="#ffe98e" stroke-width="2.8">
+      <path d="M0-14Q1-1 11 0 1 1 0 14-1 1-11 0-1-1 0-14Z"/>
+    </g>
+    <pattern id="grille" width="8" height="8" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1.7" fill="#533e42" stroke="none"/>
+    </pattern>
+  </defs>
+  <ellipse cx="253" cy="308" rx="218" ry="15" fill="#623b42" opacity=".17" stroke="none"/>
+  <g class="float-notes">
+    <path d="M104 114V78l34-10v35M104 87l34-10" stroke-width="5"/>
+    <g fill="#402e33">
+      <ellipse cx="95" cy="114" rx="9" ry="6" transform="rotate(-18 95 114)"/>
+      <ellipse cx="129" cy="104" rx="9" ry="6" transform="rotate(-18 129 104)"/>
+      <path d="M386 77v-36q5 10 16 14l-1 7-15-6"/>
+      <ellipse cx="378" cy="77" rx="8" ry="6"/>
+    </g>
+    <use href="#twinkle" x="159" y="34"/>
+    <use href="#twinkle" x="423" y="102"/>
+    <use href="#twinkle" x="62" y="150"/>
+  </g>
+  <!-- Potted plant and curling tail behind the tape deck. -->
+  <path d="M64 242Q46 176 16 179 10 219 64 242ZM71 241Q71 178 102 165 122 207 71 241Z" fill="#83ae81"/>
+  <path d="M64 236Q37 183 75 147 97 184 64 236Z" fill="#b7cc86"/>
+  <path d="m66 248 6-72m-8 63-30-40m36 42 26-49" stroke-width="2.6"/>
+  <path d="M32 235h75l-10 59q-1 10-10 10H50q-9 0-10-10Z" fill="#ee8b63"/>
+  <rect x="26" y="229" width="87" height="18" rx="5" fill="#ffb98b"/>
+  <path d="m38 268 10 7 10-7 10 7 10-7 10 7 10-7" stroke="#ffe4bc" stroke-width="5"/>
+  <g class="tail">
+    <path d="M325 193q58 33 68-16c7-41 54-46 55-15q1 17-20 15-6 49-55 61l-45-7Z" fill="#fff1ce"/>
+    <path d="M397 170q13-9 30 4m-44 25q13-10 32 10" stroke="#e8a76a" stroke-width="10"/>
+  </g>
+  <path d="M166 208q8-88 81-87 105-1 115 87" fill="#fff1ce"/>
+  <g class="cat-head">
+    <path d="M159 130C141-7 353-10 338 132" stroke-width="20"/>
+    <path d="M159 130C141-7 353-10 338 132" stroke="#82b6a0" stroke-width="12"/>
+    <path d="M165 117Q162 83 171 52q3-10 14-4l38 23q26-5 51 0l39-24q9-5 13 5 8 29 7 64 28 68-84 69-111-1-84-68Z" fill="#fff3d8"/>
+    <path d="m180 92 2-29 24 16m110 13-2-29-24 16" fill="#f9a197" stroke="none"/>
+    <path d="M235 73v11m14-12v15m14-14v11" stroke="#eabd85" stroke-width="8"/>
+    <g fill="#f9ab9a" stroke="none">
+      <ellipse cx="201" cy="143" rx="13" ry="7"/><ellipse cx="297" cy="143" rx="13" ry="7"/>
+    </g>
+    <path class="eyes" d="M204 124q9 12 18 0m54 0q9 12 18 0" stroke-width="5"/>
+    <path class="happy-eyes" d="M204 126q9-15 18 0m54 0q9-15 18 0" stroke-width="5"/>
+    <path d="M244 132h10l-5 4Z" fill="#402e33"/>
+    <path d="M249 135q-3 13-13 6m13-6q3 13 13 6" stroke-width="3"/>
+    <g fill="#609d89">
+      <rect x="137" y="103" width="39" height="63" rx="17" transform="rotate(-9 157 134)"/>
+      <rect x="322" y="103" width="39" height="63" rx="17" transform="rotate(9 342 134)"/>
+    </g>
+    <path d="M157 109q-6 20 7 49m178-49q6 20-7 49"/>
+    <path d="M148 118q-4 6-2 15m204-15q4 6 2 15" stroke="#cef4cb"/>
+  </g>
+  <!-- Cassette recorder. -->
+  <rect x="122" y="290" width="46" height="22" rx="6" fill="#674847"/>
+  <rect x="324" y="290" width="46" height="22" rx="6" fill="#674847"/>
+  <rect x="108" y="184" width="286" height="119" rx="18" fill="#599286"/>
+  <rect x="103" y="179" width="287" height="115" rx="16" fill="#99cfb5"/>
+  <path d="M122 190h248" stroke="#d8e9bf"/>
+  <rect x="169" y="199" width="153" height="82" rx="8" fill="#fdf3d8"/>
+  <rect x="179" y="208" width="133" height="59" rx="6" fill="#fa997b" stroke-width="3"/>
+  <path d="M181 219h129" stroke="#ffd36f" stroke-width="8"/>
+  <rect x="192" y="222" width="107" height="31" rx="16" fill="#584146"/>
+  <path d="M229 237h33" stroke="#f5c783" stroke-width="10"/>
+  <g transform="translate(210 237)"><use class="reel" href="#reel"/></g>
+  <g transform="translate(281 237)"><use class="reel" href="#reel"/></g>
+  <path d="m206 280 5-13h69l5 13" fill="#ffe1bc" stroke-width="3"/>
+  <rect x="117" y="207" width="40" height="67" rx="12" fill="url(#grille)" stroke="none"/>
+  <circle cx="356" cy="222" r="17" fill="#ffdc89"/>
+  <path d="m356 222 8-9m-19 38h22m-22 10h22m-22 10h22"/>
+  <g fill="#fff3d8">
+    <path d="M181 178c-1-23 45-23 45 0v5c-2 17-44 17-45 0Z"/>
+    <path d="M270 178c-1-23 45-23 45 0v5c-2 17-44 17-45 0Z"/>
+  </g>
+  <path d="M195 193v-7m13 7v-7m77 7v-7m13 7v-7" stroke-width="3"/>
+  <path d="M446 254q39-3 24 22-4 7-21 6" fill="#ffcb88"/>
+  <path d="M390 246h66v34q0 28-33 28t-33-28Z" fill="#ffda94"/>
+  <path d="M423 287c-25-15-8-27 0-16 8-11 25 1 0 16Z" fill="#ee8973" stroke-width="2.7"/>
+  <path class="steam" d="M423 235c-12-13 13-14 0-27m15 28c-9-9 8-10 2-19" stroke-width="3"/>
+  <path class="pet-heart" d="M253 54c-49-29-15-52 0-32 15-20 49 3 0 32Z" fill="#ff8393"/>
+</svg>

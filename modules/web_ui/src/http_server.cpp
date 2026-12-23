@@ -64,12 +64,13 @@ constexpr std::uint64_t kMaxDecodedBytes = 256ULL * 1024ULL * 1024ULL;
 constexpr char kIndexCspHeader[] =  // NOLINT(whitespace/indent_namespace)
     "Content-Security-Policy: default-src 'self'; "  // NOLINT
     "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "  // NOLINT
-    "font-src 'self' data:; "  // NOLINT
-    "media-src 'self' blob:; worker-src 'self' blob:; "  // NOLINT
-    "connect-src 'self'; img-src 'self' data: blob: "  // NOLINT
+    "font-src 'self' data:; "                                      // NOLINT
+    "media-src 'self' blob:; worker-src 'self' blob:; "            // NOLINT
+    "connect-src 'self'; img-src 'self' data: blob: "              // NOLINT
     "https://i.scdn.co https://i.ytimg.com https://i9.ytimg.com "  // NOLINT
     "https://i1.sndcdn.com https://i2.sndcdn.com https://i3.sndcdn.com "  // NOLINT
     "https://i4.sndcdn.com https://f4.bcbits.com https://i.vimeocdn.com; "  // NOLINT
+    "frame-src https://open.spotify.com/embed/; "
     "frame-ancestors 'none'\r\n";  // NOLINT
 
 namespace fs = std::filesystem;
@@ -1047,11 +1048,13 @@ void WebServer::ReapFinishedClientsLocked() {
 
 void WebServer::Stop() {
   if (!running_.exchange(false)) return;
+  // Let the bounded accept poll finish before closing its socket. Windows
+  // can report an invalid handle if closesocket races with select.
+  if (accept_thread_.joinable()) accept_thread_.join();
   if (listen_sock_ != kInvalidSocket) {
     CloseSocket(listen_sock_);
     listen_sock_ = kInvalidSocket;
   }
-  if (accept_thread_.joinable()) accept_thread_.join();
   if (playback_thread_.joinable()) playback_thread_.join();
   if (gpu_probe_thread_.joinable()) gpu_probe_thread_.join();
 
@@ -1224,6 +1227,162 @@ std::string WebServer::BuildProgressJson() {
   return out.str();
 }
 
+void WebServer::HandleSpotifyReference(SocketHandle client,
+                                       const HttpRequest& req) {
+  std::string error;
+  if (!CheckCsrfAndHost(req, &error)) {
+    SendJsonError(client, 403, "Forbidden", error);
+    return;
+  }
+  JsonValue doc;
+  if (!ParseJson(req.body, &doc, &error) || !doc.IsObject()) {
+    SendJsonError(client, 400, "Bad Request", "Invalid Spotify reference");
+    return;
+  }
+  const auto* link = doc.Find("url");
+  const auto* rev = doc.Find("session_rev");
+  if (!link || !link->IsString() || !rev || !rev->IsNumber()) {
+    SendJsonError(client, 400, "Bad Request", "Missing URL or track revision");
+    return;
+  }
+  std::string url;
+  if (!link->str_val.empty()) {
+    const auto info = ClassifySongInput(link->str_val);
+    if (info.kind != UrlKind::kSpotifyResource) {
+      SendJsonError(client, 400, "Bad Request", "Expected a Spotify link");
+      return;
+    }
+    url = info.canonical_url;
+  }
+
+  bool linked = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (rev->num_val == static_cast<double>(session_rev_)) {
+      for (auto& entry : tracks_) {
+        if (entry.id == active_track_id_) {
+          entry.meta.spotify_url = url;
+          active_meta_.spotify_url = url;
+          linked = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!linked) {
+    SendJsonError(client, 409, "Conflict", "Select the track again.");
+    return;
+  }
+  SendHttpString(client, 200, "OK", "application/json", "{\"ok\":true}");
+}
+
+void WebServer::HandleTrackCaptions(SocketHandle client,
+                                    const HttpRequest& req) {
+  std::string error;
+  if (!CheckCsrfAndHost(req, &error)) {
+    SendJsonError(client, 403, "Forbidden", error);
+    return;
+  }
+  JsonValue doc;
+  if (!ParseJson(req.body, &doc, &error) || !doc.IsObject()) {
+    SendJsonError(client, 400, "Bad Request", "Invalid caption request");
+    return;
+  }
+  const auto* expected = doc.Find("session_rev");
+  const std::string language = SafeJsonString(&doc, "language");
+  const std::string stem = SafeJsonString(&doc, "stem");
+  if (!expected || !expected->IsNumber() || language.size() != 2 ||
+      language.find_first_not_of("abcdefghijklmnopqrstuvwxyz") !=
+          std::string::npos ||
+      (stem != "mix" && stem != "vocals")) {
+    SendJsonError(client, 400, "Bad Request", "Invalid caption parameters");
+    return;
+  }
+  if (!HasExistingFile(config_.caption_script) ||
+      !overtone::core::IsExecutableAvailable(config_.caption_python)) {
+    SendJsonError(client, 503, "Unavailable",
+                  "Set up local Whisper as described in the README.");
+    return;
+  }
+  if (captions_busy_.exchange(true)) {
+    SendJsonError(client, 409, "Conflict", "Already transcribing a track.");
+    return;
+  }
+  ScopedFlagReset reset{captions_busy_};
+  std::uint64_t rev = 0;
+  auto analyzer = GetActiveAnalyzer(&rev);
+  if (expected->num_val != static_cast<double>(rev)) {
+    SendJsonError(client, 409, "Conflict", "The track changed.");
+    return;
+  }
+  if (!analyzer || analyzer->mix().empty() ||
+      analyzer->duration_sec() > config_.max_audio_duration_sec) {
+    SendJsonError(client, 422, "Unprocessable Entity",
+                  "Choose a nonempty recording of up to ten minutes.");
+    return;
+  }
+  // Pin the selected track, then release all server locks before inference.
+  const auto& audio =
+      stem == "mix" ? analyzer->mix() : analyzer->stems().vocals;
+  if (audio.empty()) {
+    SendJsonError(client, 422, "Unprocessable Entity", "Try the full mix.");
+    return;
+  }
+  const auto wav = overtone::core::EncodeWavPcm16(audio);
+  overtone::core::ProcessOptions opts;
+  opts.stdin_data = wav.data();
+  opts.stdin_size = wav.size();
+  opts.timeout_ms = 300000;
+  opts.max_stdout_bytes = kMaxJsonBodyBytes;
+  const auto result = overtone::core::RunProcess(
+      config_.caption_python,
+      {"-I", config_.caption_script, config_.caption_model, language}, opts);
+  if (result.timed_out) {
+    SendJsonError(client, 504, "Timeout", "Try a shorter recording.");
+    return;
+  }
+  const auto& bytes = result.stdout_bytes;
+  const std::string json(bytes.begin(), bytes.end());
+  JsonValue draft;
+  if (!result.spawned || result.exit_code != 0 ||
+      result.stdout_limit_exceeded || !ParseJson(json, &draft, &error) ||
+      !draft.IsArray()) {
+    SendJsonError(client, 422, "Unprocessable Entity",
+                  result.exit_code == 2
+                      ? "Use English or install a multilingual Whisper model."
+                      : "Check the local Whisper installation and cached model "
+                        "in the README.");
+    return;
+  }
+  // Return a draft only. The normal lyrics route owns validation and saving.
+  SendHttpString(
+      client, 200, "OK", "application/json",
+      "{\"session_rev\":" + std::to_string(rev) + ",\"lines\":" + json + "}");
+}
+
+void WebServer::HandleWaveform(SocketHandle client) {
+  std::uint64_t rev = 0;
+  const auto analyzer = GetActiveAnalyzer(&rev);
+  const auto& mix = analyzer->mix();
+  const std::size_t frames = mix.num_frames();
+  const std::size_t count = std::min<std::size_t>(frames, 1200);
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << "{\"session_rev\":" << rev << ",\"peaks\":[";
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto first = i * frames / count * mix.channels;
+    const auto last = (i + 1) * frames / count * mix.channels;
+    float peak = 0;
+    for (auto j = first; j < last; ++j) {
+      peak = std::max(peak, std::abs(mix.samples[j]));
+    }
+    if (i) out << ',';
+    out << std::fixed << std::setprecision(4) << peak;
+  }
+  out << "]}";
+  SendHttpString(client, 200, "OK", "application/json", out.str());
+}
+
 void WebServer::HandleLyricsGet(SocketHandle client) {
   std::uint64_t rev = 0;
   std::vector<overtone::analysis::LyricLine> lines_copy;
@@ -1296,7 +1455,14 @@ void WebServer::HandleLyricsPost(SocketHandle client, const HttpRequest& req) {
   std::uint64_t rev = 0;
   std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer;
   {
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    const auto* expected = doc.Find("session_rev");
+    if (expected && (!expected->IsNumber() ||
+                     expected->num_val != static_cast<double>(session_rev_))) {
+      lock.unlock();
+      SendJsonError(client, 409, "Conflict", "The track changed. Reload it.");
+      return;
+    }
     lyrics_ = clean;
     for (auto& entry : tracks_) {
       if (entry.id == active_track_id_) {
@@ -1876,10 +2042,11 @@ std::string WebServer::BuildStatusJson(
       << overtone::analysis::EscapeJsonString(active_track_id)
       << "\",\"track_title\":\""
       << overtone::analysis::EscapeJsonString(analyzer.title())
-      << "\",\"artist\":\""
-      << overtone::analysis::EscapeJsonString(meta.artist)
+      << "\",\"artist\":\"" << overtone::analysis::EscapeJsonString(meta.artist)
       << "\",\"thumbnail_url\":\""
       << overtone::analysis::EscapeJsonString(meta.thumbnail_url)
+      << "\",\"spotify_url\":\""
+      << overtone::analysis::EscapeJsonString(meta.spotify_url)
       << "\",\"source_url\":\""
       << overtone::analysis::EscapeJsonString(meta.source_url)
       << "\",\"provider\":\""
@@ -1896,7 +2063,14 @@ std::string WebServer::BuildStatusJson(
       << overtone::analysis::EscapeJsonString(cfg.transcriber_backend)
       << "\",\"fallback_note\":\""
       << overtone::analysis::EscapeJsonString(analyzer.fallback_note())
-      << "\",\"ffmpeg_available\":" << (ffmpeg_ok ? "true" : "false")
+      << "\",\"caption_engine\":"
+      << (HasExistingFile(config_.caption_script) &&
+                  overtone::core::IsExecutableAvailable(config_.caption_python)
+              ? "true"
+              : "false")
+      << ",\"caption_english_only\":"
+      << (config_.caption_model.ends_with(".en") ? "true" : "false")
+      << ",\"ffmpeg_available\":" << (ffmpeg_ok ? "true" : "false")
       << ",\"ytdlp_allowed\":" << (config_.allow_ytdlp ? "true" : "false")
       << ",\"ytdlp_available\":" << (ytdlp_ok ? "true" : "false")
       << ",\"curl_available\":" << (curl_ok ? "true" : "false")
@@ -1907,8 +2081,7 @@ std::string WebServer::BuildStatusJson(
       << ",\"onnx_transcribe_available\":" << (onnx_tr_ok ? "true" : "false")
       << ",\"onnx_provider\":\""
       << overtone::analysis::EscapeJsonString(onnx_provider)
-      << "\",\"onnx_gpu_available\":"
-      << (onnx_gpu_available ? "true" : "false")
+      << "\",\"onnx_gpu_available\":" << (onnx_gpu_available ? "true" : "false")
       << ",\"gpu_device_name\":\""
       << overtone::analysis::EscapeJsonString(gpu_name)
       << "\",\"supported_providers\":[\"youtube\",\"spotify\",\"soundcloud\","
@@ -2742,37 +2915,11 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
     if (config_.enable_spotify_oembed) {
       oembed = FetchSpotifyOembed(config_.curl_path, info.canonical_url);
     }
-    std::string yt_search_url;
-    std::string search_terms = oembed.title;
-    if (!oembed.author_name.empty()) {
-      if (!search_terms.empty()) search_terms.push_back(' ');
-      search_terms += oembed.author_name;
-    }
-    if (!search_terms.empty()) {
-      yt_search_url = "https://www.youtube.com/results?search_query=" +
-                      PercentEncode(search_terms);
-    }
-    const std::string instructions =
-        "Open the official Spotify link in a browser tab, click Capture Tab "
-        "Audio in Overtone, enable Share tab audio, and press play for live "
-        "analysis.";
-    std::string message =
-        "Spotify streams are DRM-protected and cannot be downloaded directly. ";
-    if (!oembed.title.empty()) {
-      message += "Found \"" + oembed.title + "\"";
-      if (!oembed.author_name.empty()) {
-        message += " by " + oembed.author_name;
-      }
-      message += ". ";
-    }
-    message += instructions;
-
     std::ostringstream oss;
-    oss << "{\"ok\":false,\"code\":\"drm_protected\",\"provider\":\"spotify\","
+    oss << "{\"ok\":true,\"kind\":\"spotify_player\",\"provider\":\"spotify\","
         << "\"official_url\":\""
         << overtone::analysis::EscapeJsonString(info.canonical_url)
-        << "\",\"supports_live_tab_capture\":true,\"oembed_available\":"
-        << (oembed.ok ? "true" : "false");
+        << "\",\"oembed_available\":" << (oembed.ok ? "true" : "false");
     if (!oembed.title.empty()) {
       oss << ",\"title\":\""
           << overtone::analysis::EscapeJsonString(oembed.title) << "\"";
@@ -2787,16 +2934,10 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
       oss << ",\"thumbnail_url\":\""
           << overtone::analysis::EscapeJsonString(oembed.thumbnail_url) << "\"";
     }
-    if (!yt_search_url.empty()) {
-      oss << ",\"youtube_search_url\":\""
-          << overtone::analysis::EscapeJsonString(yt_search_url) << "\"";
-    }
-    oss << ",\"capture_instructions\":\""
-        << overtone::analysis::EscapeJsonString(instructions)
-        << "\",\"message\":\""
-        << overtone::analysis::EscapeJsonString(message) << "\"}";
-    SendHttpString(client, 422, "Unprocessable Entity",
-                   "application/json; charset=utf-8", oss.str());
+    oss << ",\"message\":\"Play in Spotify or choose your own audio file "
+           "for analysis and captions.\"}";
+    SendHttpString(client, 200, "OK", "application/json; charset=utf-8",
+                   oss.str());
     return;
   }
 
@@ -3041,13 +3182,16 @@ void WebServer::HandleClient(ClientEntry* entry) {
   struct ClientCleanup {
     ClientEntry* e;
     std::atomic<int>& active;
+    std::mutex& mutex;
     ~ClientCleanup() {
+      // Serialize the close with Stop's shutdown of outstanding clients.
+      std::lock_guard<std::mutex> lock(mutex);
       CloseSocket(e->sock);
       e->sock = kInvalidSocket;
       active.fetch_sub(1);
       e->done.store(true);
     }
-  } cleanup{entry, active_clients_};
+  } cleanup{entry, active_clients_, clients_mutex_};
 
   SetSocketSendTimeout(client, 5000);
   std::string raw;
@@ -3154,6 +3298,12 @@ void WebServer::HandleClient(ClientEntry* entry) {
   } else if (req.method == "GET" && req.path == "/api/progress") {
     const std::string json = BuildProgressJson();
     SendHttpString(client, 200, "OK", "application/json; charset=utf-8", json);
+  } else if (req.method == "GET" && req.path == "/api/waveform") {
+    HandleWaveform(client);
+  } else if (req.method == "POST" && req.path == "/api/tracks/spotify") {
+    HandleSpotifyReference(client, req);
+  } else if (req.method == "POST" && req.path == "/api/captions") {
+    HandleTrackCaptions(client, req);
   } else if (req.method == "GET" && req.path == "/api/lyrics") {
     HandleLyricsGet(client);
   } else if (req.method == "POST" && req.path == "/api/lyrics") {

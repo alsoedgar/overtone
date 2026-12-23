@@ -48,6 +48,9 @@ struct WebServerConfig {
   std::uint64_t max_upload_bytes = 64ULL * 1024ULL * 1024ULL;
   double max_audio_duration_sec = 600.0;
   std::string web_dist_dir;
+  std::string caption_python;
+  std::string caption_script;
+  std::string caption_model = "tiny.en";
 };
 
 struct ByteRange {
@@ -61,6 +64,7 @@ struct TrackMeta {
   std::string artist;
   std::string thumbnail_url;
   std::string source_url;
+  std::string spotify_url;
   std::string provider;
 };
 
@@ -115,6 +119,9 @@ class WebServer {
   void UpdateProgress(int percent, const std::string& stage);
   void EndProgress();
   std::string BuildProgressJson();
+  void HandleTrackCaptions(SocketHandle client, const HttpRequest& req);
+  void HandleSpotifyReference(SocketHandle client, const HttpRequest& req);
+  void HandleWaveform(SocketHandle client);
   void HandleLyricsGet(SocketHandle client);
   void HandleLyricsPost(SocketHandle client, const HttpRequest& req);
   void HandleTracksGet(SocketHandle client);
@@ -184,6 +191,7 @@ class WebServer {
   std::atomic<int> active_clients_{0};
   std::atomic<int> active_sse_{0};
   std::atomic<bool> import_busy_{false};
+  std::atomic<bool> captions_busy_{false};
   std::thread playback_thread_;
   std::thread accept_thread_;
   std::thread gpu_probe_thread_;

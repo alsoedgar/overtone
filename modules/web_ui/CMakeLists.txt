@@ -27,11 +27,6 @@ endif()
 if(OVERTONE_BUILD_TESTS)
     add_executable(test_web_ui tests/test_web_ui.cpp)
     target_link_libraries(test_web_ui PRIVATE ovt_web_ui)
-    if(OVERTONE_ONNXRUNTIME_DLL)
-        add_custom_command(TARGET test_web_ui POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${OVERTONE_ONNXRUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:test_web_ui>")
-    endif()
+    overtone_copy_onnx_dlls(test_web_ui)
     add_test(NAME web_ui_unit_tests COMMAND test_web_ui)
 endif()

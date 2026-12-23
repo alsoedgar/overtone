@@ -20,11 +20,6 @@ endif()
 if(OVERTONE_BUILD_TESTS)
     add_executable(test_separation tests/test_separation.cpp)
     target_link_libraries(test_separation PRIVATE ovt_separation)
-    if(OVERTONE_ONNXRUNTIME_DLL)
-        add_custom_command(TARGET test_separation POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${OVERTONE_ONNXRUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:test_separation>")
-    endif()
+    overtone_copy_onnx_dlls(test_separation)
     add_test(NAME separation_unit_tests COMMAND test_separation)
 endif()

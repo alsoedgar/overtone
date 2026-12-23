@@ -335,6 +335,136 @@ def ensure_captions(with_captions: bool, offline: bool) -> None:
     ])
 
 
+def ensure_onnx(with_onnx: bool, offline: bool, skip_build: bool = False) -> bool:
+    if not with_onnx:
+        return False
+    if offline:
+        warn("--with-onnx skipped in --offline mode.")
+        return False
+
+    if is_windows():
+        setup_ps1 = REPO_ROOT / "scripts" / "setup-onnx.ps1"
+        if not setup_ps1.is_file():
+            warn("scripts/setup-onnx.ps1 not found; skipping ONNX setup.")
+            return False
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        if not shell:
+            warn("PowerShell not found; skipping ONNX setup.")
+            return False
+        cmd = [shell, "-ExecutionPolicy", "Bypass", "-File", str(setup_ps1)]
+        if skip_build:
+            cmd.append("-SkipBuild")
+        log("Running scripts/setup-onnx.ps1...")
+        res = subprocess.run(cmd)
+        if res.returncode != 0:
+            warn("ONNX Runtime setup script failed.")
+        return False
+
+    ort_version = "1.24.4"
+    ort_root = TOOLS_DIR / "onnxruntime"
+    ort_inc = ort_root / "include" / "onnxruntime_cxx_api.h"
+    ort_lib_dir = ort_root / "lib"
+    has_ort_lib = ort_lib_dir.is_dir() and any(
+        p.name.startswith("libonnxruntime.")
+        for p in ort_lib_dir.iterdir()
+        if p.is_file()
+    )
+    installed_sdk = False
+
+    if not (ort_inc.is_file() and has_ort_lib):
+        machine = platform.machine().lower()
+        if sys.platform.startswith("linux"):
+            if machine in ("x86_64", "amd64"):
+                slug = f"onnxruntime-linux-x64-{ort_version}"
+            elif machine in ("aarch64", "arm64"):
+                slug = f"onnxruntime-linux-aarch64-{ort_version}"
+            else:
+                warn(f"Unsupported Linux architecture for ONNX Runtime download: {machine}")
+                return False
+        elif is_macos():
+            if machine in ("arm64", "aarch64"):
+                slug = f"onnxruntime-osx-arm64-{ort_version}"
+            else:
+                warn(
+                    f"Prebuilt ONNX Runtime {ort_version} archive is unavailable for "
+                    f"macOS architecture '{machine}'."
+                )
+                return False
+        else:
+            warn(f"Unsupported platform for automatic ONNX Runtime download: {sys.platform}")
+            return False
+
+        url = (
+            f"https://github.com/microsoft/onnxruntime/releases/download/"
+            f"v{ort_version}/{slug}.tgz"
+        )
+        log(f"Downloading ONNX Runtime {ort_version} ({slug}) into tools/onnxruntime/...")
+        with tempfile.TemporaryDirectory(prefix="overtone_ort_") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            archive = tmp_dir / f"{slug}.tgz"
+            try:
+                download_file(url, archive, timeout=300)
+                ort_root_resolved = ort_root.resolve()
+                with tarfile.open(archive, mode="r:gz") as tf:
+                    top_prefix = f"{slug}/"
+                    for member in tf.getmembers():
+                        if not member.name.startswith(top_prefix):
+                            continue
+                        rel = Path(member.name[len(top_prefix):])
+                        if (
+                            not rel.parts
+                            or rel.is_absolute()
+                            or ".." in rel.parts
+                            or rel.parts[0] not in ("include", "lib")
+                        ):
+                            continue
+                        target = ort_root / rel
+                        if not target.resolve().is_relative_to(ort_root_resolved):
+                            continue
+                        if member.isdir():
+                            target.mkdir(parents=True, exist_ok=True)
+                        elif member.issym():
+                            if member.linkname.startswith("/") or ".." in Path(member.linkname).parts:
+                                continue
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            if target.exists() or target.is_symlink():
+                                target.unlink()
+                            os.symlink(member.linkname, target)
+                        elif member.isfile():
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            src = tf.extractfile(member)
+                            if src is None:
+                                continue
+                            with src, target.open("wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                log("Installed ONNX Runtime SDK into tools/onnxruntime/")
+                installed_sdk = True
+            except (urllib.error.URLError, tarfile.TarError, OSError) as exc:
+                warn(f"Could not download ONNX Runtime ({exc}).")
+                return False
+    else:
+        log("ONNX Runtime SDK already present at tools/onnxruntime/")
+
+    fetch_script = REPO_ROOT / "ml" / "training" / "fetch_pretrained_onnx.py"
+    if not fetch_script.is_file():
+        warn("ml/training/fetch_pretrained_onnx.py not found; skipping pretrained models.")
+        return installed_sdk
+
+    py = venv_python() if venv_python().is_file() else Path(sys.executable)
+    models_dir = REPO_ROOT / "models" / "onnx"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    for model_name in ("htdemucs_6s_fp16", "basic_pitch"):
+        log(f"Fetching pretrained model '{model_name}'...")
+        res = subprocess.run([
+            str(py), str(fetch_script),
+            "--model", model_name,
+            "--out-dir", str(models_dir),
+        ])
+        if res.returncode != 0:
+            warn(f"Failed to fetch pretrained model '{model_name}'.")
+    return installed_sdk
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Bootstrap portable tools and launch Overtone Studio UI."
@@ -344,6 +474,11 @@ def main() -> int:
     parser.add_argument("--skip-tools", action="store_true", help="Skip downloading yt-dlp/ffmpeg")
     parser.add_argument("--offline", action="store_true", help="Do not perform network downloads")
     parser.add_argument("--with-captions", action="store_true", help="Install faster-whisper in .venv")
+    parser.add_argument(
+        "--with-onnx",
+        action="store_true",
+        help="Download ONNX Runtime SDK into tools/onnxruntime/ and pretrained 6-stem/Basic Pitch models",
+    )
     parser.add_argument("--build-from-source", action="store_true", help="Force CMake rebuild")
     args, extra = parser.parse_known_args()
     if extra and extra[0] == "--":
@@ -351,7 +486,11 @@ def main() -> int:
 
     os.chdir(REPO_ROOT)
 
-    exe = build_from_source() if args.build_from_source else find_newest_overtone()
+    need_rebuild = args.build_from_source or ensure_onnx(
+        args.with_onnx, args.offline, skip_build=args.build_from_source
+    )
+
+    exe = build_from_source() if need_rebuild else find_newest_overtone()
     if exe is None and not args.offline:
         exe = build_from_source()
     if exe is None:

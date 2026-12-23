@@ -49,6 +49,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -453,7 +454,8 @@ void PrintUsage() {
       << "  overtone index <db_path> <audio_path> <title>\n"
       << "  overtone recognize <db_path> <query_audio>\n"
       << "  overtone separate <input_audio> <out_dir> "
-         "[--backend hpss|unet|onnx] [--model path]\n"
+         "[--backend hpss|unet|onnx] [--model path] "
+         "[--mix-out path] [--stem-gain name=F]\n"
       << "  overtone transcribe <input_audio> <out_midi> "
          "[--backend yin|poly|cnn|onnx] [--model path]\n"
       << "  overtone score <input_audio> <out_musicxml> "
@@ -539,6 +541,95 @@ int CmdRecognize(int argc, char** argv, const std::string& studio_root) {
   return 0;
 }
 
+std::map<std::string, float> ParseStemGains(int argc, char** argv) {
+  std::map<std::string, float> gains = {
+      {"vocals", 1.0f}, {"bass", 1.0f},   {"drums", 1.0f},
+      {"other", 1.0f},  {"guitar", 1.0f}, {"piano", 1.0f},
+  };
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) != "--stem-gain") continue;
+    if (i + 1 >= argc) {
+      throw std::invalid_argument("--stem-gain requires a name=factor value");
+    }
+    const std::string spec = argv[++i];
+    const std::size_t eq = spec.find('=');
+    if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+      throw std::invalid_argument("Invalid --stem-gain \"" + spec +
+                                  "\" (expected name=factor, e.g. vocals=0)");
+    }
+    const std::string name = spec.substr(0, eq);
+    if (gains.find(name) == gains.end()) {
+      throw std::invalid_argument(
+          "Unknown stem in --stem-gain: " + name +
+          " (expected vocals, bass, drums, other, guitar, or piano)");
+    }
+    const double val =
+        ParseStrictDouble(spec.substr(eq + 1), "--stem-gain", 0.0, 4.0);
+    gains[name] = static_cast<float>(val);
+  }
+  return gains;
+}
+
+AudioBuffer MixSeparatedStems(const StemSet& stems,
+                              const std::map<std::string, float>& gains,
+                              int fallback_sr, int fallback_ch,
+                              bool* out_scaled) {
+  struct StemRef {
+    const char* name;
+    const AudioBuffer* buf;
+  };
+  const StemRef refs[] = {
+      {"vocals", &stems.vocals}, {"bass", &stems.bass},
+      {"drums", &stems.drums},   {"other", &stems.other},
+      {"guitar", &stems.guitar}, {"piano", &stems.piano},
+  };
+  int sr = fallback_sr > 0 ? fallback_sr : 44100;
+  int ch = fallback_ch > 0 ? fallback_ch : 1;
+  std::size_t max_frames = 0;
+  for (const auto& r : refs) {
+    if (r.buf->empty()) continue;
+    sr = r.buf->sample_rate;
+    ch = std::max(ch, r.buf->channels);
+    max_frames = std::max(max_frames, r.buf->num_frames());
+  }
+  AudioBuffer out;
+  out.sample_rate = sr;
+  out.channels = ch;
+  out.samples.assign(max_frames * static_cast<std::size_t>(ch), 0.0f);
+  for (const auto& r : refs) {
+    if (r.buf->empty()) continue;
+    const float gain = gains.at(r.name);
+    if (gain == 0.0f) continue;
+    const std::size_t frames = std::min(max_frames, r.buf->num_frames());
+    const int src_ch = std::max(1, r.buf->channels);
+    for (std::size_t f = 0; f < frames; ++f) {
+      for (int c = 0; c < ch; ++c) {
+        const int sc = (src_ch == 1) ? 0 : (c % src_ch);
+        const std::size_t dst_idx =
+            f * static_cast<std::size_t>(ch) + static_cast<std::size_t>(c);
+        const std::size_t src_idx =
+            f * static_cast<std::size_t>(src_ch) + static_cast<std::size_t>(sc);
+        out.samples[dst_idx] += gain * r.buf->samples[src_idx];
+      }
+    }
+  }
+  float peak = 0.0f;
+  for (float s : out.samples) {
+    if (!std::isfinite(s)) continue;
+    const float a = std::abs(s);
+    if (a > peak) peak = a;
+  }
+  *out_scaled = false;
+  if (peak > 1.0f) {
+    const float scale = 0.99f / peak;
+    for (float& s : out.samples) {
+      s = std::isfinite(s) ? (s * scale) : 0.0f;
+    }
+    *out_scaled = true;
+  }
+  return out;
+}
+
 int CmdSeparate(int argc, char** argv, const std::string& studio_root) {
   if (argc < 4) {
     PrintUsage();
@@ -546,6 +637,12 @@ int CmdSeparate(int argc, char** argv, const std::string& studio_root) {
   }
   const std::string backend = GetFlagValue(argc, argv, "--backend", "hpss");
   const std::string model = GetFlagValue(argc, argv, "--model");
+  const std::string mix_out = GetFlagValue(argc, argv, "--mix-out");
+  const bool has_stem_gain = HasFlag(argc, argv, "--stem-gain");
+  if (has_stem_gain && mix_out.empty()) {
+    throw std::invalid_argument("--stem-gain requires --mix-out <path>");
+  }
+  const auto gains = ParseStemGains(argc, argv);
   const AudioBuffer mix =
       ReadAudio(argv[2], MakeDecodeOptions(argc, argv, studio_root));
   const auto sep = MakeSeparator(backend, model);
@@ -553,6 +650,21 @@ int CmdSeparate(int argc, char** argv, const std::string& studio_root) {
   SaveStems(stems, argv[3]);
   std::cout << "Separated stems with " << sep->Name() << " into " << argv[3]
             << "\n";
+  if (!mix_out.empty()) {
+    bool scaled = false;
+    const AudioBuffer remixed =
+        MixSeparatedStems(stems, gains, mix.sample_rate, mix.channels, &scaled);
+    const fs::path mix_path(mix_out);
+    if (mix_path.has_parent_path() && !mix_path.parent_path().empty()) {
+      fs::create_directories(mix_path.parent_path());
+    }
+    WriteWavPcm16(mix_out, remixed);
+    if (scaled) {
+      std::cerr << "Warning: stem mix peak exceeded 1.0; applied soft peak "
+                   "scaling to avoid clipping.\n";
+    }
+    std::cout << "Wrote remixed WAV to " << mix_out << "\n";
+  }
   if (auto* onnx = dynamic_cast<OnnxDemucsSeparator*>(sep.get())) {
     std::cout << "ONNX session provider: " << onnx->ActiveProvider() << "\n";
   }
@@ -669,75 +781,129 @@ int CmdPipeline(int argc, char** argv, const std::string& studio_root) {
       !stems.piano.empty() && stems.piano.Rms() >= kMinStemRmsRatio * mix_rms;
 
   std::vector<NoteEvent> harmony_notes;
-  if (other_usable) {
-    harmony_notes = transcriber->Transcribe(stems.other, instrument);
-  }
   std::vector<NoteEvent> guitar_notes;
-  if (guitar_usable) {
-    guitar_notes = transcriber->Transcribe(stems.guitar, "guitar");
-  }
   std::vector<NoteEvent> piano_notes;
-  if (piano_usable) {
-    piano_notes = transcriber->Transcribe(stems.piano, "piano");
-  }
-  const auto vocal_notes = transcriber->Transcribe(stems.vocals, "vocals");
-  const auto bass_notes =
-      YinTranscriber(overtone::transcription::MakeBassYinConfig())
-          .Transcribe(stems.bass, "bass");
+  std::vector<NoteEvent> vocal_notes;
+  std::vector<NoteEvent> bass_notes;
+  bool ran_other = false;
+  bool ran_vocals = false;
+  bool ran_bass = false;
+
+  const bool restrict_instrument =
+      HasFlag(argc, argv, "--instrument") &&
+      instrument != "full" && instrument != "all";
 
   std::string target_source = "other";
   std::vector<NoteEvent> target_notes;
-  if (instrument == "bass" && !bass_notes.empty()) {
-    target_notes = bass_notes;
-    target_source = "bass";
-  } else if (instrument == "piano" && !piano_notes.empty()) {
-    target_notes = piano_notes;
-    target_source = "piano";
-  } else if ((instrument == "guitar" || instrument == "dropd" ||
-              instrument == "ukulele") &&
-             !guitar_notes.empty()) {
-    target_notes = guitar_notes;
-    target_source = "guitar";
-  } else if (instrument == "vocals" && !vocal_notes.empty()) {
-    target_notes = vocal_notes;
-    target_source = "vocals";
-  } else if (instrument == "full" || instrument == "all") {
-    target_notes.insert(target_notes.end(), guitar_notes.begin(),
-                        guitar_notes.end());
-    target_notes.insert(target_notes.end(), piano_notes.begin(),
-                        piano_notes.end());
-    target_notes.insert(target_notes.end(), harmony_notes.begin(),
-                        harmony_notes.end());
-    target_notes.insert(target_notes.end(), vocal_notes.begin(),
-                        vocal_notes.end());
-    target_notes.insert(target_notes.end(), bass_notes.begin(),
-                        bass_notes.end());
-    target_source = "full";
+  if (!restrict_instrument) {
+    if (other_usable) {
+      harmony_notes = transcriber->Transcribe(stems.other, instrument);
+      ran_other = true;
+    }
+    if (guitar_usable) {
+      guitar_notes = transcriber->Transcribe(stems.guitar, "guitar");
+    }
+    if (piano_usable) {
+      piano_notes = transcriber->Transcribe(stems.piano, "piano");
+    }
+    vocal_notes = transcriber->Transcribe(stems.vocals, "vocals");
+    ran_vocals = true;
+    bass_notes = YinTranscriber(overtone::transcription::MakeBassYinConfig())
+                     .Transcribe(stems.bass, "bass");
+    ran_bass = true;
+
+    if (instrument == "full" || instrument == "all") {
+      target_notes.insert(target_notes.end(), guitar_notes.begin(),
+                          guitar_notes.end());
+      target_notes.insert(target_notes.end(), piano_notes.begin(),
+                          piano_notes.end());
+      target_notes.insert(target_notes.end(), harmony_notes.begin(),
+                          harmony_notes.end());
+      target_notes.insert(target_notes.end(), vocal_notes.begin(),
+                          vocal_notes.end());
+      target_notes.insert(target_notes.end(), bass_notes.begin(),
+                          bass_notes.end());
+      target_source = "full";
+    } else if (!guitar_notes.empty()) {
+      target_notes = guitar_notes;
+      target_source = "guitar";
+    }
+  } else {
+    // Lazily transcribe only the requested instrument stem, then fall back.
+    if (instrument == "bass") {
+      bass_notes = YinTranscriber(overtone::transcription::MakeBassYinConfig())
+                       .Transcribe(stems.bass, "bass");
+      ran_bass = true;
+      if (!bass_notes.empty()) {
+        target_notes = bass_notes;
+        target_source = "bass";
+      }
+    } else if (instrument == "piano" && piano_usable) {
+      piano_notes = transcriber->Transcribe(stems.piano, "piano");
+      if (!piano_notes.empty()) {
+        target_notes = piano_notes;
+        target_source = "piano";
+      }
+    } else if ((instrument == "guitar" || instrument == "dropd" ||
+                instrument == "ukulele") &&
+               guitar_usable) {
+      guitar_notes = transcriber->Transcribe(stems.guitar, "guitar");
+      if (!guitar_notes.empty()) {
+        target_notes = guitar_notes;
+        target_source = "guitar";
+      }
+    } else if (instrument == "vocals") {
+      vocal_notes = transcriber->Transcribe(stems.vocals, "vocals");
+      ran_vocals = true;
+      if (!vocal_notes.empty()) {
+        target_notes = vocal_notes;
+        target_source = "vocals";
+      }
+    }
   }
-  if (target_notes.empty() && other_usable && !harmony_notes.empty()) {
-    target_notes = harmony_notes;
-    target_source = "other";
-  } else if (target_notes.empty() && !vocal_notes.empty()) {
-    target_notes = vocal_notes;
-    target_source = "vocals (fallback)";
-  } else if (target_notes.empty()) {
-    target_notes = transcriber->Transcribe(mix, instrument);
-    target_source = "mix (fallback)";
+  if (target_notes.empty() && other_usable) {
+    if (!ran_other) {
+      harmony_notes = transcriber->Transcribe(stems.other, instrument);
+      ran_other = true;
+    }
+    if (!harmony_notes.empty()) {
+      target_notes = harmony_notes;
+      target_source = "other";
+    }
+  }
+  if (target_notes.empty()) {
+    if (!ran_vocals) {
+      vocal_notes = transcriber->Transcribe(stems.vocals, "vocals");
+      ran_vocals = true;
+    }
+    if (!vocal_notes.empty()) {
+      target_notes = vocal_notes;
+      target_source = "vocals (fallback)";
+    } else {
+      target_notes = transcriber->Transcribe(mix, instrument);
+      target_source = "mix (fallback)";
+    }
   }
 
   const auto key = EstimateKey(target_notes);
 
   MidiWriteOptions midi_opts;
   midi_opts.bpm = grid.bpm;
-  WriteMidiFile((out_dir / "other.mid").string(), harmony_notes, midi_opts);
+  if (!restrict_instrument || ran_other) {
+    WriteMidiFile((out_dir / "other.mid").string(), harmony_notes, midi_opts);
+  }
   if (!guitar_notes.empty()) {
     WriteMidiFile((out_dir / "guitar.mid").string(), guitar_notes, midi_opts);
   }
   if (!piano_notes.empty()) {
     WriteMidiFile((out_dir / "piano.mid").string(), piano_notes, midi_opts);
   }
-  WriteMidiFile((out_dir / "vocals.mid").string(), vocal_notes, midi_opts);
-  WriteMidiFile((out_dir / "bass.mid").string(), bass_notes, midi_opts);
+  if (!restrict_instrument || ran_vocals) {
+    WriteMidiFile((out_dir / "vocals.mid").string(), vocal_notes, midi_opts);
+  }
+  if (!restrict_instrument || ran_bass) {
+    WriteMidiFile((out_dir / "bass.mid").string(), bass_notes, midi_opts);
+  }
 
   const Tuning tuning = ResolveTuning(instrument);
   const auto score = QuantizeNotes(target_notes, grid, key);
@@ -832,6 +998,8 @@ int CmdLive(int argc, char** argv, const fs::path& exe_dir,
       OVT_DEFAULT_CNN_MODEL, false, exe_dir, studio_root);
   cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
   cfg.window_sec = window_sec;
+  // The browser Studio UI renders VexFlow notation rather than ASCII tabs.
+  cfg.tab_width_chars = 0;
 
   if (cfg.separator_backend == "onnx") {
     ValidateOnnxSeparator(cfg.separator_model_path);
@@ -845,7 +1013,7 @@ int CmdLive(int argc, char** argv, const fs::path& exe_dir,
       json_out_path == "-" ? false : ShouldEnableAnsi(force_plain, no_color);
   cfg.tab_use_ansi = use_ansi;
   const auto term_sz = QueryTerminalSize();
-  cfg.tab_width_chars = std::clamp(term_sz.cols - 2, 48, 120);
+  cfg.tab_width_chars = no_tab ? 0 : std::clamp(term_sz.cols - 2, 48, 120);
 
   if (is_live_capture) {
 #ifndef OVT_USE_MINIAUDIO
@@ -1130,6 +1298,8 @@ int CmdServe(int argc, char** argv, const fs::path& exe_dir,
                        OVT_DEFAULT_CNN_MODEL, false, exe_dir, studio_root);
   cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
   cfg.window_sec = window_sec;
+  // The browser Studio UI renders VexFlow notation rather than ASCII tabs.
+  cfg.tab_width_chars = 0;
 
   if (cfg.separator_backend == "onnx") {
     ValidateOnnxSeparator(cfg.separator_model_path);

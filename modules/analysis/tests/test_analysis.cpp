@@ -374,4 +374,76 @@ OVT_TEST(FourStemPresenceOmitsGuitarAndPianoAndJsonContract) {
   OVT_EXPECT_TRUE(bend_in_tab != std::string::npos);
 }
 
+OVT_TEST(LiveAnalyzerLogBandParityMonoSkipTabAndWindowSearch) {
+  constexpr int kSampleRate = 16000;
+  auto mono = overtone::core::SynthNotes(
+      {{0.0, 0.9, 60, 0.45f, 3},
+       {0.0, 0.9, 64, 0.45f, 3},
+       {1.0, 1.9, 67, 0.45f, 3}},
+      kSampleRate, 2.0);
+  overtone::core::AudioBuffer drums;
+  drums.sample_rate = kSampleRate;
+  drums.channels = 1;
+  drums.samples.assign(mono.samples.size(), 0.0f);
+  for (int b = 0; b < 4; ++b) {
+    overtone::core::AddDrumHit(drums, 0.5 * b, "kick", 0.5f);
+  }
+  for (std::size_t i = 0; i < mono.samples.size(); ++i) {
+    mono.samples[i] += drums.samples[i];
+  }
+  mono.Normalize(0.9f);
+
+  overtone::analysis::LiveAnalyzerConfig cfg;
+  cfg.separator_backend = "hpss";
+  cfg.transcriber_backend = "poly";
+  cfg.tab_width_chars = 0;  // Skip scrolling ASCII tab rendering.
+  overtone::analysis::LiveAnalyzer analyzer(mono, cfg);
+
+  OVT_EXPECT_TRUE(analyzer.beat_grid().bpm > 0.0);
+  OVT_EXPECT_TRUE(std::isfinite(analyzer.beat_grid().bpm));
+
+  const auto snap0 = analyzer.AnalyzeFrame(0.4, 0);
+  const auto snap1 = analyzer.AnalyzeFrame(1.2, 1);
+  OVT_EXPECT_TRUE(snap0.notation.scrolling_ascii_tab.empty());
+  OVT_EXPECT_TRUE(snap1.notation.scrolling_ascii_tab.empty());
+  OVT_EXPECT_EQ(snap0.spectrum.freq_hz.size(),
+                static_cast<std::size_t>(cfg.display_bands));
+  OVT_EXPECT_EQ(snap0.spectrum.fft_db.size(), snap0.spectrum.freq_hz.size());
+
+  // Verify precomputed log-band center frequencies match exact formula.
+  const double nyquist = 0.5 * static_cast<double>(snap0.spectrum.sample_rate);
+  const double f_lo =
+      std::max(20.0, static_cast<double>(snap0.spectrum.min_hz));
+  const double f_hi = std::max(
+      f_lo + 1.0,
+      std::min(nyquist, static_cast<double>(snap0.spectrum.max_hz)));
+  const double log_ratio = std::log(f_hi / f_lo);
+  for (int i = 0; i < cfg.display_bands; ++i) {
+    const double t0 =
+        static_cast<double>(i) / static_cast<double>(cfg.display_bands);
+    const double t1 =
+        static_cast<double>(i + 1) / static_cast<double>(cfg.display_bands);
+    const float expected_center = static_cast<float>(
+        std::sqrt((f_lo * std::exp(t0 * log_ratio)) *
+                  (f_lo * std::exp(t1 * log_ratio))));
+    OVT_EXPECT_NEAR(snap0.spectrum.freq_hz[static_cast<std::size_t>(i)],
+                    expected_center, 1e-4f);
+    OVT_EXPECT_NEAR(snap1.spectrum.freq_hz[static_cast<std::size_t>(i)],
+                    expected_center, 1e-4f);
+  }
+
+  // Verify binary-searched window retains a long sustained note.
+  const std::vector<overtone::core::NoteEvent> sustained = {
+      {0.0, 2.0, 60, 0.8f, 0.9f, "guitar", {}},
+      {1.8, 2.0, 67, 0.8f, 0.9f, "guitar", {}},
+  };
+  analyzer.ApplyEditedNotes(sustained, nullptr, true);
+  const auto snap_mid = analyzer.AnalyzeFrame(1.4, 2);
+  bool found_sustained = false;
+  for (const auto& n : snap_mid.active_notes) {
+    if (n.midi_pitch == 60 && n.is_active_now) found_sustained = true;
+  }
+  OVT_EXPECT_TRUE(found_sustained);
+}
+
 OVT_MAIN()

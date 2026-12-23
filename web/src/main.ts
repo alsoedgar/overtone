@@ -7,6 +7,7 @@ import { lookupSyncedLyrics } from './syncedLyrics';
 import { setupKaraoke } from './karaoke';
 import { setupLearn } from './learn';
 import { setupSpotifyLibrary } from './spotifyLibrary';
+import { StemMixer } from './stemMixer';
 import { pairedAudio } from './pairedAudio';
 import { greet, setupHome } from './home';
 import { renderScoreView as renderCompactScore } from './compactScore';
@@ -132,6 +133,11 @@ const state = {
   oscHasData: false,
   activeChordIdx: -1,
   chordButtons: [] as HTMLButtonElement[],
+  hpnReady: false,
+  hpnLast: '',
+  studioMixer: null as StemMixer | null,
+  studioMixerRev: -1,
+  studioMixerFailedRev: -1,
   rafId: 0,
   synthTimers: [] as number[],
   editedPlaying: false,
@@ -2255,10 +2261,29 @@ function applySnapshot(s: AnalysisSnapshot): void {
     document.querySelectorAll('.hpn-legend span').forEach((label, i) => {
       label.setAttribute('title', ratios[i] + '%');
     });
-    el('hpnH').style.width = `${hp}%`;
-    el('hpnP').style.width = `${pp}%`;
-    el('hpnN').style.width = `${np}%`;
     el('hpnText').textContent = `H ${hp}% · P ${pp}% · N ${np}%`;
+    const hpnKey = `${hp}:${pp}:${np}`;
+    if (!state.hpnReady) {
+      state.hpnReady = true;
+      const track = el('hpnH').parentElement;
+      if (track) track.style.position = 'relative';
+      for (const id of ['hpnH', 'hpnP', 'hpnN']) {
+        const seg = el(id);
+        seg.style.position = 'absolute';
+        seg.style.left = '0';
+        seg.style.top = '0';
+        seg.style.bottom = '0';
+        seg.style.width = '100%';
+        seg.style.transformOrigin = 'left center';
+        seg.style.willChange = 'transform';
+      }
+    }
+    if (hpnKey !== state.hpnLast) {
+      state.hpnLast = hpnKey;
+      el('hpnH').style.transform = `translateX(0%) scaleX(${(hp / 100).toFixed(4)})`;
+      el('hpnP').style.transform = `translateX(${hp}%) scaleX(${(pp / 100).toFixed(4)})`;
+      el('hpnN').style.transform = `translateX(${hp + pp}%) scaleX(${(np / 100).toFixed(4)})`;
+    }
     el('flatBadge').textContent = (d.spectral_flatness || 0).toFixed(2);
     const now = performance.now();
     for (const st of d.stems || []) {
@@ -2819,8 +2844,51 @@ function seekTo(sec: number): void {
     el('scrubFill').style.transform = `scaleX(${frac.toFixed(4)})`;
   }
   resyncSynthIfPlaying(clamped);
+  if (state.stem !== 'mix' && state.studioMixer) state.studioMixer.sync();
   updatePlayhead(clamped);
   void fetchSnapshot(clamped);
+  if (!audioEl.paused && !audioEl.ended) startTransport();
+}
+
+function closeStudioMixer(): void {
+  if (!state.studioMixer) return;
+  state.studioMixer.close();
+  state.studioMixer = null;
+  state.studioMixerRev = -1;
+  audioEl.muted = false;
+}
+
+function getOrCreateStudioMixer(): StemMixer | null {
+  if (state.studioMixerFailedRev === state.sessionRev) return null;
+  if (state.studioMixer && state.studioMixerRev === state.sessionRev) {
+    return state.studioMixer;
+  }
+  closeStudioMixer();
+  try {
+    const ctx = new AudioContext();
+    const rev = state.sessionRev;
+    const mixer = new StemMixer(
+      ctx,
+      audioEl,
+      rev,
+      () => {},
+      () => {
+        if (state.studioMixer !== mixer) return;
+        const failedStem = state.stem;
+        state.studioMixerFailedRev = rev;
+        closeStudioMixer();
+        if (failedStem !== 'mix' && state.sessionRev === rev) {
+          switchStem(failedStem);
+        }
+      },
+    );
+    state.studioMixer = mixer;
+    state.studioMixerRev = rev;
+    return mixer;
+  } catch {
+    state.studioMixerFailedRev = state.sessionRev;
+    return null;
+  }
 }
 
 function switchStem(stem: string): void {
@@ -2841,6 +2909,40 @@ function switchStem(stem: string): void {
   for (const name of ALL_STEM_NAMES) {
     document.getElementById(`stBtn-${name}`)?.classList.toggle('is-active', name === stem);
   }
+  const mixUrl = `/api/audio?stem=mix&g=${state.sessionRev}`;
+  const currentSrc = audioEl.getAttribute('src') || '';
+  if (stem === 'mix') {
+    state.studioMixer?.stop();
+    audioEl.muted = false;
+    if (currentSrc === mixUrl && audioEl.readyState >= 1) {
+      audioEl.playbackRate = parseFloat(el<HTMLSelectElement>('selSpeed').value) || 1;
+      if (wasPlaying && audioEl.paused) {
+        void audioEl.play().catch(err => {
+          if (err.name !== 'AbortError') setNotice('Could not play Full mix.', 'warn');
+        });
+      }
+      if (wasPlaying) startTransport();
+      return;
+    }
+  } else if (state.view !== 'karaoke' && currentSrc === mixUrl) {
+    const mixer = getOrCreateStudioMixer();
+    if (mixer) {
+      for (const name of state.availableStems) {
+        if (name !== 'mix') mixer.setVolume(name, name === stem ? 1 : 0);
+      }
+      audioEl.muted = true;
+      audioEl.playbackRate = parseFloat(el<HTMLSelectElement>('selSpeed').value) || 1;
+      if (wasPlaying && audioEl.paused) {
+        void audioEl.play().catch(err => {
+          if (err.name !== 'AbortError') setNotice('Could not play that part. Try Full mix.', 'warn');
+        });
+      }
+      mixer.sync();
+      if (wasPlaying) startTransport();
+      return;
+    }
+  }
+  closeStudioMixer();
   audioEl.src = `/api/audio?stem=${encodeURIComponent(stem)}&g=${state.sessionRev}`;
   audioEl.load();
   // Before metadata arrives currentTime sets the default start position.
@@ -2999,6 +3101,7 @@ async function applyStatus(st: ServerStatus): Promise<void> {
     st.channels === 1 ? 'Mono' : 'Stereo', formatTime(st.duration_sec)].join('  ·  ');
   if (changed) {
     // Purge all prior track/demo playback, visuals, loops, and live logs.
+    closeStudioMixer();
     synthEngine.stop();
     stopRollPlay();
     stopEdited();
@@ -4165,24 +4268,31 @@ function playEdited(): void {
   startEditedFrom(getCurrentPlaybackSec());
 }
 
+function stopTransport(): void {
+  if (state.rafId) {
+    cancelAnimationFrame(state.rafId);
+    state.rafId = 0;
+  }
+}
+
 function startTransport(): void {
-  if (state.rafId) cancelAnimationFrame(state.rafId);
+  if (state.rafId || audioEl.paused || audioEl.ended) return;
   const loop = () => {
-    if (!audioEl.paused) {
-      let t = audioEl.currentTime || 0;
-      if (state.loopOn && state.loopA !== null && state.loopB !== null && t >= state.loopB) {
-        audioEl.currentTime = state.loopA;
-        t = state.loopA;
-      }
-      el('timeCur').textContent = formatTime(t);
-      if (state.durationSec > 0 && !state.isScrubbing) {
-        const frac = clamp(t / state.durationSec, 0, 1);
-        el<HTMLInputElement>('scrubber').value = String(Math.round(frac * 1000));
-        el('scrubFill').style.transform = `scaleX(${frac.toFixed(4)})`;
-      }
-      updatePlayhead(t);
-      void fetchSnapshot(t);
+    state.rafId = 0;
+    if (audioEl.paused || audioEl.ended) return;
+    let t = audioEl.currentTime || 0;
+    if (state.loopOn && state.loopA !== null && state.loopB !== null && t >= state.loopB) {
+      audioEl.currentTime = state.loopA;
+      t = state.loopA;
     }
+    el('timeCur').textContent = formatTime(t);
+    if (state.durationSec > 0 && !state.isScrubbing) {
+      const frac = clamp(t / state.durationSec, 0, 1);
+      el<HTMLInputElement>('scrubber').value = String(Math.round(frac * 1000));
+      el('scrubFill').style.transform = `scaleX(${frac.toFixed(4)})`;
+    }
+    updatePlayhead(t);
+    void fetchSnapshot(t);
     state.rafId = requestAnimationFrame(loop);
   };
   state.rafId = requestAnimationFrame(loop);
@@ -4760,6 +4870,10 @@ function bindEvents(): void {
     b.addEventListener('click', () => {
       const mode = ((b as HTMLButtonElement).dataset.pbmode ||
         'original') as PlaybackSourceMode;
+      if (mode !== 'original' && state.stem !== 'mix') {
+        state.studioMixer?.stop();
+        audioEl.muted = false;
+      }
       state.playbackMode = mode;
       document
         .querySelectorAll('#playbackModeSwitcher button')
@@ -4813,8 +4927,39 @@ function bindEvents(): void {
     if (el('sourceCard').dataset.spotifyUrl) clearSourceCard();
     if (state.rollPlaying) stopRollPlay();
     setPlayButtonState(true);
+    if (state.stem !== 'mix' && state.studioMixer) state.studioMixer.sync();
+    startTransport();
+  });
+  audioEl.addEventListener('playing', () => {
+    if (state.stem !== 'mix' && state.studioMixer) state.studioMixer.sync();
+    startTransport();
+  });
+  audioEl.addEventListener('seeked', () => {
+    if (state.stem !== 'mix' && state.studioMixer) state.studioMixer.sync();
+    if (!audioEl.paused && !audioEl.ended) startTransport();
+  });
+  audioEl.addEventListener('seeking', () => {
+    if (state.stem !== 'mix') state.studioMixer?.stop();
+  });
+  audioEl.addEventListener('waiting', () => {
+    if (state.stem !== 'mix') state.studioMixer?.stop();
+  });
+  audioEl.addEventListener('ratechange', () => {
+    if (state.stem !== 'mix' && state.studioMixer) state.studioMixer.sync();
+  });
+  audioEl.addEventListener('timeupdate', () => {
+    if (state.stem !== 'mix' && state.studioMixer && !audioEl.paused &&
+        audioEl.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
+      state.studioMixer.sync();
+    }
+  });
+  audioEl.addEventListener('emptied', () => {
+    stopTransport();
+    if (state.stem !== 'mix') state.studioMixer?.stop();
   });
   audioEl.addEventListener('pause', () => {
+    stopTransport();
+    if (state.stem !== 'mix') state.studioMixer?.stop();
     if (!synthEngine.isPlaying && !state.rollPlaying) {
       setPlayButtonState(false);
       pianoRoll.setTime(audioEl.currentTime || 0, false);
@@ -4824,6 +4969,8 @@ function bindEvents(): void {
     }
   });
   audioEl.addEventListener('ended', () => {
+    stopTransport();
+    if (state.stem !== 'mix') state.studioMixer?.stop();
     stopRollPlay();
     synthEngine.stop();
     setPlayButtonState(false);

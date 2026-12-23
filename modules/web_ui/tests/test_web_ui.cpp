@@ -969,4 +969,75 @@ OVT_TEST(ParseWebVttCuesStripsTagsEntitiesAndDeduplicatesRollingSubs) {
                   std::abs(cues[3].end_sec - 92.0) < 1e-6);
 }
 
+OVT_TEST(WebServerLruChunkCacheMatchesFullAudioAcrossBoundaries) {
+  // 5 seconds stereo @ 16 kHz = 320,044 bytes (> 256 KB chunk boundary).
+  auto mono = overtone::core::SynthNotes({{0.0, 4.9, 60, 0.4f, 3}}, 16000, 5.0);
+  overtone::core::AudioBuffer stereo;
+  stereo.sample_rate = 16000;
+  stereo.channels = 2;
+  stereo.samples.resize(mono.samples.size() * 2);
+  for (std::size_t i = 0; i < mono.samples.size(); ++i) {
+    stereo.samples[2 * i] = mono.samples[i];
+    stereo.samples[2 * i + 1] = -mono.samples[i] * 0.5f;
+  }
+  const auto expected = overtone::core::EncodeWavPcm16(stereo);
+  const std::string expected_str(
+      reinterpret_cast<const char*>(expected.data()), expected.size());
+  OVT_EXPECT_TRUE(expected.size() > 262144u + 1024u);
+
+  overtone::analysis::LiveAnalyzerConfig acfg;
+  acfg.track_title = "LRU Boundary Test";
+  auto analyzer =
+      std::make_shared<overtone::analysis::LiveAnalyzer>(stereo, acfg);
+  overtone::web_ui::WebServerConfig wcfg;
+  wcfg.host = "127.0.0.1";
+  wcfg.port = 0;
+  wcfg.allow_ytdlp = false;
+  wcfg.enable_spotify_oembed = false;
+  overtone::web_ui::WebServer server(analyzer, wcfg);
+  std::string err;
+  OVT_EXPECT_TRUE(server.Start(&err));
+  const std::uint16_t port = server.bound_port();
+
+  const auto body_of = [](const std::string& resp) {
+    const auto sep = resp.find("\r\n\r\n");
+    return (sep == std::string::npos) ? std::string{} : resp.substr(sep + 4);
+  };
+
+  // Range spanning the 256 KB chunk boundary (262144).
+  const std::size_t start = 262100u;
+  const std::size_t end = 262300u;
+  const std::size_t len = end - start + 1u;
+  const std::string range_hdr =
+      "Range: bytes=" + std::to_string(start) + "-" + std::to_string(end) +
+      "\r\n";
+
+  const std::string miss = SendGet(port, "/api/audio?stem=mix&g=1", range_hdr);
+  OVT_EXPECT_TRUE(miss.find("206 Partial Content") != std::string::npos);
+  OVT_EXPECT_TRUE(miss.find("ETag: \"1-mix\"\r\n") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      miss.find("Content-Range: bytes " + std::to_string(start) + "-" +
+                std::to_string(end) + "/" + std::to_string(expected.size()) +
+                "\r\n") != std::string::npos);
+  OVT_EXPECT_EQ(body_of(miss), expected_str.substr(start, len));
+
+  const std::string hit = SendGet(port, "/api/audio?stem=mix&g=1", range_hdr);
+  OVT_EXPECT_TRUE(hit.find("206 Partial Content") != std::string::npos);
+  OVT_EXPECT_TRUE(hit.find("ETag: \"1-mix\"\r\n") != std::string::npos);
+  OVT_EXPECT_EQ(body_of(hit), expected_str.substr(start, len));
+
+  // Initial combined header + PCM range clamped at EOF for small ranges.
+  const std::string initial =
+      SendGet(port, "/api/audio?stem=mix&g=1", "Range: bytes=0-9999999\r\n");
+  OVT_EXPECT_TRUE(initial.find("206 Partial Content") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      initial.find("Content-Range: bytes 0-" +
+                   std::to_string(expected.size() - 1u) + "/" +
+                   std::to_string(expected.size()) + "\r\n") !=
+      std::string::npos);
+  OVT_EXPECT_EQ(body_of(initial), expected_str);
+
+  server.Stop();
+}
+
 OVT_MAIN()

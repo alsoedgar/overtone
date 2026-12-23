@@ -1,11 +1,3 @@
-#include "overtone/core/synth.h"
-#include "overtone/test/check.h"
-#include "overtone/transcription/basic_pitch_decoder.h"
-#include "overtone/transcription/midi_writer.h"
-#include "overtone/transcription/onset_detector.h"
-#include "overtone/transcription/polyphonic_transcriber.h"
-#include "overtone/transcription/yin_tracker.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +9,14 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "overtone/core/synth.h"
+#include "overtone/test/check.h"
+#include "overtone/transcription/basic_pitch_decoder.h"
+#include "overtone/transcription/midi_writer.h"
+#include "overtone/transcription/onset_detector.h"
+#include "overtone/transcription/polyphonic_transcriber.h"
+#include "overtone/transcription/yin_tracker.h"
 
 namespace {
 
@@ -66,8 +66,9 @@ AudioBuffer SynthHarmonicTone(double freq_hz, double duration_sec,
   return buf;
 }
 
-double MedianCentsError(const std::vector<overtone::transcription::PitchFrame>& frames,
-                        double target_hz) {
+double MedianCentsError(
+    const std::vector<overtone::transcription::PitchFrame>& frames,
+    double target_hz) {
   std::vector<double> errors;
   for (const auto& f : frames) {
     if (f.voiced && f.freq_hz > 0.0) {
@@ -163,8 +164,9 @@ OVT_TEST(YinTranscriberRecoversFourNoteMelody) {
   OVT_EXPECT_EQ(bent_notes.size(), static_cast<std::size_t>(1));
   OVT_EXPECT_EQ(bent_notes[0].midi_pitch, 69);
   OVT_EXPECT_TRUE(!bent_notes[0].pitch_bends.empty());
-  OVT_EXPECT_NEAR(bent_notes[0].pitch_bends[bent_notes[0].pitch_bends.size() / 2].cents,
-                  35.0, 5.0);
+  OVT_EXPECT_NEAR(
+      bent_notes[0].pitch_bends[bent_notes[0].pitch_bends.size() / 2].cents,
+      35.0, 5.0);
 }
 
 OVT_TEST(PolyphonicTranscriberDetectsTriads) {
@@ -386,9 +388,20 @@ OVT_TEST(RenderMidiBytesValidatesAndHardensInputs) {
       {nan, 0.5, 60, 0.8f, 1.0f, "other", {}},
       {0.0, inf, 62, 0.8f, 1.0f, "other", {}},
       {1e12, 1e12 + 1.0, 65, 0.8f, 1.0f, "other", {}},
-      {0.1, 0.6, 64, 0.8f, 1.0f, "other",
+      {0.1,
+       0.6,
+       64,
+       0.8f,
+       1.0f,
+       "other",
        {PitchBendPoint{nan, 25.0}, PitchBendPoint{0.3, inf}}},
-      {0.2, 1e12, 67, std::numeric_limits<float>::quiet_NaN(), 1.0f, "other", {}},
+      {0.2,
+       1e12,
+       67,
+       std::numeric_limits<float>::quiet_NaN(),
+       1.0f,
+       "other",
+       {}},
   };
   const auto hardened = RenderMidiBytes(notes);
   count_note_events(hardened, &note_ons, &note_offs, &bends);

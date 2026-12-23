@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <numbers>
 #include <stdexcept>
+#include <vector>
 
 namespace overtone::spectral {
 namespace {
@@ -207,7 +208,8 @@ std::vector<SparseKernelEntry> CqtKernelBank::BuildSingleKernel(
   for (int n = 0; n < win_len; ++n) {
     const double t = static_cast<double>(n) - half_span;
     const double phase = kTwoPi * freq_hz * t / sr;
-    const double mag = norm * static_cast<double>(win[static_cast<std::size_t>(n)]);
+    const double mag =
+        norm * static_cast<double>(win[static_cast<std::size_t>(n)]);
     buf[static_cast<std::size_t>(offset + n)] = {
         static_cast<float>(mag * std::cos(phase)),
         static_cast<float>(mag * std::sin(phase))};
@@ -271,8 +273,8 @@ void CqtKernelBank::BuildKernels() {
     }
   }
 
-  fft_size_ =
-      static_cast<int>(overtone::core::NextPowerOfTwo(static_cast<std::size_t>(max_win_len)));
+  fft_size_ = static_cast<int>(
+      overtone::core::NextPowerOfTwo(static_cast<std::size_t>(max_win_len)));
 
   octave_kernels_.assign(static_cast<std::size_t>(bins_per_octave_), {});
   if (anchor_bin_ >= 0) {
@@ -335,7 +337,8 @@ CqtSpectrogram CqtKernelBank::Compute(
   std::vector<std::complex<float>> fft_buf(static_cast<std::size_t>(fft_size_));
   const std::ptrdiff_t half_fft = static_cast<std::ptrdiff_t>(fft_size_ / 2);
 
-  const int total_passes = std::max(num_octaves_, high_kernels_.empty() ? 0 : 1);
+  const int total_passes =
+      std::max(num_octaves_, high_kernels_.empty() ? 0 : 1);
   for (int oct = 0; oct < total_passes; ++oct) {
     if (oct > 0) {
       decimated = DecimateByTwo(*oct_signal);
@@ -349,7 +352,8 @@ CqtSpectrogram CqtKernelBank::Compute(
     const int oct_low_bin =
         std::max(0, oct_high_bin - bins_per_octave_ + 1);
     const double decim_factor = std::ldexp(1.0, oct);
-    const std::ptrdiff_t sig_len = static_cast<std::ptrdiff_t>(oct_signal->size());
+    const std::ptrdiff_t sig_len =
+        static_cast<std::ptrdiff_t>(oct_signal->size());
 
     std::ptrdiff_t prev_center = -1;
     bool have_prev_center = false;
@@ -405,8 +409,8 @@ CqtSpectrogram ComputeCqt(const overtone::core::AudioBuffer& audio,
 }
 
 std::vector<CqtSpectrogram> ComputeHarmonicCqt(
-    const overtone::core::AudioBuffer& audio, const std::vector<float>& harmonics,
-    const CqtConfig& config) {
+    const overtone::core::AudioBuffer& audio,
+    const std::vector<float>& harmonics, const CqtConfig& config) {
   std::vector<CqtSpectrogram> results;
   results.reserve(harmonics.size());
   for (float h : harmonics) {

@@ -1,7 +1,3 @@
-#include "dataset.h"
-#include "overtone/cnn_transcriber/cqt_cnn.h"
-#include "overtone/ml/optimizer.h"
-
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -13,6 +9,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "dataset.h"
+#include "overtone/cnn_transcriber/cqt_cnn.h"
+#include "overtone/ml/optimizer.h"
 
 namespace {
 
@@ -28,7 +28,8 @@ struct TrainOptions {
   float onset_pos_weight = 12.0f;
   float onset_loss_weight = 1.5f;
   std::uint32_t seed = 42;
-  std::string output_path = "modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw";
+  std::string output_path =
+      "modules/cnn_transcriber/models/cqt_cnn_synth.ovtmlw";
 };
 
 std::string RequireValue(int& i, int argc, char** argv, const char* flag) {
@@ -45,7 +46,8 @@ TrainOptions ParseArgs(int argc, char** argv) {
     if (arg == "--epochs") {
       opts.epochs = std::stoi(RequireValue(i, argc, argv, "--epochs"));
     } else if (arg == "--train-clips") {
-      opts.train_clips = std::stoi(RequireValue(i, argc, argv, "--train-clips"));
+      opts.train_clips =
+          std::stoi(RequireValue(i, argc, argv, "--train-clips"));
     } else if (arg == "--val-clips") {
       opts.val_clips = std::stoi(RequireValue(i, argc, argv, "--val-clips"));
     } else if (arg == "--batch-size") {
@@ -64,11 +66,12 @@ TrainOptions ParseArgs(int argc, char** argv) {
       opts.onset_pos_weight =
           std::stof(RequireValue(i, argc, argv, "--onset-pos-weight"));
     } else if (arg == "--help" || arg == "-h") {
-      std::cout
-          << "Usage: train_cqt_cnn [--epochs N] [--train-clips N] [--val-clips N]\n"
-          << "                     [--batch-size N] [--lr F] [--seed N]\n"
-          << "                     [--frame-pos-weight F] [--onset-pos-weight F]\n"
-          << "                     [--output <path.ovtmlw>]\n";
+      std::cout << "Usage: train_cqt_cnn [--epochs N] [--train-clips N] "
+                   "[--val-clips N]\n"
+                << "                     [--batch-size N] [--lr F] [--seed N]\n"
+                << "                     [--frame-pos-weight F] "
+                   "[--onset-pos-weight F]\n"
+                << "                     [--output <path.ovtmlw>]\n";
       std::exit(0);
     } else {
       throw std::invalid_argument("Unknown argument: " + arg);
@@ -107,9 +110,11 @@ int main(int argc, char** argv) {
     val_spec.seed = opts.seed * 2027u + 911u;
 
     const std::vector<overtone::cnn_transcriber::DatasetClip> train_clips =
-        overtone::cnn_transcriber::GenerateSyntheticDataset(config, bank, train_spec);
+        overtone::cnn_transcriber::GenerateSyntheticDataset(config, bank,
+                                                            train_spec);
     const std::vector<overtone::cnn_transcriber::DatasetClip> val_clips =
-        overtone::cnn_transcriber::GenerateSyntheticDataset(config, bank, val_spec);
+        overtone::cnn_transcriber::GenerateSyntheticDataset(config, bank,
+                                                            val_spec);
 
     std::vector<FrameSample> samples;
     for (std::size_t ci = 0; ci < train_clips.size(); ++ci) {
@@ -200,10 +205,12 @@ int main(int argc, char** argv) {
 
         overtone::ml::Tensor d_frame;
         overtone::ml::Tensor d_onset;
-        const float f_loss = overtone::cnn_transcriber::WeightedBceWithLogitsLoss(
-            logits.frame_logits, y_frame, d_frame, opts.frame_pos_weight);
-        const float o_loss = overtone::cnn_transcriber::WeightedBceWithLogitsLoss(
-            logits.onset_logits, y_onset, d_onset, opts.onset_pos_weight);
+        const float f_loss =
+            overtone::cnn_transcriber::WeightedBceWithLogitsLoss(
+                logits.frame_logits, y_frame, d_frame, opts.frame_pos_weight);
+        const float o_loss =
+            overtone::cnn_transcriber::WeightedBceWithLogitsLoss(
+                logits.onset_logits, y_onset, d_onset, opts.onset_pos_weight);
         for (float& g : d_onset.data) {
           g *= opts.onset_loss_weight;
         }

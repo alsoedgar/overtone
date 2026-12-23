@@ -1,13 +1,14 @@
 #include "overtone/analysis/json_writer.h"
 
-#include "overtone/analysis/live_analyzer.h"
-#include "overtone/core/types.h"
-
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <sstream>
+#include <string>
 #include <vector>
+
+#include "overtone/analysis/live_analyzer.h"
+#include "overtone/core/types.h"
 
 namespace overtone::analysis {
 namespace {
@@ -382,6 +383,16 @@ std::string FullScoreToJson(const LiveAnalyzer& analyzer) {
     AppendNumber(out, ch.confidence, 3);
     out << ",\"pitch_classes\":";
     AppendIntArray(out, ch.pitch_classes);
+    out << '}';
+  }
+  out << "],\"vocal_phrases\":[";
+  const auto& phrases = analyzer.vocal_phrases();
+  for (std::size_t i = 0; i < phrases.size(); ++i) {
+    if (i > 0) out << ',';
+    out << "{\"start_sec\":";
+    AppendNumber(out, phrases[i].start_sec, 4);
+    out << ",\"end_sec\":";
+    AppendNumber(out, phrases[i].end_sec, 4);
     out << '}';
   }
   out << "]}";

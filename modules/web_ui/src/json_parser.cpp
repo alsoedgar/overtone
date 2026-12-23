@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <system_error>
+#include <utility>
 
 namespace overtone::web_ui {
 namespace {
@@ -264,7 +266,8 @@ class JsonParser {
 
     if (pos_ < input_.size() && (input_[pos_] == 'e' || input_[pos_] == 'E')) {
       ++pos_;
-      if (pos_ < input_.size() && (input_[pos_] == '+' || input_[pos_] == '-')) {
+      if (pos_ < input_.size() &&
+          (input_[pos_] == '+' || input_[pos_] == '-')) {
         ++pos_;
       }
       if (pos_ >= input_.size() || input_[pos_] < '0' || input_[pos_] > '9') {

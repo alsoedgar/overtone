@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace overtone::notation {
@@ -134,7 +135,8 @@ ChordState ScoreState(const std::vector<StringFret>& pos,
       static_cast<double>(std::max(0, (max_str - min_str + 1) -
                                           static_cast<int>(pos.size())));
   state.mean_string_idx = str_sum / static_cast<double>(pos.size());
-  state.unary_cost = span_cost + high_fret_cost + open_cost + 0.2 * internal_gaps;
+  state.unary_cost =
+      span_cost + high_fret_cost + open_cost + 0.2 * internal_gaps;
   return state;
 }
 
@@ -145,7 +147,8 @@ std::vector<ChordState> GenerateChordStates(
   const std::size_t num_strings = tuning.open_midi.size();
   std::vector<std::vector<StringFret>> per_note(n);
   for (std::size_t i = 0; i < n; ++i) {
-    per_note[i] = GetCandidates(group[i].midi_pitch, tuning, min_midi, max_midi);
+    per_note[i] =
+        GetCandidates(group[i].midi_pitch, tuning, min_midi, max_midi);
   }
 
   // Order DFS by fewest candidates first (MRV) to find compact states quickly.
@@ -257,7 +260,8 @@ double TransitionCost(const std::vector<SolverNote>& prev_group,
     for (std::size_t p = 0; p < prev_state.pos.size(); ++p) {
       const std::size_t p_idx = prev_state.orig_indices[p];
       if (p_idx >= prev_group.size()) continue;
-      if (prev_state.pos[p].string_idx != curr_state.pos[c].string_idx) continue;
+      if (prev_state.pos[p].string_idx != curr_state.pos[c].string_idx)
+        continue;
       const int prev_end =
           prev_group[p_idx].start_tick + prev_group[p_idx].duration_ticks;
       if (prev_end > curr_group[c_idx].start_tick &&
@@ -275,7 +279,8 @@ double TransitionCost(const std::vector<SolverNote>& prev_group,
     for (std::size_t p = 0; p < prev_state.pos.size(); ++p) {
       const std::size_t p_idx = prev_state.orig_indices[p];
       if (p_idx >= prev_group.size() || !prev_group[p_idx].tie_start) continue;
-      if (prev_group[p_idx].midi_pitch != curr_group[c_idx].midi_pitch) continue;
+      if (prev_group[p_idx].midi_pitch != curr_group[c_idx].midi_pitch)
+        continue;
       if (prev_group[p_idx].start_tick + prev_group[p_idx].duration_ticks !=
           curr_group[c_idx].start_tick) {
         continue;
@@ -325,7 +330,8 @@ std::vector<overtone::core::TabNote> SolveTablature(const QuantizedScore& score,
 
   std::sort(all_notes.begin(), all_notes.end(),
             [](const SolverNote& a, const SolverNote& b) {
-              if (a.start_tick != b.start_tick) return a.start_tick < b.start_tick;
+              if (a.start_tick != b.start_tick)
+                return a.start_tick < b.start_tick;
               return a.midi_pitch < b.midi_pitch;
             });
 
@@ -352,7 +358,8 @@ std::vector<overtone::core::TabNote> SolveTablature(const QuantizedScore& score,
       if (num_strings == 1) {
         trimmed.push_back(group.back());
       } else {
-        // Retain bass root and highest voices when a chord exceeds string count.
+        // Retain bass root and highest voices when a chord exceeds string
+        // count.
         trimmed.push_back(group.front());
         const std::size_t tail = num_strings - 1;
         for (std::size_t k = group.size() - tail; k < group.size(); ++k) {
@@ -372,7 +379,8 @@ std::vector<overtone::core::TabNote> SolveTablature(const QuantizedScore& score,
   std::vector<std::vector<bool>> has_anchor(num_steps);
 
   for (std::size_t t = 0; t < num_steps; ++t) {
-    states[t] = GenerateChordStates(groups[t], tuning, config, min_midi, max_midi);
+    states[t] =
+        GenerateChordStates(groups[t], tuning, config, min_midi, max_midi);
     const std::size_t m = states[t].size();
     dp[t].assign(m, std::numeric_limits<double>::infinity());
     back[t].assign(m, -1);
@@ -393,9 +401,10 @@ std::vector<overtone::core::TabNote> SolveTablature(const QuantizedScore& score,
       int best_i = 0;
       for (std::size_t i = 0; i < states[t - 1].size(); ++i) {
         const double cand =
-            dp[t - 1][i] +
-            TransitionCost(groups[t - 1], states[t - 1][i], eff_anchor[t - 1][i],
-                           has_anchor[t - 1][i], groups[t], states[t][j], config);
+            dp[t - 1][i] + TransitionCost(groups[t - 1], states[t - 1][i],
+                                          eff_anchor[t - 1][i],
+                                          has_anchor[t - 1][i], groups[t],
+                                          states[t][j], config);
         if (cand < best_cost) {
           best_cost = cand;
           best_i = static_cast<int>(i);
@@ -428,7 +437,8 @@ std::vector<overtone::core::TabNote> SolveTablature(const QuantizedScore& score,
   std::vector<overtone::core::TabNote> result;
   for (std::size_t t = 0; t < num_steps; ++t) {
     const int state_idx = chosen[t];
-    if (state_idx < 0 || static_cast<std::size_t>(state_idx) >= states[t].size()) {
+    if (state_idx < 0 ||
+        static_cast<std::size_t>(state_idx) >= states[t].size()) {
       continue;
     }
     const auto& state = states[t][static_cast<std::size_t>(state_idx)];

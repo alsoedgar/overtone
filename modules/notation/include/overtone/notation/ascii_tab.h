@@ -1,11 +1,12 @@
 #ifndef OVT_NOTATION_ASCII_TAB_H_
 #define OVT_NOTATION_ASCII_TAB_H_
 
-#include "overtone/core/types.h"
-#include "overtone/notation/tab_solver.h"
 
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
+#include "overtone/notation/tab_solver.h"
 
 namespace overtone::notation {
 

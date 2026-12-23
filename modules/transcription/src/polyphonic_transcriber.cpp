@@ -1,16 +1,17 @@
 #include "overtone/transcription/polyphonic_transcriber.h"
 
-#include "overtone/core/dsp.h"
-#include "overtone/transcription/onset_detector.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <numbers>
+#include <string>
 #include <utility>
 #include <vector>
+
+#include "overtone/core/dsp.h"
+#include "overtone/transcription/onset_detector.h"
 
 namespace overtone::transcription {
 namespace {
@@ -71,7 +72,8 @@ PolyphonicTranscriber::PolyphonicTranscriber(PolyphonicConfig config)
     : config_(std::move(config)) {}
 
 std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
-    const overtone::core::AudioBuffer& audio, const std::string& instrument) const {
+    const overtone::core::AudioBuffer& audio,
+    const std::string& instrument) const {
   if (audio.empty() || audio.sample_rate <= 0 ||
       config_.target_sample_rate <= 0 || config_.fft_size <= 0 ||
       config_.hop_size <= 0 || config_.min_midi > config_.max_midi ||
@@ -224,7 +226,8 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
             peak_bin = b;
           }
         }
-        if (fund_amp < kMinFundamentalRatio || !IsLocalPeak(residual, peak_bin)) {
+        if (fund_amp < kMinFundamentalRatio ||
+            !IsLocalPeak(residual, peak_bin)) {
           continue;
         }
 

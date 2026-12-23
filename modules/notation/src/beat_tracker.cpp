@@ -1,12 +1,13 @@
 #include "overtone/notation/beat_tracker.h"
 
-#include "overtone/core/dsp.h"
-
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
+
+#include "overtone/core/dsp.h"
 
 namespace overtone::notation {
 namespace {
@@ -21,7 +22,8 @@ std::vector<double> SmoothGaussian(const std::vector<float>& src,
     return out;
   }
 
-  const int radius = std::max(1, static_cast<int>(std::ceil(3.0 * sigma_frames)));
+  const int radius =
+      std::max(1, static_cast<int>(std::ceil(3.0 * sigma_frames)));
   std::vector<double> kernel(static_cast<std::size_t>(2 * radius + 1), 0.0);
   double ksum = 0.0;
   for (int k = -radius; k <= radius; ++k) {
@@ -104,7 +106,8 @@ double EstimateTempoPeriodFrames(const std::vector<double>& env_zero_mean,
   const double prior_bpm = std::clamp(config.prior_bpm, min_bpm, max_bpm);
   const double sigma_oct = std::max(1e-3, config.prior_sigma_oct);
 
-  int lag_min = std::max(1, static_cast<int>(std::ceil(frame_rate * 60.0 / max_bpm)));
+  int lag_min =
+      std::max(1, static_cast<int>(std::ceil(frame_rate * 60.0 / max_bpm)));
   int lag_max = static_cast<int>(std::floor(frame_rate * 60.0 / min_bpm));
   lag_max = std::min(lag_max, n - 1);
   if (n / 2 >= lag_min) {
@@ -188,7 +191,8 @@ double ComputeStableBpm(const std::vector<double>& beats_sec,
       ++count;
     }
   }
-  const double avg_ibi = count > 0 ? (sum / static_cast<double>(count)) : median_ibi;
+  const double avg_ibi =
+      count > 0 ? (sum / static_cast<double>(count)) : median_ibi;
   return avg_ibi > 1e-4 ? (60.0 / avg_ibi) : fallback_bpm;
 }
 
@@ -210,8 +214,8 @@ overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
                       overtone::core::WindowType::kHann);
   if (spec.num_frames < 4) return grid;
 
-  const double frame_rate =
-      static_cast<double>(audio.sample_rate) / static_cast<double>(config.hop_size);
+  const double frame_rate = static_cast<double>(audio.sample_rate) /
+                            static_cast<double>(config.hop_size);
   const std::vector<float> raw_flux =
       overtone::core::ComputeSpectralFlux(spec, true, 10.0f);
   const std::vector<double> smoothed =
@@ -230,7 +234,8 @@ overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
     onset_centered[static_cast<std::size_t>(t)] = (v - mean) / std_dev;
   }
 
-  const double tau_0 = EstimateTempoPeriodFrames(onset_centered, frame_rate, config);
+  const double tau_0 =
+      EstimateTempoPeriodFrames(onset_centered, frame_rate, config);
   const int tau_min =
       std::max(1, static_cast<int>(std::llround(0.5 * tau_0)));
   const int tau_max =
@@ -258,8 +263,8 @@ overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
     prev[static_cast<std::size_t>(t)] = best_p;
   }
 
-  const int tail_len =
-      std::min(num_frames, std::max(1, static_cast<int>(std::llround(2.0 * tau_0))));
+  const int tail_len = std::min(
+      num_frames, std::max(1, static_cast<int>(std::llround(2.0 * tau_0))));
   const int tail_start = num_frames - tail_len;
   int end_frame = tail_start;
   double best_end_score = dp[static_cast<std::size_t>(tail_start)];
@@ -276,9 +281,10 @@ overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
   }
   std::reverse(beat_frames.begin(), beat_frames.end());
 
-  // Shift STFT frame timestamps to the Hann window center to align with transients.
-  const double center_offset_sec =
-      0.5 * static_cast<double>(config.fft_size) / static_cast<double>(audio.sample_rate);
+  // Shift STFT frame timestamps to the Hann window center to align with
+  // transients.
+  const double center_offset_sec = 0.5 * static_cast<double>(config.fft_size) /
+                                   static_cast<double>(audio.sample_rate);
   const double duration_sec = audio.duration_sec();
   grid.beats_sec.reserve(beat_frames.size());
   for (int f : beat_frames) {
@@ -290,9 +296,10 @@ overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
   const double raw_bpm = 60.0 * frame_rate / tau_0;
   grid.bpm = ComputeStableBpm(grid.beats_sec, raw_bpm);
 
-  // Select downbeat phase using combined full-band and low-band (<250 Hz) accent.
-  const std::vector<double> low_smooth =
-      SmoothGaussian(ComputeLowBandFlux(spec, 250.0), std::max(0.5, 0.012 * frame_rate));
+  // Select downbeat phase using combined full-band and low-band (<250 Hz)
+  // accent.
+  const std::vector<double> low_smooth = SmoothGaussian(
+      ComputeLowBandFlux(spec, 250.0), std::max(0.5, 0.012 * frame_rate));
   const double low_std = ComputeStdDev(low_smooth, nullptr);
   const int beats_per_measure = grid.time_signature.numerator;
   if (!beat_frames.empty()) {
@@ -314,7 +321,8 @@ overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
         acc += energy;
         ++count;
       }
-      const double mean_energy = count > 0 ? acc / static_cast<double>(count) : 0.0;
+      const double mean_energy =
+          count > 0 ? acc / static_cast<double>(count) : 0.0;
       if (mean_energy > best_energy) {
         best_energy = mean_energy;
         best_phase = phase;

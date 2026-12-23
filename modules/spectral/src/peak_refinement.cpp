@@ -5,6 +5,7 @@
 #include <complex>
 #include <numbers>
 #include <stdexcept>
+#include <vector>
 
 namespace overtone::spectral {
 namespace {

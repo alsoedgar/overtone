@@ -1,14 +1,15 @@
 #include "overtone/transcription/yin_tracker.h"
 
-#include "overtone/core/dsp.h"
-
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <functional>
+#include <string>
 #include <utility>
 #include <vector>
+
+#include "overtone/core/dsp.h"
 
 namespace overtone::transcription {
 namespace {
@@ -153,8 +154,8 @@ overtone::core::NoteEvent BuildNoteEvent(
 
 }  // namespace
 
-std::vector<PitchFrame> EstimateYinPitch(const overtone::core::AudioBuffer& audio,
-                                         const YinConfig& config) {
+std::vector<PitchFrame> EstimateYinPitch(
+    const overtone::core::AudioBuffer& audio, const YinConfig& config) {
   if (audio.empty() || audio.sample_rate <= 0 || config.frame_size < 8 ||
       config.hop_size <= 0 || config.min_hz <= 0.0f ||
       config.max_hz <= config.min_hz) {
@@ -190,8 +191,8 @@ std::vector<PitchFrame> EstimateYinPitch(const overtone::core::AudioBuffer& audi
 
   // Zero-padded linear cross-correlation avoids circular wraparound for all
   // lag values in [0, tau_max].
-  const std::size_t fft_n =
-      overtone::core::NextPowerOfTwo(static_cast<std::size_t>(w_int + tau_max + 1));
+  const std::size_t fft_n = overtone::core::NextPowerOfTwo(
+      static_cast<std::size_t>(w_int + tau_max + 1));
   std::vector<std::complex<float>> fft_a(fft_n);
   std::vector<std::complex<float>> fft_b(fft_n);
   std::vector<double> diff(static_cast<std::size_t>(tau_max + 1), 0.0);
@@ -314,7 +315,8 @@ YinTranscriber::YinTranscriber() = default;
 YinTranscriber::YinTranscriber(Config config) : config_(std::move(config)) {}
 
 std::vector<overtone::core::NoteEvent> YinTranscriber::Transcribe(
-    const overtone::core::AudioBuffer& audio, const std::string& instrument) const {
+    const overtone::core::AudioBuffer& audio,
+    const std::string& instrument) const {
   if (audio.empty() || audio.sample_rate <= 0) return {};
 
   overtone::core::AudioBuffer owned_mono;

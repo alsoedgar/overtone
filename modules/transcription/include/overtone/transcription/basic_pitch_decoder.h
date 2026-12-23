@@ -1,12 +1,13 @@
 #ifndef OVT_TRANSCRIPTION_BASIC_PITCH_DECODER_H_
 #define OVT_TRANSCRIPTION_BASIC_PITCH_DECODER_H_
 
-#include "overtone/core/types.h"
-
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::transcription {
 
@@ -50,11 +51,18 @@ class OnnxBasicPitchTranscriber : public overtone::core::Transcriber {
       OnnxBasicPitchTranscriber&& other) noexcept;
 
   static bool IsAvailable();
+  static std::string DetectExecutionProvider();
+  static bool IsGpuAvailable();
 
   std::string Name() const override { return "BasicPitchONNX"; }
+  std::string ActiveProvider() const;
   std::vector<overtone::core::NoteEvent> Transcribe(
       const overtone::core::AudioBuffer& audio,
       const std::string& instrument = "other") const override;
+  std::vector<overtone::core::NoteEvent> TranscribeWithProgress(
+      const overtone::core::AudioBuffer& audio,
+      const std::string& instrument,
+      const std::function<void(int done, int total)>& on_progress) const;
 
   const std::string& model_path() const { return model_path_; }
   const BasicPitchConfig& config() const { return config_; }
@@ -64,7 +72,7 @@ class OnnxBasicPitchTranscriber : public overtone::core::Transcriber {
 
   std::string model_path_;
   BasicPitchConfig config_;
-  mutable std::unique_ptr<Impl> impl_;
+  mutable std::shared_ptr<Impl> impl_;
   mutable std::mutex impl_mutex_;
 };
 

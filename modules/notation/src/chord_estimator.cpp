@@ -1,14 +1,15 @@
 #include "overtone/notation/chord_estimator.h"
 
-#include "overtone/core/dsp.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <utility>
 #include <vector>
+
+#include "overtone/core/dsp.h"
 
 namespace overtone::notation {
 namespace {
@@ -50,8 +51,8 @@ std::array<NormalizedTemplate, kNumQualities> BuildNormalizedTemplates() {
     const auto& def = kChordTemplates[q];
     std::array<double, 12> raw{};
     for (int i = 0; i < def.num_intervals; ++i) {
-      raw[static_cast<std::size_t>(def.intervals[static_cast<std::size_t>(i)])] =
-          1.0;
+      raw[static_cast<std::size_t>(
+          def.intervals[static_cast<std::size_t>(i)])] = 1.0;
     }
     const double mean =
         static_cast<double>(def.num_intervals) / 12.0;
@@ -253,9 +254,10 @@ std::vector<Segment> BuildSegments(const overtone::core::BeatGrid& grid,
         if (d > 1e-3) diffs.push_back(d);
       }
       if (!diffs.empty()) {
-        std::nth_element(diffs.begin(),
-                         diffs.begin() + static_cast<std::ptrdiff_t>(diffs.size() / 2),
-                         diffs.end());
+        std::nth_element(
+            diffs.begin(),
+            diffs.begin() + static_cast<std::ptrdiff_t>(diffs.size() / 2),
+            diffs.end());
         step = diffs[diffs.size() / 2];
       }
     }
@@ -369,7 +371,8 @@ std::vector<ChordEvent> RunViterbiAndMerge(
         merged.back().root_pitch_class == ev.root_pitch_class &&
         merged.back().bass_pitch_class == ev.bass_pitch_class &&
         merged.back().symbol == ev.symbol) {
-      const double d_prev = std::max(0.0, merged.back().end_sec - merged.back().start_sec);
+      const double d_prev =
+          std::max(0.0, merged.back().end_sec - merged.back().start_sec);
       const double d_cur = std::max(0.0, ev.end_sec - ev.start_sec);
       const double d_sum = d_prev + d_cur;
       if (d_sum > 1e-9) {
@@ -496,8 +499,8 @@ std::vector<ChordEvent> EstimateChordsFromAudio(
       audio, fft_size, hop_size, overtone::core::WindowType::kHann);
   if (spec.num_frames <= 0 || spec.num_bins <= 1) return {};
 
-  const double bin_hz =
-      static_cast<double>(spec.sample_rate) / static_cast<double>(spec.fft_size);
+  const double bin_hz = static_cast<double>(spec.sample_rate) /
+                        static_cast<double>(spec.fft_size);
   const int b_min =
       std::max(1, static_cast<int>(std::floor(kMinHz / bin_hz)));
   const int b_max =
@@ -534,7 +537,8 @@ std::vector<ChordEvent> EstimateChordsFromAudio(
       frames.push_back(nearest);
     }
 
-    std::fill(bin_mag_sum.begin() + b_min, bin_mag_sum.begin() + b_max + 1, 0.0);
+    std::fill(bin_mag_sum.begin() + b_min, bin_mag_sum.begin() + b_max + 1,
+              0.0);
     for (int f : frames) {
       const std::size_t row =
           static_cast<std::size_t>(f) * static_cast<std::size_t>(spec.num_bins);
@@ -547,7 +551,8 @@ std::vector<ChordEvent> EstimateChordsFromAudio(
     std::array<double, kNumMidi> midi_energy{};
     for (int b = b_min; b <= b_max; ++b) {
       const double cur = bin_mag_sum[static_cast<std::size_t>(b)];
-      const double prev = (b > 0) ? bin_mag_sum[static_cast<std::size_t>(b - 1)] : 0.0;
+      const double prev =
+          (b > 0) ? bin_mag_sum[static_cast<std::size_t>(b - 1)] : 0.0;
       const double next = (b + 1 < spec.num_bins)
                               ? bin_mag_sum[static_cast<std::size_t>(b + 1)]
                               : 0.0;
@@ -585,7 +590,8 @@ std::vector<ChordEvent> EstimateChordsFromAudio(
     if (max_low_energy > 1e-12) {
       const double bass_floor = 0.55 * max_low_energy;
       for (int midi = kMinMidi; midi <= kBassMaxMidi; ++midi) {
-        if (midi_energy[static_cast<std::size_t>(midi - kMinMidi)] >= bass_floor) {
+        if (midi_energy[static_cast<std::size_t>(midi - kMinMidi)] >=
+            bass_floor) {
           bass_pcs[t] = overtone::core::MidiToPitchClass(midi);
           break;
         }

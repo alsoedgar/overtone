@@ -8,14 +8,18 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace overtone::recognition {
 namespace {
 
-constexpr std::array<char, 8> kDbMagic = {'O', 'V', 'T', 'F',
-                                          'P', 'D', 'B', '1'};
+constexpr std::array<char, 8> kDbMagic = {
+    'O', 'V', 'T', 'F', 'P', 'D', 'B', '1',
+};
 constexpr std::uint32_t kDbLegacyVersion = 1u;
 constexpr std::uint32_t kDbVersion = 2u;
 constexpr double kNeighborProbeWeight = 0.5;
@@ -38,7 +42,8 @@ struct FnvWriter {
       checksum ^= static_cast<std::uint32_t>(bytes[i]);
       checksum *= kFnvPrime;
     }
-    out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    out.write(static_cast<const char*>(data),
+              static_cast<std::streamsize>(size));
     if (!out) {
       throw std::runtime_error("failed while writing fingerprint database");
     }
@@ -287,7 +292,8 @@ std::vector<MatchResult> FingerprintDatabase::MatchHashes(
       }
 
       double neighbor_support = window_weight;
-      const auto left_it = w_hist.find(delta - static_cast<std::int64_t>(tol) - 1);
+      const auto left_it =
+          w_hist.find(delta - static_cast<std::int64_t>(tol) - 1);
       if (left_it != w_hist.end()) neighbor_support += left_it->second;
       const auto right_it =
           w_hist.find(delta + static_cast<std::int64_t>(tol) + 1);
@@ -505,7 +511,8 @@ void FingerprintDatabase::Load(const std::string& path) {
     const auto read_bool = [&reader]() {
       const std::uint32_t raw = reader.ReadU32();
       if (raw > 1u) {
-        throw std::runtime_error("invalid boolean flag in fingerprint database");
+        throw std::runtime_error(
+            "invalid boolean flag in fingerprint database");
       }
       return raw == 1u;
     };
@@ -589,7 +596,8 @@ void FingerprintDatabase::Load(const std::string& path) {
                              path);
   }
   if (reader.remaining != 0) {
-    throw std::runtime_error("unexpected trailing data in fingerprint database");
+    throw std::runtime_error(
+        "unexpected trailing data in fingerprint database");
   }
 
   config_ = loaded_config;

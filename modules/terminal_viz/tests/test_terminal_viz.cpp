@@ -1,8 +1,8 @@
+#include <string>
+
 #include "overtone/terminal_viz/renderer.h"
 #include "overtone/terminal_viz/terminal_platform.h"
 #include "overtone/test/check.h"
-
-#include <string>
 
 namespace {
 

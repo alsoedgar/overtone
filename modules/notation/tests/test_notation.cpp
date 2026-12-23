@@ -1,14 +1,3 @@
-#include "overtone/core/synth.h"
-#include "overtone/core/types.h"
-#include "overtone/notation/ascii_tab.h"
-#include "overtone/notation/beat_tracker.h"
-#include "overtone/notation/chord_estimator.h"
-#include "overtone/notation/key_estimator.h"
-#include "overtone/notation/musicxml_writer.h"
-#include "overtone/notation/quantizer.h"
-#include "overtone/notation/tab_solver.h"
-#include "overtone/test/check.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +8,17 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "overtone/core/synth.h"
+#include "overtone/core/types.h"
+#include "overtone/notation/ascii_tab.h"
+#include "overtone/notation/beat_tracker.h"
+#include "overtone/notation/chord_estimator.h"
+#include "overtone/notation/key_estimator.h"
+#include "overtone/notation/musicxml_writer.h"
+#include "overtone/notation/quantizer.h"
+#include "overtone/notation/tab_solver.h"
+#include "overtone/test/check.h"
 
 namespace {
 
@@ -226,7 +226,8 @@ OVT_TEST(QuantizerBarlineTieSplitAndChords) {
   cfg.divisions = 4;  // 16 ticks per 4/4 measure.
 
   std::vector<overtone::core::NoteEvent> notes;
-  // Note crossing barline from beat 3 (1.5s, tick 12) to beat 5 (2.5s, tick 20).
+  // Note crossing barline from beat 3 (1.5s, tick 12) to beat 5 (2.5s,
+  // tick 20).
   notes.push_back({1.5, 2.5, 64, 0.9f, 1.0f, "guitar", {}});
   // Simultaneous chord on beat 1 (tick 0).
   notes.push_back({0.0, 0.5, 60, 0.8f, 1.0f, "guitar", {}});
@@ -292,10 +293,12 @@ OVT_TEST(TabSolverOpenChordAndScaleSpan) {
   int max_fretted = -1;
   for (const auto& tn : tabs) {
     OVT_EXPECT_TRUE(tn.string_number >= 1 &&
-                    tn.string_number <= static_cast<int>(tuning.open_midi.size()));
-    OVT_EXPECT_EQ(tuning.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
-                      tn.fret,
-                  tn.midi_pitch);
+                    tn.string_number <=
+                        static_cast<int>(tuning.open_midi.size()));
+    OVT_EXPECT_EQ(
+        tuning.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
+            tn.fret,
+        tn.midi_pitch);
     if (tn.tick == 0) {
       OVT_EXPECT_TRUE(chord_strings.insert(tn.string_number).second);
     }
@@ -317,7 +320,8 @@ OVT_TEST(TabSolverTwelfthFretAndFolding) {
 
   overtone::notation::QuantizedMeasure m1;
   m1.number = 1;
-  // Melodic passage around the 12th fret: E5(76)-F#5(78)-G5(79)-E5(76)-B4(71)-E5(76).
+  // Melodic passage around the 12th fret:
+  // E5(76)-F#5(78)-G5(79)-E5(76)-B4(71)-E5(76).
   // Playing B4 at string 2 fret 12 avoids jumping down to string 1 fret 7.
   const std::vector<int> melody = {76, 78, 79, 76, 71, 76};
   for (std::size_t i = 0; i < melody.size(); ++i) {
@@ -329,16 +333,19 @@ OVT_TEST(TabSolverTwelfthFretAndFolding) {
   const auto tabs = overtone::notation::SolveTablature(score, tuning);
   OVT_EXPECT_EQ(tabs.size(), melody.size());
   for (const auto& tn : tabs) {
-    OVT_EXPECT_EQ(tuning.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
-                      tn.fret,
-                  tn.midi_pitch);
+    OVT_EXPECT_EQ(
+        tuning.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
+            tn.fret,
+        tn.midi_pitch);
   }
-  // Confirm B4 (index 4) stayed near the 12th fret rather than jumping to fret 7.
+  // Confirm B4 (index 4) stayed near the 12th fret rather than jumping to
+  // fret 7.
   OVT_EXPECT_EQ(tabs[4].midi_pitch, 71);
   OVT_EXPECT_EQ(tabs[4].string_number, 2);
   OVT_EXPECT_EQ(tabs[4].fret, 12);
 
-  // Verify out-of-range pitch folding preserves pitch class and tuning invariant.
+  // Verify out-of-range pitch folding preserves pitch class and tuning
+  // invariant.
   overtone::notation::QuantizedScore oor_score;
   oor_score.time_signature = {4, 4};
   oor_score.divisions = 4;
@@ -350,10 +357,10 @@ OVT_TEST(TabSolverTwelfthFretAndFolding) {
   OVT_EXPECT_EQ(oor_tabs.size(), std::size_t{1});
   OVT_EXPECT_EQ(overtone::core::MidiToPitchClass(oor_tabs[0].midi_pitch),
                 overtone::core::MidiToPitchClass(30));
-  OVT_EXPECT_EQ(
-      tuning.open_midi[static_cast<std::size_t>(oor_tabs[0].string_number - 1)] +
-          oor_tabs[0].fret,
-      oor_tabs[0].midi_pitch);
+  OVT_EXPECT_EQ(tuning.open_midi[static_cast<std::size_t>(
+                    oor_tabs[0].string_number - 1)] +
+                    oor_tabs[0].fret,
+                oor_tabs[0].midi_pitch);
 }
 
 OVT_TEST(TabSolverKeepsTiedNoteOnSameString) {
@@ -361,8 +368,10 @@ OVT_TEST(TabSolverKeepsTiedNoteOnSameString) {
   overtone::notation::QuantizedScore score;
   score.time_signature = {4, 4};
   score.divisions = 4;
-  overtone::notation::QuantizedMeasure m1{1, {{71, 12, 4, 0.8f, true, false, false}}};
-  overtone::notation::QuantizedMeasure m2{2, {{71, 16, 4, 0.8f, false, true, false}}};
+  overtone::notation::QuantizedMeasure m1{
+      1, {{71, 12, 4, 0.8f, true, false, false}}};
+  overtone::notation::QuantizedMeasure m2{
+      2, {{71, 16, 4, 0.8f, false, true, false}}};
   score.measures = {m1, m2};
 
   const auto tabs = overtone::notation::SolveTablature(score, tuning);
@@ -389,8 +398,8 @@ OVT_TEST(MusicXmlWriterValidAndEscaped) {
   m2.notes.push_back({65, 16, 4, 0.8f, false, true, false});   // F4 tied in
   score.measures = {m1, m2};
 
-  const auto tabs =
-      overtone::notation::SolveTablature(score, overtone::notation::GuitarStandardTuning());
+  const auto tabs = overtone::notation::SolveTablature(
+      score, overtone::notation::GuitarStandardTuning());
 
   overtone::notation::MusicXmlOptions opts;
   opts.title = "Rock & Roll <Live>";
@@ -409,11 +418,14 @@ OVT_TEST(MusicXmlWriterValidAndEscaped) {
   OVT_EXPECT_TRUE(xml.find("<tie type=\"start\"/>") != std::string::npos);
   OVT_EXPECT_TRUE(xml.find("<tie type=\"stop\"/>") != std::string::npos);
   OVT_EXPECT_TRUE(xml.find("<alter>-1</alter>") != std::string::npos);
-  OVT_EXPECT_TRUE(xml.find("Rock &amp; Roll &lt;Live&gt;") != std::string::npos);
-  OVT_EXPECT_TRUE(xml.find("Lead &amp; Rhythm &lt;Gtr&gt;") != std::string::npos);
+  OVT_EXPECT_TRUE(xml.find("Rock &amp; Roll &lt;Live&gt;") !=
+                  std::string::npos);
+  OVT_EXPECT_TRUE(xml.find("Lead &amp; Rhythm &lt;Gtr&gt;") !=
+                  std::string::npos);
 
   const std::string tmp_path = "test_musicxml_output.musicxml";
-  OVT_EXPECT_TRUE(overtone::notation::WriteMusicXml(tmp_path, score, tabs, opts));
+  OVT_EXPECT_TRUE(
+      overtone::notation::WriteMusicXml(tmp_path, score, tabs, opts));
   std::ifstream in(tmp_path, std::ios::binary);
   OVT_EXPECT_TRUE(in.is_open());
   std::stringstream buf;
@@ -506,7 +518,8 @@ OVT_TEST(EstimateChordFromPitchClassesTemplatesAndSlash) {
   c_maj[4] = 1.0;
   c_maj[7] = 1.0;
   const auto c = EstimateChordFromPitchClasses(c_maj);
-  OVT_EXPECT_EQ(static_cast<int>(c.quality), static_cast<int>(ChordQuality::kMajor));
+  OVT_EXPECT_EQ(static_cast<int>(c.quality),
+                static_cast<int>(ChordQuality::kMajor));
   OVT_EXPECT_EQ(c.root_pitch_class, 0);
   OVT_EXPECT_EQ(c.bass_pitch_class, 0);
   OVT_EXPECT_EQ(c.symbol, std::string("C"));
@@ -646,7 +659,8 @@ OVT_TEST(MusicXmlWriterHarmonyChords) {
   overtone::notation::MusicXmlOptions opts_off;
   opts_off.include_chords = false;
   opts_off.chords = {c_over_e, g7, am};
-  const std::string xml_off = overtone::notation::RenderMusicXml(score, {}, opts_off);
+  const std::string xml_off =
+      overtone::notation::RenderMusicXml(score, {}, opts_off);
   const std::string xml_default = overtone::notation::RenderMusicXml(score, {});
   OVT_EXPECT_EQ(xml_off, xml_default);
   OVT_EXPECT_TRUE(xml_off.find("<harmony>") == std::string::npos);
@@ -654,7 +668,8 @@ OVT_TEST(MusicXmlWriterHarmonyChords) {
   overtone::notation::MusicXmlOptions opts_on;
   opts_on.include_chords = true;
   opts_on.chords = {c_over_e, g7, am};
-  const std::string xml_on = overtone::notation::RenderMusicXml(score, {}, opts_on);
+  const std::string xml_on =
+      overtone::notation::RenderMusicXml(score, {}, opts_on);
   OVT_EXPECT_TRUE(IsWellFormedXml(xml_on));
   OVT_EXPECT_TRUE(xml_on.find("<harmony>") != std::string::npos);
   OVT_EXPECT_TRUE(xml_on.find("<root-step>C</root-step>") != std::string::npos);
@@ -710,7 +725,8 @@ OVT_TEST(ScrollingAsciiTabWindowPlayheadAndCollisions) {
   const auto ansi_lines = SplitLines(ansi);
   OVT_EXPECT_EQ(ansi_lines.size(), std::size_t{8});
   for (const auto& line : ansi_lines) {
-    OVT_EXPECT_TRUE(static_cast<int>(StripAnsi(line).size()) <= opts.max_width_chars);
+    OVT_EXPECT_TRUE(static_cast<int>(StripAnsi(line).size()) <=
+                    opts.max_width_chars);
   }
 
   // Scrolled window exposes tick 40 and hides ticks 4..5 and playhead.
@@ -739,11 +755,13 @@ OVT_TEST(ScrollingAsciiTabWindowPlayheadAndCollisions) {
       {1, 14, 78, 9, 1, 0.8f},
   };
   const std::string tight = overtone::notation::RenderScrollingAsciiTab(
-      tight_notes, overtone::notation::GuitarStandardTuning(), 4, 4, tight_opts);
+      tight_notes, overtone::notation::GuitarStandardTuning(), 4, 4,
+      tight_opts);
   const auto tight_lines = SplitLines(tight);
   OVT_EXPECT_EQ(tight_lines.size(), std::size_t{8});
   for (const auto& line : tight_lines) {
-    OVT_EXPECT_TRUE(static_cast<int>(line.size()) <= tight_opts.max_width_chars);
+    OVT_EXPECT_TRUE(static_cast<int>(line.size()) <=
+                    tight_opts.max_width_chars);
   }
   OVT_EXPECT_TRUE(tight_lines[1].find("12") != std::string::npos);
   OVT_EXPECT_TRUE(tight_lines[1].find("14") != std::string::npos);

@@ -1,9 +1,10 @@
 #ifndef OVT_ANALYSIS_JSON_WRITER_H_
 #define OVT_ANALYSIS_JSON_WRITER_H_
 
-#include "overtone/analysis/types.h"
 
 #include <string>
+
+#include "overtone/analysis/types.h"
 
 namespace overtone::analysis {
 

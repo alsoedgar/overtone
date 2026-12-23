@@ -1,15 +1,17 @@
 #include "overtone/unet_separator/spectral_unet.h"
 
-#include "overtone/core/dsp.h"
-#include "overtone/ml/serialization.h"
-
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <numbers>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
+
+#include "overtone/core/dsp.h"
+#include "overtone/ml/serialization.h"
 
 namespace overtone::unet_separator {
 namespace {
@@ -164,7 +166,8 @@ void ValidateUNetConfig(const UNetConfig& config) {
   if (config.freq_bins < 4 || (config.freq_bins % 4) != 0 ||
       config.freq_bins > config.stft_bins()) {
     throw std::invalid_argument(
-        "UNetConfig::freq_bins must be >= 4, divisible by 4, and <= stft_bins.");
+        "UNetConfig::freq_bins must be >= 4, divisible by 4, and <= "
+        "stft_bins.");
   }
   if (!std::isfinite(config.log_scale) || config.log_scale <= 0.0f) {
     throw std::invalid_argument(
@@ -186,16 +189,16 @@ BandMapping BuildBandMapping(const UNetConfig& config) {
 
   const double nyquist = 0.5 * static_cast<double>(config.sample_rate);
   const double mel_max = HzToMel(nyquist);
-  const double bin_hz =
-      static_cast<double>(config.sample_rate) / static_cast<double>(config.fft_size);
+  const double bin_hz = static_cast<double>(config.sample_rate) /
+                        static_cast<double>(config.fft_size);
 
   std::vector<int> edges(static_cast<std::size_t>(config.freq_bins + 1), 0);
   edges[0] = 0;
   edges[static_cast<std::size_t>(config.freq_bins)] = mapping.stft_bins;
 
   for (int b = 1; b < config.freq_bins; ++b) {
-    const double mel =
-        mel_max * static_cast<double>(b) / static_cast<double>(config.freq_bins);
+    const double mel = mel_max * static_cast<double>(b) /
+                       static_cast<double>(config.freq_bins);
     const int ideal = static_cast<int>(std::llround(MelToHz(mel) / bin_hz));
     // Guarantee every band covers at least one STFT bin.
     const int min_edge = edges[static_cast<std::size_t>(b - 1)] + 1;
@@ -224,8 +227,8 @@ std::vector<float> ComputeBandPower(const Spectrogram& spec,
           static_cast<std::size_t>(mapping.freq_bins),
       0.0f);
   for (int f = 0; f < spec.num_frames; ++f) {
-    const std::size_t row =
-        static_cast<std::size_t>(f) * static_cast<std::size_t>(mapping.freq_bins);
+    const std::size_t row = static_cast<std::size_t>(f) *
+                            static_cast<std::size_t>(mapping.freq_bins);
     for (int b = 0; b < mapping.freq_bins; ++b) {
       const int k0 = mapping.band_start[static_cast<std::size_t>(b)];
       const int k1 = mapping.band_end[static_cast<std::size_t>(b)];
@@ -321,10 +324,10 @@ std::vector<float> ExpandAndNormalizeBandMasks(
     right_weight[static_cast<std::size_t>(k)] = t;
   }
 
-  const std::size_t band_plane =
-      static_cast<std::size_t>(num_frames) * static_cast<std::size_t>(freq_bins);
-  const std::size_t stft_plane =
-      static_cast<std::size_t>(num_frames) * static_cast<std::size_t>(stft_bins);
+  const std::size_t band_plane = static_cast<std::size_t>(num_frames) *
+                                 static_cast<std::size_t>(freq_bins);
+  const std::size_t stft_plane = static_cast<std::size_t>(num_frames) *
+                                 static_cast<std::size_t>(stft_bins);
   std::vector<float> full_masks(
       static_cast<std::size_t>(kNumStems) * stft_plane, 0.0f);
 
@@ -382,7 +385,8 @@ SpectralUNet::SpectralUNet(std::uint32_t seed, float leaky_alpha)
       dec2_act_(leaky_alpha),
       dec1_conv_(20, 8, 3, 1, 1, seed + 5u, "dec1.conv"),
       dec1_act_(leaky_alpha),
-      head_conv_(8, kNumStems, 1, 1, 0, seed + 6u, "head.conv") {}
+      head_conv_(8, kNumStems, 1, 1, 0, seed + 6u, "head.conv") {
+}
 
 Tensor SpectralUNet::Forward(const Tensor& input) {
   if (input.n <= 0 || input.c != 1 || input.h < 4 || input.w < 4 ||
@@ -476,7 +480,8 @@ void SpectralUNet::CopyWeightsTo(SpectralUNet& target) const {
   const auto src = Parameters();
   auto dst = target.Parameters();
   if (src.size() != dst.size()) {
-    throw std::runtime_error("SpectralUNet::CopyWeightsTo: param count mismatch.");
+    throw std::runtime_error(
+        "SpectralUNet::CopyWeightsTo: param count mismatch.");
   }
   for (std::size_t i = 0; i < src.size(); ++i) {
     dst[i]->value.data = src[i]->value.data;
@@ -502,7 +507,8 @@ void SpectralUNet::LoadWeights(const std::string& path) {
 UNetSeparator::UNetSeparator(UNetConfig config)
     : config_(config),
       mapping_(BuildBandMapping(config_)),
-      model_(42, config_.leaky_alpha) {}
+      model_(42, config_.leaky_alpha) {
+}
 
 UNetSeparator::UNetSeparator(const SpectralUNet& model, UNetConfig config)
     : config_(config),
@@ -576,14 +582,15 @@ StemSet UNetSeparator::Separate(const AudioBuffer& mix) const {
   const int patch_frames = config_.patch_frames;
   const std::vector<float> band_mag = ComputeJointBandMag(specs, mapping_);
 
-  // Copy weights into a local instance so Separate remains const and thread-safe.
+  // Copy weights into a local instance so Separate remains const and
+  // thread-safe.
   SpectralUNet local_net(42, model_.leaky_alpha());
   model_.CopyWeightsTo(local_net);
 
-  const std::size_t band_plane =
-      static_cast<std::size_t>(num_frames) * static_cast<std::size_t>(freq_bins);
-  std::vector<float> mask_accum(static_cast<std::size_t>(kNumStems) * band_plane,
-                                0.0f);
+  const std::size_t band_plane = static_cast<std::size_t>(num_frames) *
+                                 static_cast<std::size_t>(freq_bins);
+  std::vector<float> mask_accum(
+      static_cast<std::size_t>(kNumStems) * band_plane, 0.0f);
   std::vector<float> weight_accum(static_cast<std::size_t>(num_frames), 0.0f);
 
   std::vector<int> starts;
@@ -599,8 +606,9 @@ StemSet UNetSeparator::Separate(const AudioBuffer& mix) const {
 
   const std::vector<float> patch_window = MakePatchWindow(patch_frames);
   for (int start : starts) {
-    const Tensor patch_in = BuildNormalizedPatchInput(
-        band_mag, num_frames, start, patch_frames, freq_bins, config_.log_scale);
+    const Tensor patch_in =
+        BuildNormalizedPatchInput(band_mag, num_frames, start, patch_frames,
+                                  freq_bins, config_.log_scale);
     const Tensor patch_out = local_net.Forward(patch_in);
 
     const int valid_t = std::min(patch_frames, num_frames - start);
@@ -621,8 +629,8 @@ StemSet UNetSeparator::Separate(const AudioBuffer& mix) const {
   }
 
   for (int f = 0; f < num_frames; ++f) {
-    const float inv_w = 1.0f / std::max(weight_accum[static_cast<std::size_t>(f)],
-                                        config_.eps);
+    const float inv_w =
+        1.0f / std::max(weight_accum[static_cast<std::size_t>(f)], config_.eps);
     const std::size_t f_row =
         static_cast<std::size_t>(f) * static_cast<std::size_t>(freq_bins);
     for (int s = 0; s < kNumStems; ++s) {
@@ -633,8 +641,8 @@ StemSet UNetSeparator::Separate(const AudioBuffer& mix) const {
     }
   }
 
-  const std::vector<float> full_masks =
-      ExpandAndNormalizeBandMasks(mask_accum, num_frames, mapping_, config_.eps);
+  const std::vector<float> full_masks = ExpandAndNormalizeBandMasks(
+      mask_accum, num_frames, mapping_, config_.eps);
   const std::size_t stft_plane =
       static_cast<std::size_t>(num_frames) * static_cast<std::size_t>(num_bins);
   const int expected_padded_frames = static_cast<int>(padded_frames);
@@ -686,7 +694,8 @@ double EvaluateSdrDb(const AudioBuffer& ref, const AudioBuffer& est) {
     sig_energy += r * r;
     err_energy += diff * diff;
   }
-  return 10.0 * std::log10((sig_energy + kSdrEpsilon) / (err_energy + kSdrEpsilon));
+  return 10.0 *
+         std::log10((sig_energy + kSdrEpsilon) / (err_energy + kSdrEpsilon));
 }
 
 }  // namespace overtone::unet_separator

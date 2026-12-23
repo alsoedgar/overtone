@@ -1,22 +1,28 @@
 #include "overtone/separation/onnx_demucs_separator.h"
 
 #include <cmath>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
-#ifdef OVT_USE_ONNXRUNTIME
-#include "overtone/core/dsp.h"
+#include "overtone/core/onnx_ep.h"
 
+#ifdef OVT_USE_ONNXRUNTIME
 #include <onnxruntime_cxx_api.h>
 
 #include <algorithm>
 #include <array>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
 #include <limits>
+#include <unordered_map>
 #include <vector>
+
+#include "overtone/core/dsp.h"
 #endif
 
 namespace overtone::separation {
@@ -24,21 +30,51 @@ namespace overtone::separation {
 struct OnnxDemucsSeparator::Impl {
 #ifdef OVT_USE_ONNXRUNTIME
   Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "ovt_demucs"};
-  Ort::SessionOptions session_options;
-  Ort::Session session;
+  Ort::Session session{nullptr};
+  std::string active_provider = "CPU";
+  mutable std::mutex run_mutex;
   std::vector<std::string> input_names;
   std::vector<std::vector<std::int64_t>> input_shapes;
   std::vector<std::string> output_names;
 
-  explicit Impl(const std::string& model_path) : session(nullptr) {
-    session_options.SetGraphOptimizationLevel(
-        GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
+  static std::shared_ptr<Impl> GetCached(const std::string& model_path) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::string, std::shared_ptr<Impl>> cache;
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    auto it = cache.find(model_path);
+    if (it != cache.end()) return it->second;
+    auto created = std::make_shared<Impl>(model_path);
+    cache.emplace(model_path, created);
+    return created;
+  }
+
+  explicit Impl(const std::string& model_path) {
+    std::string attempted_provider = "CPU";
+    try {
+      Ort::SessionOptions opts;
+      overtone::core::ConfigureOnnxSessionOptions(&opts, false,
+                                                  &attempted_provider);
 #ifdef _WIN32
-    const std::wstring wide_path = std::filesystem::path(model_path).wstring();
-    session = Ort::Session(env, wide_path.c_str(), session_options);
+      const std::wstring wide_path =
+          std::filesystem::path(model_path).wstring();
+      session = Ort::Session(env, wide_path.c_str(), opts);
 #else
-    session = Ort::Session(env, model_path.c_str(), session_options);
+      session = Ort::Session(env, model_path.c_str(), opts);
 #endif
+      active_provider = attempted_provider;
+    } catch (...) {
+      if (attempted_provider == "CPU") throw;
+      Ort::SessionOptions cpu_opts;
+      overtone::core::ConfigureOnnxSessionOptions(&cpu_opts, true,
+                                                  &active_provider);
+#ifdef _WIN32
+      const std::wstring wide_path =
+          std::filesystem::path(model_path).wstring();
+      session = Ort::Session(env, wide_path.c_str(), cpu_opts);
+#else
+      session = Ort::Session(env, model_path.c_str(), cpu_opts);
+#endif
+    }
     Ort::AllocatorWithDefaultOptions allocator;
     const std::size_t num_inputs = session.GetInputCount();
     input_names.reserve(num_inputs);
@@ -85,7 +121,8 @@ OnnxDemucsSeparator::~OnnxDemucsSeparator() = default;
 OnnxDemucsSeparator::OnnxDemucsSeparator(OnnxDemucsSeparator&& other) noexcept
     : model_path_(std::move(other.model_path_)),
       config_(other.config_),
-      impl_(std::move(other.impl_)) {}
+      impl_(std::move(other.impl_)) {
+}
 
 OnnxDemucsSeparator& OnnxDemucsSeparator::operator=(
     OnnxDemucsSeparator&& other) noexcept {
@@ -105,19 +142,47 @@ bool OnnxDemucsSeparator::IsAvailable() {
 #endif
 }
 
+std::string OnnxDemucsSeparator::DetectExecutionProvider() {
+  return overtone::core::DetectOnnxExecutionProvider();
+}
+
+bool OnnxDemucsSeparator::IsGpuAvailable() {
+  return overtone::core::IsOnnxGpuAvailable();
+}
+
 std::string OnnxDemucsSeparator::Name() const { return "HTDemucs-ONNX"; }
+
+std::string OnnxDemucsSeparator::ActiveProvider() const {
+#ifdef OVT_USE_ONNXRUNTIME
+  {
+    std::lock_guard<std::mutex> lock(impl_mutex_);
+    if (impl_) return impl_->active_provider;
+  }
+  return overtone::core::DetectOnnxExecutionProvider();
+#else
+  return "none";
+#endif
+}
 
 overtone::core::StemSet OnnxDemucsSeparator::Separate(
     const overtone::core::AudioBuffer& mix) const {
+  return SeparateWithProgress(mix, {});
+}
+
+overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
+    const overtone::core::AudioBuffer& mix,
+    const std::function<void(int done, int total)>& on_progress) const {
 #ifdef OVT_USE_ONNXRUNTIME
   if (model_path_.empty()) {
     throw std::runtime_error("OnnxDemucsSeparator requires a valid model path");
   }
+  std::shared_ptr<Impl> impl;
   {
     std::lock_guard<std::mutex> lock(impl_mutex_);
     if (!impl_) {
-      impl_ = std::make_unique<Impl>(model_path_);
+      impl_ = Impl::GetCached(model_path_);
     }
+    impl = impl_;
   }
 
   // HTDemucs expects stereo audio at config_.sample_rate (default 44.1 kHz).
@@ -149,8 +214,8 @@ overtone::core::StemSet OnnxDemucsSeparator::Separate(
   constexpr int kStftHopSize = 1024;
   constexpr int kDefaultFreqBins = kStftFftSize / 2;  // 2048 (Nyquist dropped).
 
-  const std::size_t num_inputs = impl_->input_names.size();
-  if ((num_inputs != 1 && num_inputs != 2) || impl_->output_names.empty()) {
+  const std::size_t num_inputs = impl->input_names.size();
+  if ((num_inputs != 1 && num_inputs != 2) || impl->output_names.empty()) {
     throw std::runtime_error(
         "Loaded ONNX graph does not match a supported HTDemucs signature "
         "(expected 1 waveform input [1,2,T] or 2 external-STFT inputs "
@@ -164,20 +229,20 @@ overtone::core::StemSet OnnxDemucsSeparator::Separate(
   std::vector<const char*> in_ptrs;
 
   if (waveform_only) {
-    const auto& time_model_shape = impl_->input_shapes[0];
+    const auto& time_model_shape = impl->input_shapes[0];
     if (time_model_shape.size() != 3 ||
         (time_model_shape[0] > 0 && time_model_shape[0] != 1) ||
         (time_model_shape[1] > 0 && time_model_shape[1] != 2)) {
       throw std::runtime_error(
           "ONNX waveform separator input must have shape [1,2,T]");
     }
-    in_ptrs.push_back(impl_->input_names[0].c_str());
+    in_ptrs.push_back(impl->input_names[0].c_str());
   } else {
     // Match inputs by tensor rank so reversed [freq, time] exports still work.
     bool found_time = false;
     bool found_freq = false;
-    for (std::size_t i = 0; i < impl_->input_shapes.size(); ++i) {
-      const auto& shape = impl_->input_shapes[i];
+    for (std::size_t i = 0; i < impl->input_shapes.size(); ++i) {
+      const auto& shape = impl->input_shapes[i];
       if (shape.size() == 3 && !found_time) {
         time_idx = i;
         found_time = true;
@@ -191,13 +256,13 @@ overtone::core::StemSet OnnxDemucsSeparator::Separate(
           "Loaded ONNX graph does not match expected external-STFT I/O "
           "signature (requires 3D time [1,2,T] and 4D freq [1,4,B,F] inputs)");
     }
-    const auto& time_model_shape = impl_->input_shapes[time_idx];
+    const auto& time_model_shape = impl->input_shapes[time_idx];
     if ((time_model_shape[0] > 0 && time_model_shape[0] != 1) ||
         (time_model_shape[1] > 0 && time_model_shape[1] != 2)) {
       throw std::runtime_error(
           "ONNX separator time input must have shape [1,2,T]");
     }
-    const auto& freq_model_shape = impl_->input_shapes[freq_idx];
+    const auto& freq_model_shape = impl->input_shapes[freq_idx];
     if ((freq_model_shape[0] > 0 && freq_model_shape[0] != 1) ||
         (freq_model_shape[1] > 0 && freq_model_shape[1] != 4)) {
       throw std::runtime_error(
@@ -212,20 +277,20 @@ overtone::core::StemSet OnnxDemucsSeparator::Separate(
       }
       expected_bins = static_cast<int>(freq_model_shape[2]);
     }
-    in_ptrs.push_back(impl_->input_names[time_idx].c_str());
-    in_ptrs.push_back(impl_->input_names[freq_idx].c_str());
+    in_ptrs.push_back(impl->input_names[time_idx].c_str());
+    in_ptrs.push_back(impl->input_names[freq_idx].c_str());
   }
 
   std::vector<const char*> out_ptrs;
-  out_ptrs.reserve(impl_->output_names.size());
-  for (const auto& name : impl_->output_names) out_ptrs.push_back(name.c_str());
+  out_ptrs.reserve(impl->output_names.size());
+  for (const auto& name : impl->output_names) out_ptrs.push_back(name.c_str());
 
   const overtone::core::AudioBuffer working =
       (mix.sample_rate == config_.sample_rate)
           ? mix
           : overtone::core::ResampleAudio(mix, config_.sample_rate);
   const std::size_t in_frames = working.num_frames();
-  const std::int64_t model_seg_len = impl_->input_shapes[time_idx][2];
+  const std::int64_t model_seg_len = impl->input_shapes[time_idx][2];
   const std::size_t seg_len =
       (model_seg_len > 0) ? static_cast<std::size_t>(model_seg_len)
                           : static_cast<std::size_t>(config_.segment_samples);
@@ -264,16 +329,39 @@ overtone::core::StemSet OnnxDemucsSeparator::Separate(
     }
   }
 
-  for (std::size_t start = 0; start < in_frames; start += step) {
+  // Precompute STFT plan, periodic Hann window, and reusable scratch buffers
+  // once so the segment loop performs zero per-segment heap allocations.
+  constexpr std::size_t kFftSize = static_cast<std::size_t>(kStftFftSize);
+  constexpr std::size_t kHopSize = static_cast<std::size_t>(kStftHopSize);
+  const std::size_t stft_frames =
+      (seg_len <= kFftSize) ? 1u : (1u + (seg_len - 1u) / kHopSize);
+  const std::size_t bins_sz = static_cast<std::size_t>(expected_bins);
+  std::vector<float> hann_window;
+  overtone::core::FftPlan fft_plan(kFftSize);
+  std::vector<float> windowed;
+  std::vector<std::complex<float>> bins;
+  std::vector<float> freq_input;
+  if (!waveform_only) {
+    hann_window = overtone::core::MakeWindow(
+        kStftFftSize, overtone::core::WindowType::kHann, true);
+    windowed.assign(kFftSize, 0.0f);
+    bins.assign(kFftSize / 2u + 1u, {0.0f, 0.0f});
+    freq_input.assign(4u * bins_sz * stft_frames, 0.0f);
+  }
+  const std::array<std::int64_t, 3> time_shape = {
+      1, 2, static_cast<std::int64_t>(seg_len)};
+  const std::array<std::int64_t, 4> freq_shape = {
+      1, 4, expected_bins, static_cast<std::int64_t>(stft_frames)};
+  const std::size_t plane = bins_sz * stft_frames;
+  const int total_segs = static_cast<int>((in_frames + step - 1u) / step);
+  int seg_idx = 0;
+
+  for (std::size_t start = 0; start < in_frames; start += step, ++seg_idx) {
     for (std::size_t i = 0; i < seg_len; ++i) {
       time_input[i] = stereo_at(start + i, 0);
       time_input[seg_len + i] = stereo_at(start + i, 1);
     }
 
-    const std::array<std::int64_t, 3> time_shape = {
-        1, 2, static_cast<std::int64_t>(seg_len)};
-    std::vector<float> freq_input;
-    std::array<std::int64_t, 4> freq_shape = {1, 4, expected_bins, 0};
     std::vector<Ort::Value> inputs;
     inputs.reserve(num_inputs);
     inputs.push_back(Ort::Value::CreateTensor<float>(
@@ -281,55 +369,41 @@ overtone::core::StemSet OnnxDemucsSeparator::Separate(
         time_shape.size()));
 
     if (!waveform_only) {
-      overtone::core::AudioBuffer seg_l;
-      seg_l.sample_rate = config_.sample_rate;
-      seg_l.channels = 1;
-      seg_l.samples.assign(time_input.begin(),
-                           time_input.begin() +
-                               static_cast<std::ptrdiff_t>(seg_len));
-      overtone::core::AudioBuffer seg_r;
-      seg_r.sample_rate = config_.sample_rate;
-      seg_r.channels = 1;
-      seg_r.samples.assign(time_input.begin() +
-                               static_cast<std::ptrdiff_t>(seg_len),
-                           time_input.end());
-
-      const overtone::core::Spectrogram spec_l = overtone::core::Stft(
-          seg_l, kStftFftSize, kStftHopSize, overtone::core::WindowType::kHann);
-      const overtone::core::Spectrogram spec_r = overtone::core::Stft(
-          seg_r, kStftFftSize, kStftHopSize, overtone::core::WindowType::kHann);
-      if (spec_l.num_frames <= 0 || spec_l.num_frames != spec_r.num_frames ||
-          spec_l.num_bins < expected_bins || spec_r.num_bins < expected_bins) {
-        throw std::runtime_error(
-            "STFT dimensions do not match ONNX separator freq input shape");
-      }
-      const std::size_t num_frames =
-          static_cast<std::size_t>(spec_l.num_frames);
-      const std::size_t bins_sz = static_cast<std::size_t>(expected_bins);
-      freq_input.assign(4u * bins_sz * num_frames, 0.0f);
-      const std::size_t plane = bins_sz * num_frames;
-      for (int f = 0; f < spec_l.num_frames; ++f) {
-        for (int b = 0; b < expected_bins; ++b) {
-          const std::size_t dst =
-              static_cast<std::size_t>(b) * num_frames +
-              static_cast<std::size_t>(f);
-          const auto cl = spec_l.at(f, b);
-          const auto cr = spec_r.at(f, b);
-          freq_input[0 * plane + dst] = cl.real();
-          freq_input[1 * plane + dst] = cl.imag();
-          freq_input[2 * plane + dst] = cr.real();
-          freq_input[3 * plane + dst] = cr.imag();
+      for (std::size_t ch = 0; ch < 2u; ++ch) {
+        const float* src = time_input.data() + ch * seg_len;
+        const std::size_t re_plane = (ch * 2u) * plane;
+        const std::size_t im_plane = (ch * 2u + 1u) * plane;
+        for (std::size_t f = 0; f < stft_frames; ++f) {
+          const std::size_t f_start = f * kHopSize;
+          const std::size_t copy_n =
+              (f_start < seg_len) ? std::min(kFftSize, seg_len - f_start) : 0u;
+          for (std::size_t i = 0; i < copy_n; ++i) {
+            windowed[i] = src[f_start + i] * hann_window[i];
+          }
+          if (copy_n < kFftSize) {
+            std::fill(windowed.begin() + static_cast<std::ptrdiff_t>(copy_n),
+                      windowed.end(), 0.0f);
+          }
+          fft_plan.ExecuteReal(windowed.data(), bins.data());
+          for (std::size_t b = 0; b < bins_sz; ++b) {
+            const std::size_t dst = b * stft_frames + f;
+            freq_input[re_plane + dst] = bins[b].real();
+            freq_input[im_plane + dst] = bins[b].imag();
+          }
         }
       }
-      freq_shape[3] = static_cast<std::int64_t>(num_frames);
       inputs.push_back(Ort::Value::CreateTensor<float>(
           mem_info, freq_input.data(), freq_input.size(), freq_shape.data(),
           freq_shape.size()));
     }
 
-    auto outputs = impl_->session.Run(Ort::RunOptions{nullptr}, in_ptrs.data(),
-                                      inputs.data(), inputs.size(),
-                                      out_ptrs.data(), out_ptrs.size());
+    std::vector<Ort::Value> outputs;
+    {
+      std::lock_guard<std::mutex> run_lock(impl->run_mutex);
+      outputs = impl->session.Run(Ort::RunOptions{nullptr}, in_ptrs.data(),
+                                  inputs.data(), inputs.size(), out_ptrs.data(),
+                                  out_ptrs.size());
+    }
     if (outputs.empty()) {
       throw std::runtime_error(
           "OnnxDemucsSeparator ONNX session returned no outputs");
@@ -394,6 +468,9 @@ overtone::core::StemSet OnnxDemucsSeparator::Separate(
         }
       }
     }
+    if (on_progress) {
+      on_progress(seg_idx + 1, total_segs);
+    }
   }
 
   if (num_stems != 4u && num_stems != 6u) {
@@ -440,6 +517,7 @@ overtone::core::StemSet OnnxDemucsSeparator::Separate(
   return stems;
 #else
   (void)mix;
+  (void)on_progress;
   throw std::runtime_error(
       "OnnxDemucsSeparator is disabled in this build. Rebuild with "
       "-DOVERTONE_USE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=<path> and supply "

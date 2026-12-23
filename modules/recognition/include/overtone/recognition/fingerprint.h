@@ -1,10 +1,10 @@
 #ifndef OVT_RECOGNITION_FINGERPRINT_H_
 #define OVT_RECOGNITION_FINGERPRINT_H_
 
-#include "overtone/core/types.h"
-
 #include <cstdint>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::recognition {
 
@@ -12,7 +12,7 @@ inline constexpr int kHashFreqBits = 10;
 inline constexpr int kHashTimeDeltaBits = 12;
 inline constexpr std::uint32_t kHashFreqMask = (1u << kHashFreqBits) - 1u;
 inline constexpr std::uint32_t kHashTimeDeltaMask =
-    (1u << kHashTimeDeltaBits) - 1u;
+    (1u << kHashTimeDeltaBits) - 1u;  // NOLINT(whitespace/indent_namespace)
 
 struct FingerprintConfig {
   int target_sample_rate = 11025;
@@ -71,8 +71,9 @@ void ValidateFingerprintConfig(const FingerprintConfig& config);
 
 // Picks 2D local-maxima constellation landmarks within the configured radius,
 // applying a peak-relative dB floor and per-frame top-K cap.
-std::vector<SpectrogramPeak> ExtractPeaks(const overtone::core::Spectrogram& spec,
-                                          const FingerprintConfig& config = {});
+std::vector<SpectrogramPeak> ExtractPeaks(
+    const overtone::core::Spectrogram& spec,
+    const FingerprintConfig& config = {});
 
 // Pairs anchor landmarks with forward target-zone peaks into landmark hashes.
 std::vector<HashEntry> PairPeaksIntoHashes(
@@ -80,7 +81,8 @@ std::vector<HashEntry> PairPeaksIntoHashes(
     const FingerprintConfig& config = {});
 
 std::vector<HashEntry> GenerateFingerprints(
-    const overtone::core::AudioBuffer& audio, const FingerprintConfig& config = {});
+    const overtone::core::AudioBuffer& audio,
+    const FingerprintConfig& config = {});
 
 }  // namespace overtone::recognition
 

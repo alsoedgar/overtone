@@ -1,9 +1,10 @@
 #ifndef OVT_NOTATION_QUANTIZER_H_
 #define OVT_NOTATION_QUANTIZER_H_
 
-#include "overtone/core/types.h"
 
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::notation {
 

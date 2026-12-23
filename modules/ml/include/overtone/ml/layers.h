@@ -1,12 +1,13 @@
 #ifndef OVT_ML_LAYERS_H_
 #define OVT_ML_LAYERS_H_
 
-#include "overtone/ml/tensor.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "overtone/ml/tensor.h"
 
 namespace overtone::ml {
 

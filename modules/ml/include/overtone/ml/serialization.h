@@ -1,10 +1,11 @@
 #ifndef OVT_ML_SERIALIZATION_H_
 #define OVT_ML_SERIALIZATION_H_
 
-#include "overtone/ml/tensor.h"
 
 #include <string>
 #include <vector>
+
+#include "overtone/ml/tensor.h"
 
 namespace overtone::ml {
 

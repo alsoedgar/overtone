@@ -8,6 +8,7 @@
 #include <map>
 #include <numeric>
 #include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -79,7 +80,8 @@ SpelledPitch SpellMidiPitch(int midi_pitch, bool use_flats) {
 
 std::vector<DurationSpec> BuildDurationTable(int divisions) {
   std::vector<DurationSpec> table;
-  auto add = [&](int num, int den, const char* type, bool dotted, bool triplet) {
+  auto add = [&](int num, int den, const char* type, bool dotted,
+                 bool triplet) {
     const int scaled = divisions * num;
     if (scaled > 0 && scaled % den == 0) {
       table.push_back(DurationSpec{scaled / den, type, dotted, triplet});
@@ -114,8 +116,8 @@ std::vector<DurationSpec> BuildDurationTable(int divisions) {
   return table;
 }
 
-std::vector<DurationSpec> DecomposeDuration(int ticks,
-                                            const std::vector<DurationSpec>& table) {
+std::vector<DurationSpec> DecomposeDuration(
+    int ticks, const std::vector<DurationSpec>& table) {
   std::vector<DurationSpec> parts;
   int rem = ticks;
   while (rem > 0) {
@@ -216,8 +218,8 @@ void EmitHarmony(std::ostringstream& out, const ChordEvent& chord,
     out << "          <root-alter>" << root.alter << "</root-alter>\n";
   }
   out << "        </root>\n"
-      << "        <kind>" << EscapeXml(ChordQualityToMusicXmlKind(chord.quality))
-      << "</kind>\n";
+      << "        <kind>"
+      << EscapeXml(ChordQualityToMusicXmlKind(chord.quality)) << "</kind>\n";
   if (chord.bass_pitch_class >= 0) {
     const int bass_pc =
         overtone::core::MidiToPitchClass(chord.bass_pitch_class);
@@ -269,7 +271,8 @@ using TabLookupKey = std::pair<int, int>;  // (tick, midi_pitch)
 
 void EmitNoteSegments(std::ostringstream& out, const QuantizedNote& qn,
                       int voice, bool is_chord, bool use_flats,
-                      bool include_tab, const overtone::core::TabNote* tab_match,
+                      bool include_tab,
+                      const overtone::core::TabNote* tab_match,
                       const std::vector<DurationSpec>& dur_table) {
   const auto parts = DecomposeDuration(qn.duration_ticks, dur_table);
   const SpelledPitch sp = SpellMidiPitch(qn.midi_pitch, use_flats);
@@ -315,7 +318,8 @@ void EmitNoteSegments(std::ostringstream& out, const QuantizedNote& qn,
       }
       if (has_tab) {
         out << "          <technical>\n"
-            << "            <string>" << tab_match->string_number << "</string>\n"
+            << "            <string>" << tab_match->string_number
+            << "</string>\n"
             << "            <fret>" << tab_match->fret << "</fret>\n"
             << "          </technical>\n";
       }
@@ -363,10 +367,12 @@ void EmitAttributes(std::ostringstream& out, const QuantizedScore& score,
     const int num_strings = static_cast<int>(options.tuning.open_midi.size());
     out << "        <staff-details lines=\"" << num_strings << "\">\n"
         << "          <staff-lines>" << num_strings << "</staff-lines>\n";
-    // MusicXML <staff-tuning line="1"> corresponds to the lowest-pitched string.
+    // MusicXML <staff-tuning line="1"> corresponds to the lowest-pitched
+    // string.
     for (int line = 1; line <= num_strings; ++line) {
       const int midi =
-          options.tuning.open_midi[static_cast<std::size_t>(num_strings - line)];
+          options.tuning
+              .open_midi[static_cast<std::size_t>(num_strings - line)];
       const SpelledPitch sp = SpellMidiPitch(midi, use_flats);
       out << "          <staff-tuning line=\"" << line << "\">\n"
           << "            <tuning-step>" << sp.step << "</tuning-step>\n";
@@ -384,9 +390,10 @@ void EmitAttributes(std::ostringstream& out, const QuantizedScore& score,
 
 }  // namespace
 
-std::string RenderMusicXml(const QuantizedScore& score,
-                           const std::vector<overtone::core::TabNote>& tab_notes,
-                           const MusicXmlOptions& options) {
+std::string RenderMusicXml(
+    const QuantizedScore& score,
+    const std::vector<overtone::core::TabNote>& tab_notes,
+    const MusicXmlOptions& options) {
   const int divisions = std::max(1, score.divisions);
   const int beats = std::max(1, score.time_signature.numerator);
   const int beat_type = std::max(1, score.time_signature.denominator);
@@ -404,7 +411,8 @@ std::string RenderMusicXml(const QuantizedScore& score,
   }
   std::map<TabLookupKey, std::size_t> tab_cursor;
 
-  auto find_tab = [&](const QuantizedNote& qn) -> const overtone::core::TabNote* {
+  auto find_tab =
+      [&](const QuantizedNote& qn) -> const overtone::core::TabNote* {
     const TabLookupKey key{qn.start_tick, qn.midi_pitch};
     const auto it = tab_map.find(key);
     if (it != tab_map.end() && !it->second.empty()) {
@@ -412,7 +420,8 @@ std::string RenderMusicXml(const QuantizedScore& score,
       if (idx < it->second.size()) return it->second[idx++];
       return it->second.back();
     }
-    // Fall back to octave-folded entries produced when pitches lie outside tuning.
+    // Fall back to octave-folded entries produced when pitches lie outside
+    // tuning.
     for (int shift : {12, -12, 24, -24}) {
       const TabLookupKey folded{qn.start_tick, qn.midi_pitch + shift};
       const auto fit = tab_map.find(folded);
@@ -457,8 +466,8 @@ std::string RenderMusicXml(const QuantizedScore& score,
           !std::isfinite(ch.start_sec)) {
         continue;
       }
-      const int tick =
-          std::max(0, static_cast<int>(std::llround(ch.start_sec * ticks_per_sec)));
+      const int tick = std::max(
+          0, static_cast<int>(std::llround(ch.start_sec * ticks_per_sec)));
       const int m_num = tick / ticks_per_measure + 1;
       const int local = tick % ticks_per_measure;
       chords_by_measure[m_num].push_back(MeasureChord{local, &ch});
@@ -573,8 +582,8 @@ std::string RenderMusicXml(const QuantizedScore& score,
         ++chord_idx;
       }
 
-      const int primary_dur =
-          std::clamp(group[0].duration_ticks, 1, ticks_per_measure - local_start);
+      const int primary_dur = std::clamp(group[0].duration_ticks, 1,
+                                         ticks_per_measure - local_start);
       QuantizedNote primary = group[0];
       primary.duration_ticks = primary_dur;
       EmitNoteSegments(out, primary, 1, false, use_flats, options.include_tab,
@@ -584,8 +593,8 @@ std::string RenderMusicXml(const QuantizedScore& score,
       int alt_voice = 2;
       for (std::size_t k = 1; k < group.size(); ++k) {
         QuantizedNote note_k = group[k];
-        note_k.duration_ticks =
-            std::clamp(note_k.duration_ticks, 1, ticks_per_measure - local_start);
+        note_k.duration_ticks = std::clamp(note_k.duration_ticks, 1,
+                                           ticks_per_measure - local_start);
         if (note_k.duration_ticks == primary_dur) {
           EmitNoteSegments(out, note_k, 1, true, use_flats, options.include_tab,
                            find_tab(group[k]), dur_table);
@@ -610,7 +619,8 @@ std::string RenderMusicXml(const QuantizedScore& score,
 
       if (emit_chords && chord_idx < m_chords.size() &&
           m_chords[chord_idx].local_tick < cursor) {
-        // Place mid-note harmonies using backup/forward so note durations stay intact.
+        // Place mid-note harmonies using backup/forward so note durations stay
+        // intact.
         const int next_onset =
             (i < notes.size())
                 ? std::clamp(notes[i].start_tick - measure_start, 0,

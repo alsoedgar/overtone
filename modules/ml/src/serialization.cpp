@@ -6,6 +6,9 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace overtone::ml {
 namespace {
@@ -158,9 +161,9 @@ void LoadWeights(const std::string& path, std::vector<Parameter*>& params) {
       throw std::runtime_error("LoadWeights: failed to read parameter name.");
     }
     if (name != p->name) {
-      throw std::runtime_error("LoadWeights: parameter name mismatch at index " +
-                               std::to_string(i) + " (expected '" + p->name +
-                               "', got '" + name + "').");
+      throw std::runtime_error(
+          "LoadWeights: parameter name mismatch at index " + std::to_string(i) +
+          " (expected '" + p->name + "', got '" + name + "').");
     }
 
     const std::int32_t n = ReadI32Le(in, "shape.n");

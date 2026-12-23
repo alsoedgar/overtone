@@ -1,10 +1,10 @@
 #include "overtone/transcription/onset_detector.h"
 
-#include "overtone/core/dsp.h"
-
 #include <algorithm>
 #include <cstddef>
 #include <vector>
+
+#include "overtone/core/dsp.h"
 
 namespace overtone::transcription {
 
@@ -27,11 +27,13 @@ std::vector<double> DetectOnsets(const overtone::core::AudioBuffer& audio,
   // while preserving true attack peaks.
   std::vector<float> flux(static_cast<std::size_t>(n), 0.0f);
   for (int i = 0; i < n; ++i) {
-    const float prev = (i > 0) ? raw_flux[static_cast<std::size_t>(i - 1)] : 0.0f;
+    const float prev =
+        (i > 0) ? raw_flux[static_cast<std::size_t>(i - 1)] : 0.0f;
     const float cur = raw_flux[static_cast<std::size_t>(i)];
     const float next =
         (i + 1 < n) ? raw_flux[static_cast<std::size_t>(i + 1)] : 0.0f;
-    flux[static_cast<std::size_t>(i)] = 0.25f * prev + 0.5f * cur + 0.25f * next;
+    flux[static_cast<std::size_t>(i)] =
+        0.25f * prev + 0.5f * cur + 0.25f * next;
   }
 
   const float max_flux = *std::max_element(flux.begin(), flux.end());
@@ -91,7 +93,8 @@ std::vector<double> DetectOnsets(const overtone::core::AudioBuffer& audio,
     const float cur = flux[static_cast<std::size_t>(i)];
     if (cur <= threshold[static_cast<std::size_t>(i)]) continue;
     const float prev = flux[static_cast<std::size_t>(i - 1)];
-    const float next = (i + 1 < n) ? flux[static_cast<std::size_t>(i + 1)] : 0.0f;
+    const float next =
+        (i + 1 < n) ? flux[static_cast<std::size_t>(i + 1)] : 0.0f;
     if (!(cur > prev && cur >= next)) continue;
 
     // Release ramps create broadband flux while total energy collapses.
@@ -108,7 +111,8 @@ std::vector<double> DetectOnsets(const overtone::core::AudioBuffer& audio,
       ++count_after;
     }
     if (count_before > 0 && count_after > 0) {
-      const float mean_before = energy_before / static_cast<float>(count_before);
+      const float mean_before =
+          energy_before / static_cast<float>(count_before);
       const float mean_after = energy_after / static_cast<float>(count_after);
       if (mean_before > 1e-6f && mean_after < 0.7f * mean_before) continue;
     }

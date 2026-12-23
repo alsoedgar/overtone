@@ -21,16 +21,19 @@ constexpr const char* kIvory = "\x1b[38;5;252m";
 
 constexpr std::array<const char*, 8> kUtf8Blocks = {
     "\xe2\x96\x81", "\xe2\x96\x82", "\xe2\x96\x83", "\xe2\x96\x84",
-    "\xe2\x96\x85", "\xe2\x96\x86", "\xe2\x96\x87", "\xe2\x96\x88"};
-constexpr std::array<char, 8> kAsciiLevels = {'.', ':', '-', '=', '+', '*', '#',
-                                              '@'};
+    "\xe2\x96\x85", "\xe2\x96\x86", "\xe2\x96\x87", "\xe2\x96\x88",
+};
+constexpr std::array<char, 8> kAsciiLevels = {
+    '.', ':', '-', '=', '+', '*', '#', '@',
+};
 
 std::string Color(const RenderOptions& opts, const char* code) {
   return opts.use_ansi ? std::string(code) : std::string();
 }
 
 std::string FormatTime(double sec) {
-  const int total_tenths = std::max(0, static_cast<int>(std::llround(sec * 10.0)));
+  const int total_tenths =
+      std::max(0, static_cast<int>(std::llround(sec * 10.0)));
   const int mins = total_tenths / 600;
   const int secs = (total_tenths / 10) % 60;
   const int tenths = total_tenths % 10;
@@ -43,9 +46,8 @@ std::string FormatTime(double sec) {
 std::string HorizontalBar(float ratio, int width, bool use_utf8,
                           char fill_ascii = '#') {
   const float r = std::clamp(ratio, 0.0f, 1.0f);
-  const int filled =
-      std::clamp(static_cast<int>(std::lround(r * static_cast<float>(width))), 0,
-                 width);
+  const int filled = std::clamp(
+      static_cast<int>(std::lround(r * static_cast<float>(width))), 0, width);
   std::string out;
   for (int i = 0; i < width; ++i) {
     if (i < filled) {
@@ -65,7 +67,8 @@ std::string CentsNeedle(double cents_error, int width) {
       total - 1);
   std::string out(static_cast<std::size_t>(total), '-');
   out[static_cast<std::size_t>(half)] = '|';
-  out[static_cast<std::size_t>(pos)] = (std::abs(cents_error) <= 10.0) ? '*' : 'o';
+  out[static_cast<std::size_t>(pos)] =
+      (std::abs(cents_error) <= 10.0) ? '*' : 'o';
   return "[" + out + "]";
 }
 
@@ -121,8 +124,9 @@ std::string RepeatUtf8(const char* glyph, int count) {
   return out;
 }
 
-std::string RenderSnapshotFrame(const overtone::analysis::AnalysisSnapshot& snap,
-                                const RenderOptions& options) {
+std::string RenderSnapshotFrame(
+    const overtone::analysis::AnalysisSnapshot& snap,
+    const RenderOptions& options) {
   const int width = std::clamp(options.width_cols, 48, 160);
   const bool utf8 = options.use_utf8;
   const std::string rule(static_cast<std::size_t>(width), '-');
@@ -191,11 +195,12 @@ std::string RenderSnapshotFrame(const overtone::analysis::AnalysisSnapshot& snap
         if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
       }
       label.resize(std::min<std::size_t>(label.size(), 6));
-      const char* scol = (st.name == "vocals")
-                             ? kAmber
-                             : ((st.name == "bass")
-                                    ? kCopper
-                                    : ((st.name == "drums") ? kOxblood : kGreen));
+      const char* scol =
+          (st.name == "vocals")
+              ? kAmber
+              : ((st.name == "bass")
+                     ? kCopper
+                     : ((st.name == "drums") ? kOxblood : kGreen));
       out << "  " << std::left << std::setw(6) << label << std::right << ' '
           << Color(options, scol)
           << HorizontalBar(std::clamp((st.db_fs + 60.0f) / 60.0f, 0.0f, 1.0f),
@@ -209,8 +214,8 @@ std::string RenderSnapshotFrame(const overtone::analysis::AnalysisSnapshot& snap
   // Log-frequency spectrum bars.
   if (options.show_spectrum && !snap.spectrum.fft_db.empty()) {
     out << Color(options, kDim) << rule << Color(options, kReset) << "\n";
-    const int spec_w = std::clamp(width - 10, 24,
-                                  static_cast<int>(snap.spectrum.fft_db.size()));
+    const int spec_w = std::clamp(
+        width - 10, 24, static_cast<int>(snap.spectrum.fft_db.size()));
     std::string row_top;
     std::string row_bot;
     for (int i = 0; i < spec_w; ++i) {
@@ -221,21 +226,31 @@ std::string RenderSnapshotFrame(const overtone::analysis::AnalysisSnapshot& snap
       const float norm = std::clamp((snap.spectrum.fft_db[idx] + 72.0f) / 66.0f,
                                     0.0f, 1.0f);
       const float scaled = norm * 16.0f;
-      const int top_lvl = std::clamp(static_cast<int>(std::floor(scaled - 8.0f)), 0, 8);
-      const int bot_lvl = std::clamp(static_cast<int>(std::floor(scaled)), 0, 8);
-      row_top += (top_lvl > 0)
-                     ? (utf8 ? kUtf8Blocks[static_cast<std::size_t>(top_lvl - 1)]
-                             : std::string(1, kAsciiLevels[static_cast<std::size_t>(top_lvl - 1)]))
-                     : " ";
-      row_bot += (bot_lvl > 0)
-                     ? (utf8 ? kUtf8Blocks[static_cast<std::size_t>(bot_lvl - 1)]
-                             : std::string(1, kAsciiLevels[static_cast<std::size_t>(bot_lvl - 1)]))
-                     : (utf8 ? "\xe2\x96\x81" : ".");
+      const int top_lvl =
+          std::clamp(static_cast<int>(std::floor(scaled - 8.0f)), 0, 8);
+      const int bot_lvl =
+          std::clamp(static_cast<int>(std::floor(scaled)), 0, 8);
+      row_top +=
+          (top_lvl > 0)
+              ? (utf8
+                     ? kUtf8Blocks[static_cast<std::size_t>(top_lvl - 1)]
+                     : std::string(
+                           1,
+                           kAsciiLevels[static_cast<std::size_t>(top_lvl - 1)]))
+              : " ";
+      row_bot +=
+          (bot_lvl > 0)
+              ? (utf8
+                     ? kUtf8Blocks[static_cast<std::size_t>(bot_lvl - 1)]
+                     : std::string(
+                           1,
+                           kAsciiLevels[static_cast<std::size_t>(bot_lvl - 1)]))
+              : (utf8 ? "\xe2\x96\x81" : ".");
     }
-    out << "SPEC  " << Color(options, kAmber) << row_top << Color(options, kReset)
-        << "\n";
-    out << "40Hz  " << Color(options, kGreen) << row_bot << Color(options, kReset)
-        << " 8k\n";
+    out << "SPEC  " << Color(options, kAmber) << row_top
+        << Color(options, kReset) << "\n";
+    out << "40Hz  " << Color(options, kGreen) << row_bot
+        << Color(options, kReset) << " 8k\n";
   }
 
   // Stage 3: Dominant frequencies in Hz with cents offset + active notes.
@@ -244,7 +259,8 @@ std::string RenderSnapshotFrame(const overtone::analysis::AnalysisSnapshot& snap
     out << Color(options, kDim)
         << "FREQS  Hz         Note   Cents             Delta     dBFS"
         << Color(options, kReset) << "\n";
-    const std::size_t max_rows = std::min<std::size_t>(5, snap.dominant_freqs.size());
+    const std::size_t max_rows =
+        std::min<std::size_t>(5, snap.dominant_freqs.size());
     for (std::size_t i = 0; i < max_rows; ++i) {
       const auto& df = snap.dominant_freqs[i];
       out << "       " << std::setw(8) << std::fixed << std::setprecision(1)
@@ -265,7 +281,8 @@ std::string RenderSnapshotFrame(const overtone::analysis::AnalysisSnapshot& snap
           << '(' << std::fixed << std::setprecision(0) << an.freq_hz << "Hz) ";
       if (++shown >= 8) break;
     }
-    if (shown == 0) out << Color(options, kDim) << "--" << Color(options, kReset);
+    if (shown == 0)
+      out << Color(options, kDim) << "--" << Color(options, kReset);
     out << "\n";
   }
 

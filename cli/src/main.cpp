@@ -39,6 +39,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -51,6 +52,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32) && defined(OVT_BUILD_WEB)
@@ -125,7 +127,7 @@ void OnStopSignal(int /*signum*/) { g_stop_requested.store(true); }
 int ParseStrictInt(const std::string& s, const std::string& flag, int min_v,
                    int max_v) {
   std::size_t idx = 0;
-  long long v = 0;
+  std::int64_t v = 0;
   try {
     v = std::stoll(s, &idx, 10);
   } catch (const std::exception&) {
@@ -523,24 +525,25 @@ void PrintUsage() {
       << "  overtone transcribe <input_audio> <out_midi> "
          "[--backend yin|poly|cnn|onnx] [--model path]\n"
       << "  overtone score <input_audio> <out_musicxml> "
-         "[--instrument guitar|dropd|bass|ukulele] "
+         "[--instrument guitar|dropd|bass|ukulele|vocals|piano|full] "
          "[--backend yin|poly|cnn|onnx] [--model path] [--chords]\n"
       << "  overtone pipeline <input_audio> <out_dir> "
-         "[--instrument guitar|dropd|bass|ukulele] [--sep hpss|unet|onnx] "
+         "[--instrument guitar|dropd|bass|ukulele|vocals|piano|full] "
+         "[--sep hpss|unet|onnx] "
          "[--transcribe yin|poly|cnn|onnx] [--sep-model path] "
          "[--transcribe-model path] [--chords]\n"
       << "  overtone live [<input_audio> | --input mic|loopback [--device N]] "
          "[--viz ansi|plain] [--no-color] [--no-tab] "
          "[--sep hpss|unet|onnx] [--sep-model path] "
          "[--transcribe yin|poly|cnn|onnx] [--transcribe-model path] "
-         "[--instrument guitar|dropd|bass|ukulele] [--fps N] "
+         "[--instrument guitar|dropd|bass|ukulele|vocals|piano|full] [--fps N] "
          "[--window-sec F] [--speed F] [--loop] [--json-out path|-] "
          "[--max-frames N]\n"
       << "  overtone serve [input_audio] [--host 127.0.0.1] [--port 8765] "
          "[--no-open] [--no-ytdlp] [--ytdlp-path path] [--ffmpeg-path path] "
          "[--sep hpss|unet|onnx] [--sep-model path] "
          "[--transcribe yin|poly|cnn|onnx] [--transcribe-model path] "
-         "[--instrument guitar|dropd|bass|ukulele] [--fps N] "
+         "[--instrument guitar|dropd|bass|ukulele|vocals|piano|full] [--fps N] "
          "[--window-sec F]\n"
       << "  overtone demo <out_dir>\n"
       << "\nNote: WAV is supported natively; MP3/FLAC/OGG/M4A use ffmpeg if "
@@ -1143,10 +1146,29 @@ int CmdServe(int argc, char** argv) {
       false,
       cfg.transcriber_backend == "onnx" ? explicit_tr_model : std::string{});
   {
+    std::vector<fs::path> candidates;
     std::error_code dist_ec;
-    const fs::path dist_cand = fs::current_path(dist_ec) / "web" / "dist";
-    if (!dist_ec && fs::exists(dist_cand / "index.html", dist_ec)) {
-      wcfg.web_dist_dir = dist_cand.string();
+    const fs::path cwd = fs::current_path(dist_ec);
+    if (!dist_ec) {
+      candidates.push_back(cwd / "web" / "dist");
+    }
+    if (argc > 0 && argv[0] != nullptr && argv[0][0] != '\0') {
+      std::error_code exe_ec;
+      const fs::path exe_path = fs::weakly_canonical(fs::path(argv[0]), exe_ec);
+      const fs::path exe_dir =
+          exe_ec ? fs::path(argv[0]).parent_path() : exe_path.parent_path();
+      if (!exe_dir.empty()) {
+        candidates.push_back(exe_dir / ".." / ".." / "web" / "dist");
+        candidates.push_back(exe_dir / ".." / "web" / "dist");
+      }
+    }
+    for (const auto& cand : candidates) {
+      std::error_code ec;
+      if (fs::exists(cand / "index.html", ec) && !ec) {
+        const fs::path canon = fs::weakly_canonical(cand, ec);
+        wcfg.web_dist_dir = ec ? cand.string() : canon.string();
+        break;
+      }
     }
   }
   overtone::web_ui::WebServer server(analyzer, wcfg);
@@ -1179,8 +1201,15 @@ int CmdServe(int argc, char** argv) {
                  !wcfg.default_onnx_transcribe_model.empty())
                     ? wcfg.default_onnx_transcribe_model
                     : (OnnxBasicPitchTranscriber::IsAvailable() ? "no model"
-                                                                : "disabled"))
-            << "\n";
+                                                                : "disabled"));
+  if (OnnxDemucsSeparator::IsAvailable()) {
+    std::cout << " | onnx_provider="
+              << OnnxDemucsSeparator::DetectExecutionProvider();
+  } else if (OnnxBasicPitchTranscriber::IsAvailable()) {
+    std::cout << " | onnx_provider="
+              << OnnxBasicPitchTranscriber::DetectExecutionProvider();
+  }
+  std::cout << "\n";
   if (!analyzer->fallback_note().empty()) {
     std::cout << "Note: melody/chord source fell back to "
               << analyzer->fallback_note() << ".\n";

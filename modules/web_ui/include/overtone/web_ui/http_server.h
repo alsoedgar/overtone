@@ -1,10 +1,8 @@
 #ifndef OVT_WEB_UI_HTTP_SERVER_H_
 #define OVT_WEB_UI_HTTP_SERVER_H_
 
-#include "overtone/analysis/live_analyzer.h"
-#include "overtone/web_ui/socket_platform.h"
-
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -12,6 +10,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include "overtone/analysis/live_analyzer.h"
+#include "overtone/web_ui/socket_platform.h"
 
 namespace overtone::web_ui {
 
@@ -86,6 +87,21 @@ class WebServer {
     std::atomic<bool> done{false};
     std::thread thread;
   };
+  struct JobProgress {
+    bool active = false;
+    int percent = 0;
+    std::string stage;
+    std::string kind;
+    std::chrono::steady_clock::time_point started_at;
+    std::uint64_t seq = 0;
+  };
+
+  void BeginProgress(const std::string& kind, const std::string& stage);
+  void UpdateProgress(int percent, const std::string& stage);
+  void EndProgress();
+  std::string BuildProgressJson();
+  void HandleLyricsGet(SocketHandle client);
+  void HandleLyricsPost(SocketHandle client, const HttpRequest& req);
 
   void PlaybackLoop();
   void AcceptLoop();
@@ -145,9 +161,12 @@ class WebServer {
 
   std::mutex state_mutex_;
   std::mutex analyzer_mutex_;
+  std::mutex progress_mutex_;
+  JobProgress progress_;
   std::shared_ptr<overtone::analysis::LiveAnalyzer> active_analyzer_;
   std::uint64_t session_rev_ = 1;
   std::unordered_map<std::string, WavBytesPtr> stem_wav_cache_;
+  std::vector<overtone::analysis::LyricLine> lyrics_;
 
   bool playing_ = false;
   double cursor_sec_ = 0.0;

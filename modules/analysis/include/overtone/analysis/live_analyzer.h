@@ -1,16 +1,17 @@
 #ifndef OVT_ANALYSIS_LIVE_ANALYZER_H_
 #define OVT_ANALYSIS_LIVE_ANALYZER_H_
 
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "overtone/analysis/types.h"
 #include "overtone/core/types.h"
 #include "overtone/notation/chord_estimator.h"
 #include "overtone/notation/quantizer.h"
 #include "overtone/notation/tab_solver.h"
-
-#include <cstdint>
-#include <memory>
-#include <string>
-#include <vector>
 
 namespace overtone::core {
 class FftPlan;
@@ -43,8 +44,12 @@ int ComputeMeasureTicks(int divisions,
 
 class LiveAnalyzer {
  public:
+  using ProgressCallback =
+      std::function<void(int percent, const std::string& stage)>;
+
   explicit LiveAnalyzer(overtone::core::AudioBuffer mix,
-                        LiveAnalyzerConfig config = {});
+                        LiveAnalyzerConfig config = {},
+                        ProgressCallback on_progress = {});
 
   AnalysisSnapshot AnalyzeFrame(double cursor_sec,
                                 std::uint64_t frame_index = 0) const;
@@ -67,6 +72,9 @@ class LiveAnalyzer {
   const std::string& musicxml() const { return musicxml_; }
   const std::string& separator_name() const { return separator_name_; }
   const std::string& transcriber_name() const { return transcriber_name_; }
+  const std::string& active_onnx_provider() const {
+    return active_onnx_provider_;
+  }
   const std::string& fallback_note() const { return fallback_note_; }
   double duration_sec() const { return duration_sec_; }
   double tempo_bpm() const { return beat_grid_.bpm; }
@@ -88,11 +96,15 @@ class LiveAnalyzer {
   const std::vector<overtone::core::TabNote>& tab_notes() const {
     return tab_notes_;
   }
+  const std::vector<VocalPhrase>& vocal_phrases() const {
+    return vocal_phrases_;
+  }
 
  private:
   void RebuildNotation(
       const std::vector<overtone::core::TabNote>* explicit_tabs,
-      bool resolve_tab, bool audio_fallback);
+      bool resolve_tab, bool audio_fallback,
+      const ProgressCallback& on_progress = {});
   std::vector<float> ComputeLogBandSpectrumDb(
       const std::vector<float>& linear_mag, int sample_rate, int fft_size,
       float min_hz, float max_hz, int num_bands,
@@ -108,6 +120,7 @@ class LiveAnalyzer {
   double tuning_cents_offset_ = 0.0;
   std::string separator_name_;
   std::string transcriber_name_;
+  std::string active_onnx_provider_;
   std::string fallback_note_;
   overtone::core::BeatGrid beat_grid_;
   std::vector<double> sorted_beats_;
@@ -117,6 +130,7 @@ class LiveAnalyzer {
   std::vector<overtone::notation::ChordEvent> chords_;
   overtone::notation::QuantizedScore score_;
   std::vector<overtone::core::TabNote> tab_notes_;
+  std::vector<VocalPhrase> vocal_phrases_;
   int total_ticks_ = 0;
   std::string musicxml_;
   std::vector<float> window_hann_;

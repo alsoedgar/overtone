@@ -835,11 +835,13 @@ OVT_TEST(MusicXmlUsesBeatGridForHarmonyPlacement) {
   score.time_signature = {4, 4};
   score.bpm = 120.0;
   score.divisions = 4;
-  overtone::notation::QuantizedMeasure m1{1, {{60, 0, 16, 0.8f, false, false, false}}};
-  overtone::notation::QuantizedMeasure m2{2, {{67, 16, 16, 0.8f, false, false, false}}};
+  overtone::notation::QuantizedMeasure m1{
+      1, {{60, 0, 16, 0.8f, false, false, false}}};
+  overtone::notation::QuantizedMeasure m2{
+      2, {{67, 16, 16, 0.8f, false, false, false}}};
   score.measures = {m1, m2};
 
-  // Beat 4 (measure 2 start) actually occurs at 3.0s instead of constant-BPM 2.0s.
+  // Beat 4 (measure 2 start) occurs at 3.0s instead of constant-BPM 2.0s.
   overtone::notation::ChordEvent g_chord;
   g_chord.start_sec = 3.0;
   g_chord.end_sec = 4.0;

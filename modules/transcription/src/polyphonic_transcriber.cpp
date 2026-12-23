@@ -139,13 +139,14 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   const double sr = static_cast<double>(mono_ptr->sample_rate);
   const double fft_over_sr = static_cast<double>(config_.fft_size) / sr;
   const double nyquist_bin = 0.48 * static_cast<double>(config_.fft_size);
-  const int flatness_lo =
-      std::max(1, static_cast<int>(std::floor(
-                      overtone::core::MidiToHz(config_.min_midi) * fft_over_sr)));
+  const int flatness_lo = std::max(
+      1, static_cast<int>(std::floor(
+             overtone::core::MidiToHz(config_.min_midi) * fft_over_sr)));
   const int flatness_hi = std::min(
       num_bins - 1,
       static_cast<int>(std::ceil(
-          std::min(0.45 * sr, overtone::core::MidiToHz(config_.max_midi) * 4.0) *
+          std::min(0.45 * sr,
+                   overtone::core::MidiToHz(config_.max_midi) * 4.0) *
           fft_over_sr)));
 
   std::vector<float> harmonic_weights(
@@ -548,7 +549,8 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   }
   for (std::size_t i = 0; i < notes.size(); ++i) {
     if (ref_energy > 1e-6f) {
-      const float ratio = std::clamp(note_energies[i] / ref_energy, 0.0f, 1.25f);
+      const float ratio =
+          std::clamp(note_energies[i] / ref_energy, 0.0f, 1.25f);
       notes[i].velocity =
           std::clamp(0.95f * std::pow(ratio, 0.8f), 0.15f, 1.0f);
     } else {

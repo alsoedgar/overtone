@@ -358,7 +358,8 @@ OVT_TEST(FourStemPresenceOmitsGuitarAndPianoAndJsonContract) {
   OVT_EXPECT_TRUE(json.find("\"cents\":50.00") != std::string::npos);
   const auto tab_pos = json.find("\"tab_notes\":[");
   OVT_EXPECT_TRUE(tab_pos != std::string::npos);
-  const auto bend_in_tab = json.find("\"pitch_bends\":[{\"time_sec\":", tab_pos);
+  const auto bend_in_tab =
+      json.find("\"pitch_bends\":[{\"time_sec\":", tab_pos);
   OVT_EXPECT_TRUE(bend_in_tab != std::string::npos);
 }
 

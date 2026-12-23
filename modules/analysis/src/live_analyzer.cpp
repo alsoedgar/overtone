@@ -340,7 +340,8 @@ double ComputeActiveFrameCoverage(const overtone::core::AudioBuffer& stem,
       mix_rms <= 1e-6f) {
     return 0.0;
   }
-  const std::size_t total = std::min(stem.samples.size(), mix_mono.samples.size());
+  const std::size_t total =
+      std::min(stem.samples.size(), mix_mono.samples.size());
   if (total == 0) return 0.0;
   const std::size_t frame_len = std::clamp<std::size_t>(
       static_cast<std::size_t>(
@@ -359,7 +360,8 @@ double ComputeActiveFrameCoverage(const overtone::core::AudioBuffer& stem,
       mix_sq += ms * ms;
       stem_sq += ss * ss;
     }
-    const double inv_n = 1.0 / static_cast<double>(std::max<std::size_t>(1, hi - lo));
+    const double inv_n =
+        1.0 / static_cast<double>(std::max<std::size_t>(1, hi - lo));
     const float mr = static_cast<float>(std::sqrt(mix_sq * inv_n));
     if (mr < frame_thresh || LinearToDbFs(mr) <= kStemPresenceMinDbFs) continue;
     ++active_mix_frames;
@@ -762,7 +764,7 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
       stem_presence_["piano"] = is_stem_present(stems_mono_.piano);
     }
 
-    // Refine beat grid with drum-weighted audio when drums are strongly present.
+    // Refine beat grid with drum-weighted audio when drums are present.
     if (stem_presence_["drums"] && !stems_mono_.drums.empty() &&
         mix_rms > 1e-6f && stems_mono_.drums.Rms() >= 0.25f * mix_rms) {
       overtone::core::AudioBuffer beat_mix;
@@ -1338,7 +1340,7 @@ AnalysisSnapshot LiveAnalyzer::AnalyzeFrame(double cursor_sec,
   }
 
   // Stage 3a: dominant individual frequencies in Hz with cents offset.
-  // Prefer harmonic audio when available so drum hits don't pollute pitch peaks.
+  // Prefer harmonic audio so drum hits don't pollute pitch peaks.
   const overtone::core::AudioBuffer& peak_src =
       (!harmonic_mono_.empty() && harmonic_mono_.sample_rate > 0)
           ? harmonic_mono_

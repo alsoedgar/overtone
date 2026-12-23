@@ -394,9 +394,13 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
           freq_shape.size()));
     }
 
+    const bool segment_has_signal = std::any_of(
+        time_input.begin(), time_input.end(), [](float x) {
+          return std::isfinite(x) && std::abs(x) > 1e-6f;
+        });
     auto outputs = impl->runtime.Run(in_ptrs.data(), inputs.data(),
                                      inputs.size(), out_ptrs.data(),
-                                     out_ptrs.size());
+                                     out_ptrs.size(), segment_has_signal);
     if (outputs.empty()) {
       throw overtone::core::OnnxModelError(true,
           "OnnxDemucsSeparator ONNX session returned no outputs");

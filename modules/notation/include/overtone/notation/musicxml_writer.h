@@ -19,6 +19,9 @@ struct MusicXmlOptions {
   Tuning tuning = GuitarStandardTuning();
   bool include_chords = false;
   std::vector<ChordEvent> chords;
+  // Optional beat timestamps (seconds) for piecewise-linear chord placement
+  // matching the quantizer. Falls back to constant score.bpm when empty.
+  std::vector<double> beats_sec;
 };
 
 // Renders a quantized score and optional tablature positions as MusicXML 4.0.

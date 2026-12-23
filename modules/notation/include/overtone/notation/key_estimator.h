@@ -23,7 +23,7 @@ overtone::core::KeySignature EstimateKey(
 // Estimates musical key from raw audio by folding STFT magnitudes into a
 // 12-bin chroma profile and scoring with the Krumhansl-Schmuckler correlator.
 overtone::core::KeySignature EstimateKeyFromAudio(
-    const overtone::core::AudioBuffer& audio);
+    const overtone::core::AudioBuffer& audio, double reference_a4_hz = 440.0);
 
 }  // namespace overtone::notation
 

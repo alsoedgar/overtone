@@ -406,4 +406,24 @@ std::vector<overtone::core::NoteEvent> YinTranscriber::Transcribe(
   return notes;
 }
 
+YinTranscriber::Config MakeBassYinConfig() {
+  YinTranscriber::Config cfg;
+  cfg.yin.frame_size = 4096;
+  cfg.yin.hop_size = 256;
+  cfg.yin.min_hz = 38.0f;
+  cfg.yin.max_hz = 400.0f;
+  cfg.yin.threshold = 0.15f;
+  cfg.yin.min_rms = 0.01f;
+  // Match onset detector FFT to low bass periods (E1 = 41.2 Hz -> 24.3 ms) so
+  // single cycles do not trigger spurious mid-sustain spectral-flux onsets.
+  cfg.onset.fft_size = 4096;
+  cfg.onset.hop_size = 512;
+  cfg.onset.min_interval_sec = 0.08;
+  cfg.min_note_duration_sec = 0.05;
+  cfg.pitch_change_semitones = 0.6;
+  cfg.use_onsets = true;
+  cfg.include_pitch_bends = true;
+  return cfg;
+}
+
 }  // namespace overtone::transcription

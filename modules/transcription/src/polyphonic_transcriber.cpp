@@ -20,6 +20,28 @@ constexpr float kMinFramePeak = 1e-3f;
 constexpr float kRelativeSilenceGate = 0.08f;
 constexpr float kMinFundamentalRatio = 0.15f;
 constexpr float kHarmonicCapFactor = 1.2f;
+constexpr float kMaxSpectralFlatness = 0.60f;
+constexpr float kFlatnessFloor = 1e-12f;
+
+float ComputeSpectralFlatness(const overtone::core::Spectrogram& spec,
+                              int frame, int bin_lo, int bin_hi) {
+  if (bin_hi < bin_lo) return 0.0f;
+  double log_sum = 0.0;
+  double arith_sum = 0.0;
+  int count = 0;
+  for (int b = bin_lo; b <= bin_hi; ++b) {
+    const double m = static_cast<double>(spec.Mag(frame, b));
+    log_sum += std::log(std::max(m, static_cast<double>(kFlatnessFloor)));
+    arith_sum += m;
+    ++count;
+  }
+  if (count <= 0 || arith_sum <= static_cast<double>(kFlatnessFloor)) {
+    return 0.0f;
+  }
+  const double geom = std::exp(log_sum / static_cast<double>(count));
+  const double arith = arith_sum / static_cast<double>(count);
+  return std::clamp(static_cast<float>(geom / arith), 0.0f, 1.0f);
+}
 
 // Normalized main-lobe magnitude response of a periodic Hann window at
 // fractional bin offset (zero outside |offset| >= 2).
@@ -94,16 +116,37 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   }
   if (mono_ptr->empty()) return {};
 
+  // Center-align frames by padding half an FFT window on each side so frame 0
+  // is centered at t = 0 even with larger FFT sizes (e.g. 8192 at 22.05 kHz).
+  const std::size_t pad = static_cast<std::size_t>(config_.fft_size / 2);
+  overtone::core::AudioBuffer padded;
+  padded.sample_rate = mono_ptr->sample_rate;
+  padded.channels = 1;
+  padded.samples.assign(mono_ptr->samples.size() + 2 * pad, 0.0f);
+  std::copy(mono_ptr->samples.begin(), mono_ptr->samples.end(),
+            padded.samples.begin() + static_cast<std::ptrdiff_t>(pad));
+
   const overtone::core::Spectrogram spec =
-      overtone::core::Stft(*mono_ptr, config_.fft_size, config_.hop_size);
+      overtone::core::Stft(padded, config_.fft_size, config_.hop_size);
   if (spec.num_frames <= 0 || spec.num_bins <= 2) return {};
 
-  const int num_frames = spec.num_frames;
+  const int max_valid_frames =
+      1 + static_cast<int>((mono_ptr->samples.size() - 1) /
+                           static_cast<std::size_t>(config_.hop_size));
+  const int num_frames = std::min(spec.num_frames, max_valid_frames);
   const int num_bins = spec.num_bins;
   const int num_pitches = config_.max_midi - config_.min_midi + 1;
   const double sr = static_cast<double>(mono_ptr->sample_rate);
   const double fft_over_sr = static_cast<double>(config_.fft_size) / sr;
   const double nyquist_bin = 0.48 * static_cast<double>(config_.fft_size);
+  const int flatness_lo =
+      std::max(1, static_cast<int>(std::floor(
+                      overtone::core::MidiToHz(config_.min_midi) * fft_over_sr)));
+  const int flatness_hi = std::min(
+      num_bins - 1,
+      static_cast<int>(std::ceil(
+          std::min(0.45 * sr, overtone::core::MidiToHz(config_.max_midi) * 4.0) *
+          fft_over_sr)));
 
   std::vector<float> harmonic_weights(
       static_cast<std::size_t>(config_.num_harmonics), 1.0f);
@@ -181,6 +224,11 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   for (int t = 0; t < num_frames; ++t) {
     const float frame_peak = frame_peaks[static_cast<std::size_t>(t)];
     if (frame_peak <= active_frame_floor) continue;
+    // Gentle tonality gate skips noise/cymbal-dominated frames.
+    if (ComputeSpectralFlatness(spec, t, flatness_lo, flatness_hi) >
+        kMaxSpectralFlatness) {
+      continue;
+    }
 
     const float inv_peak = 1.0f / frame_peak;
     for (int b = 0; b < num_bins; ++b) {
@@ -325,12 +373,11 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   }
 
   const double duration_sec = mono_ptr->duration_sec();
-  const double half_fft_sec = 0.5 * static_cast<double>(config_.fft_size) / sr;
   const double hop_sec = static_cast<double>(config_.hop_size) / sr;
   std::vector<double> frame_times(static_cast<std::size_t>(num_frames), 0.0);
   for (int t = 0; t < num_frames; ++t) {
     frame_times[static_cast<std::size_t>(t)] =
-        std::clamp(spec.FrameToSec(t) + half_fft_sec, 0.0, duration_sec);
+        std::clamp(spec.FrameToSec(t), 0.0, duration_sec);
   }
 
   std::vector<uint8_t> onset_before_frame(static_cast<std::size_t>(num_frames),
@@ -349,7 +396,48 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
     }
   }
 
+  // Build candidate notes with raw mean fundamental energies first so we can
+  // normalize velocities against a high percentile instead of a single spike.
   std::vector<overtone::core::NoteEvent> notes;
+  std::vector<float> note_energies;
+
+  auto is_pitch_reattack = [&](int p, int t) -> bool {
+    // Require a mix onset within [t-1, t+1] AND a clear per-pitch energy rise
+    // so new melody notes don't chop sustained chord/pedal tones.
+    bool near_onset = false;
+    for (int k = std::max(1, t - 1); k <= std::min(num_frames - 1, t + 1);
+         ++k) {
+      if (onset_before_frame[static_cast<std::size_t>(k)] != 0) {
+        near_onset = true;
+        break;
+      }
+    }
+    if (!near_onset || t <= 0) return false;
+    const float cur_e =
+        fund_energy_mat[static_cast<std::size_t>(t) *
+                            static_cast<std::size_t>(num_pitches) +
+                        static_cast<std::size_t>(p)];
+    if (cur_e <= 1e-6f || cur_e < 0.08f * global_max_fund_mag) return false;
+
+    const int look_lo = std::max(0, t - 3);
+    float prev_min = fund_energy_mat[static_cast<std::size_t>(t - 1) *
+                                         static_cast<std::size_t>(num_pitches) +
+                                     static_cast<std::size_t>(p)];
+    float prev_sum = 0.0f;
+    int prev_cnt = 0;
+    for (int k = look_lo; k < t; ++k) {
+      const float e =
+          fund_energy_mat[static_cast<std::size_t>(k) *
+                              static_cast<std::size_t>(num_pitches) +
+                          static_cast<std::size_t>(p)];
+      prev_min = std::min(prev_min, e);
+      prev_sum += e;
+      ++prev_cnt;
+    }
+    const float prev_avg = (prev_cnt > 0) ? (prev_sum / prev_cnt) : prev_min;
+    return cur_e > 1.7f * prev_min && cur_e > 1.35f * prev_avg;
+  };
+
   for (int p = 0; p < num_pitches; ++p) {
     const int midi = config_.min_midi + p;
     int seg_start = -1;
@@ -379,20 +467,16 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
           (count > 0) ? static_cast<float>(sal_sum / count) : 0.0f;
       const float mean_energy =
           (count > 0) ? static_cast<float>(energy_sum / count) : 0.0f;
-      const float velocity =
-          (global_max_fund_mag > 1e-6f)
-              ? std::clamp(0.9f * (mean_energy / global_max_fund_mag), 0.15f,
-                           1.0f)
-              : 0.5f;
 
       overtone::core::NoteEvent ev;
       ev.start_sec = start_sec;
       ev.end_sec = end_sec;
       ev.midi_pitch = midi;
-      ev.velocity = velocity;
+      ev.velocity = 0.5f;
       ev.confidence = std::clamp(mean_sal, 0.0f, 1.0f);
       ev.instrument = instrument;
       notes.push_back(std::move(ev));
+      note_energies.push_back(mean_energy);
     };
 
     for (int t = 0; t < num_frames; ++t) {
@@ -402,12 +486,37 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
       if (on) {
         if (seg_start < 0) {
           seg_start = t;
-        } else if (onset_before_frame[static_cast<std::size_t>(t)] != 0 &&
+        } else if (config_.use_onset_retrigger &&
                    frame_times[static_cast<std::size_t>(t)] -
                            frame_times[static_cast<std::size_t>(seg_start)] >=
-                       config_.min_note_sec) {
-          emit_note(seg_start, t - 1);
-          seg_start = t;
+                       config_.min_note_sec &&
+                   is_pitch_reattack(p, t)) {
+          // If the preceding slice is just a quiet window pre-attack ramp
+          // into this onset, advance seg_start instead of emitting a ghost.
+          const float cur_e =
+              fund_energy_mat[static_cast<std::size_t>(t) *
+                                  static_cast<std::size_t>(num_pitches) +
+                              static_cast<std::size_t>(p)];
+          float seg_e_sum = 0.0f;
+          int seg_cnt = 0;
+          for (int k = seg_start; k < t; ++k) {
+            seg_e_sum +=
+                fund_energy_mat[static_cast<std::size_t>(k) *
+                                    static_cast<std::size_t>(num_pitches) +
+                                static_cast<std::size_t>(p)];
+            ++seg_cnt;
+          }
+          const float seg_e_mean =
+              (seg_cnt > 0) ? (seg_e_sum / static_cast<float>(seg_cnt)) : 0.0f;
+          const double seg_dur =
+              frame_times[static_cast<std::size_t>(t)] -
+              frame_times[static_cast<std::size_t>(seg_start)];
+          if (seg_dur < 0.18 && seg_e_mean < 0.55f * cur_e) {
+            seg_start = t;
+          } else {
+            emit_note(seg_start, t - 1);
+            seg_start = t;
+          }
         }
       } else if (seg_start >= 0) {
         emit_note(seg_start, t - 1);
@@ -416,6 +525,34 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
     }
     if (seg_start >= 0) {
       emit_note(seg_start, num_frames - 1);
+    }
+  }
+
+  // Normalize note velocities against the 95th percentile energy with gentle
+  // power compression so single loud transients do not squash quiet chords.
+  float ref_energy = global_max_fund_mag;
+  if (note_energies.size() >= 2) {
+    std::vector<float> sorted_e;
+    sorted_e.reserve(note_energies.size());
+    for (float e : note_energies) {
+      if (e > 1e-6f) sorted_e.push_back(e);
+    }
+    if (!sorted_e.empty()) {
+      std::sort(sorted_e.begin(), sorted_e.end());
+      const std::size_t idx = std::min(
+          sorted_e.size() - 1,
+          static_cast<std::size_t>(
+              std::floor(0.95 * static_cast<double>(sorted_e.size() - 1))));
+      ref_energy = sorted_e[idx];
+    }
+  }
+  for (std::size_t i = 0; i < notes.size(); ++i) {
+    if (ref_energy > 1e-6f) {
+      const float ratio = std::clamp(note_energies[i] / ref_energy, 0.0f, 1.25f);
+      notes[i].velocity =
+          std::clamp(0.95f * std::pow(ratio, 0.8f), 0.15f, 1.0f);
+    } else {
+      notes[i].velocity = 0.5f;
     }
   }
 
@@ -428,16 +565,18 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
 
   // Suppress weak harmonic ghost overtones (+12/+19/+24/+28/+31 semitones)
   // triggered concurrently by distorted guitar or saturated timbres.
+  // Relaxed threshold and tighter onset window preserve real chord tones
+  // (octaves, 5ths, 3rds) and independently attacked upper voices.
   std::vector<uint8_t> keep(notes.size(), 1);
   for (std::size_t i = 0; i < notes.size(); ++i) {
     if (!keep[i]) continue;
     for (std::size_t j = 0; j < notes.size(); ++j) {
       if (i == j || !keep[j]) continue;
-      if (std::abs(notes[i].start_sec - notes[j].start_sec) > 0.06) continue;
+      if (std::abs(notes[i].start_sec - notes[j].start_sec) > 0.04) continue;
       const int diff = notes[i].midi_pitch - notes[j].midi_pitch;
       const bool is_harmonic =
           (diff == 12 || diff == 19 || diff == 24 || diff == 28 || diff == 31);
-      if (is_harmonic && notes[i].velocity < 0.55f * notes[j].velocity) {
+      if (is_harmonic && notes[i].velocity < 0.28f * notes[j].velocity) {
         keep[i] = 0;
         break;
       }

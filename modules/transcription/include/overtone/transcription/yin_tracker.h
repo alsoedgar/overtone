@@ -57,6 +57,11 @@ class YinTranscriber : public overtone::core::Transcriber {
   Config config_;
 };
 
+// Returns a YinTranscriber::Config tuned for bass fundamentals down to E1
+// (41.2 Hz) through G4 (~392 Hz), using a 4096-sample window so lag search
+// covers low B1/A1/E1 reliably at 44.1-48 kHz.
+YinTranscriber::Config MakeBassYinConfig();
+
 }  // namespace overtone::transcription
 
 #endif  // OVT_TRANSCRIPTION_YIN_TRACKER_H_

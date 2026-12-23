@@ -424,4 +424,53 @@ OVT_TEST(RenderMidiBytesValidatesAndHardensInputs) {
   }
 }
 
+OVT_TEST(BassYinConfigDetectsLowE1AndA1) {
+  const auto cfg = overtone::transcription::MakeBassYinConfig();
+  const YinTranscriber bass_yin(cfg);
+
+  // E1 (MIDI 28, ~41.20 Hz) and A1 (MIDI 33, 55.0 Hz) at 44.1 kHz.
+  const std::vector<SynthNoteSpec> specs = {
+      {0.05, 0.75, 28, 0.6f, 4},
+      {0.80, 1.50, 33, 0.6f, 4},
+  };
+  const AudioBuffer bass = SynthNotes(specs, 44100, 1.6);
+  const auto notes = bass_yin.Transcribe(bass, "bass");
+  OVT_EXPECT_EQ(notes.size(), std::size_t{2});
+  OVT_EXPECT_EQ(notes[0].midi_pitch, 28);
+  OVT_EXPECT_EQ(notes[1].midi_pitch, 33);
+}
+
+OVT_TEST(PolyphonicCmaj7AndSustainedChordNotSplitByUpperVoice) {
+  const PolyphonicTranscriber transcriber;
+
+  // Sustained Cmaj7 voicing with octave (C3, G3, B3, E4, C5) plus an upper
+  // melody re-attack (G5) midway through the sustain.
+  const std::vector<SynthNoteSpec> specs = {
+      {0.10, 1.60, 48, 0.35f, 3},  // C3
+      {0.10, 1.60, 55, 0.30f, 3},  // G3 (5th)
+      {0.10, 1.60, 59, 0.30f, 3},  // B3 (maj7)
+      {0.10, 1.60, 64, 0.30f, 3},  // E4 (3rd)
+      {0.10, 1.60, 72, 0.28f, 3},  // C5 (octave)
+      {0.75, 1.25, 79, 0.35f, 3},  // G5 upper re-attack
+  };
+  const AudioBuffer audio = SynthNotes(specs, 44100, 1.8);
+  const auto notes = transcriber.Transcribe(audio, "piano");
+
+  std::set<int> pitches;
+  int sustained_c3_count = 0;
+  for (const auto& n : notes) {
+    pitches.insert(n.midi_pitch);
+    if (n.midi_pitch == 48) {
+      ++sustained_c3_count;
+      OVT_EXPECT_TRUE(n.duration_sec() >= 1.1);
+    }
+  }
+  OVT_EXPECT_TRUE(pitches.count(48) == 1);
+  OVT_EXPECT_TRUE(pitches.count(55) == 1);
+  OVT_EXPECT_TRUE(pitches.count(59) == 1);
+  OVT_EXPECT_TRUE(pitches.count(64) == 1);
+  OVT_EXPECT_TRUE(pitches.count(72) == 1);
+  OVT_EXPECT_EQ(sustained_c3_count, 1);
+}
+
 OVT_MAIN()

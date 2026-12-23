@@ -85,8 +85,77 @@ void AppendQuantizedNotes(
   out << ']';
 }
 
-void AppendTabNotes(std::ostringstream& out,
-                    const std::vector<overtone::core::TabNote>& tab_notes) {
+const char* ChordQualityToString(overtone::notation::ChordQuality q) {
+  switch (q) {
+    case overtone::notation::ChordQuality::kMajor:
+      return "major";
+    case overtone::notation::ChordQuality::kMinor:
+      return "minor";
+    case overtone::notation::ChordQuality::kDim:
+      return "diminished";
+    case overtone::notation::ChordQuality::kAug:
+      return "augmented";
+    case overtone::notation::ChordQuality::kSus2:
+      return "sus2";
+    case overtone::notation::ChordQuality::kSus4:
+      return "sus4";
+    case overtone::notation::ChordQuality::kMaj7:
+      return "maj7";
+    case overtone::notation::ChordQuality::kDom7:
+      return "dom7";
+    case overtone::notation::ChordQuality::kMin7:
+      return "min7";
+    case overtone::notation::ChordQuality::kHalfDim7:
+      return "half_dim7";
+    case overtone::notation::ChordQuality::kDim7:
+      return "dim7";
+    case overtone::notation::ChordQuality::kPower5:
+      return "power5";
+    case overtone::notation::ChordQuality::kNone:
+      return "none";
+  }
+  return "none";
+}
+
+void AppendPitchBends(
+    std::ostringstream& out,
+    const std::vector<overtone::core::PitchBendPoint>& bends) {
+  out << '[';
+  for (std::size_t j = 0; j < bends.size(); ++j) {
+    if (j > 0) out << ',';
+    out << "{\"time_sec\":";
+    AppendNumber(out, bends[j].time_sec, 4);
+    out << ",\"cents\":";
+    AppendNumber(out, bends[j].cents, 2);
+    out << '}';
+  }
+  out << ']';
+}
+
+const std::vector<overtone::core::PitchBendPoint>* FindTabPitchBends(
+    const overtone::core::TabNote& tn, double tab_time_sec,
+    const std::vector<overtone::core::NoteEvent>& notes) {
+  constexpr double kMatchTolSec = 0.14;
+  const overtone::core::NoteEvent* best = nullptr;
+  double best_dist = kMatchTolSec;
+  for (const auto& n : notes) {
+    if (n.midi_pitch != tn.midi_pitch) continue;
+    const double d = std::abs(n.start_sec - tab_time_sec);
+    if (d <= best_dist) {
+      best_dist = d;
+      best = &n;
+    }
+  }
+  if (best != nullptr && !best->pitch_bends.empty()) {
+    return &best->pitch_bends;
+  }
+  return nullptr;
+}
+
+void AppendTabNotes(
+    std::ostringstream& out,
+    const std::vector<overtone::core::TabNote>& tab_notes,
+    const LiveAnalyzer* analyzer = nullptr) {
   out << '[';
   for (std::size_t i = 0; i < tab_notes.size(); ++i) {
     if (i > 0) out << ',';
@@ -98,6 +167,16 @@ void AppendTabNotes(std::ostringstream& out,
         << ",\"duration_ticks\":" << tn.duration_ticks
         << ",\"velocity\":";
     AppendNumber(out, tn.velocity, 3);
+    if (analyzer != nullptr) {
+      out << ",\"pitch_bends\":";
+      const auto* bends = FindTabPitchBends(
+          tn, analyzer->TickToSec(tn.tick), analyzer->target_notes());
+      if (bends != nullptr) {
+        AppendPitchBends(out, *bends);
+      } else {
+        out << "[]";
+      }
+    }
     out << '}';
   }
   out << ']';
@@ -265,6 +344,8 @@ std::string SnapshotToJson(const AnalysisSnapshot& s) {
 
   out << ",\"chord\":{\"symbol\":";
   AppendQuoted(out, s.chord.symbol);
+  out << ",\"quality\":";
+  AppendQuoted(out, ChordQualityToString(s.chord.quality));
   out << ",\"root_pitch_class\":" << s.chord.root_pitch_class
       << ",\"bass_pitch_class\":" << s.chord.bass_pitch_class
       << ",\"confidence\":";
@@ -352,21 +433,14 @@ std::string FullScoreToJson(const LiveAnalyzer& analyzer) {
     AppendNumber(out, n.confidence, 3);
     out << ",\"instrument\":";
     AppendQuoted(out, n.instrument);
-    out << ",\"pitch_bends\":[";
-    for (std::size_t j = 0; j < n.pitch_bends.size(); ++j) {
-      if (j > 0) out << ',';
-      out << "{\"time_sec\":";
-      AppendNumber(out, n.pitch_bends[j].time_sec, 4);
-      out << ",\"cents\":";
-      AppendNumber(out, n.pitch_bends[j].cents, 2);
-      out << '}';
-    }
-    out << "]}";
+    out << ",\"pitch_bends\":";
+    AppendPitchBends(out, n.pitch_bends);
+    out << '}';
   }
   out << "],\"quantized_notes\":";
   AppendQuantizedNotes(out, quantized_notes);
   out << ",\"tab_notes\":";
-  AppendTabNotes(out, analyzer.tab_notes());
+  AppendTabNotes(out, analyzer.tab_notes(), &analyzer);
 
   out << ",\"chords\":[";
   const auto& chords = analyzer.chords();
@@ -379,6 +453,8 @@ std::string FullScoreToJson(const LiveAnalyzer& analyzer) {
     AppendNumber(out, ch.end_sec, 4);
     out << ",\"symbol\":";
     AppendQuoted(out, ch.symbol);
+    out << ",\"quality\":";
+    AppendQuoted(out, ChordQualityToString(ch.quality));
     out << ",\"root_pitch_class\":" << ch.root_pitch_class
         << ",\"bass_pitch_class\":" << ch.bass_pitch_class
         << ",\"confidence\":";
@@ -419,7 +495,8 @@ std::string FullScoreToJson(const LiveAnalyzer& analyzer) {
                                    ? std::string("none")
                                    : analyzer.active_onnx_provider();
   out << ",\"pipeline_info\":{\"fft_size\":" << analyzer.config().fft_size
-      << ",\"hop_size\":512,\"sample_rate\":" << sample_rate
+      << ",\"hop_size\":" << analyzer.config().hop_size
+      << ",\"sample_rate\":" << sample_rate
       << ",\"separator\":";
   AppendQuoted(out, analyzer.separator_name());
   out << ",\"transcriber\":";

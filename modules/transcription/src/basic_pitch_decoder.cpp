@@ -208,15 +208,17 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
 
   // Suppress weak harmonic ghost notes (+12/+19 semitones) common under
   // overdrive/distortion when a stronger fundamental attacks concurrently.
+  // Relaxed threshold and tighter onset window preserve real chord voicings
+  // and independently attacked upper tones.
   std::vector<uint8_t> keep(notes.size(), 1);
   for (std::size_t i = 0; i < notes.size(); ++i) {
     if (!keep[i]) continue;
     for (std::size_t j = 0; j < notes.size(); ++j) {
       if (i == j || !keep[j]) continue;
-      if (std::abs(notes[i].start_sec - notes[j].start_sec) > 0.06) continue;
+      if (std::abs(notes[i].start_sec - notes[j].start_sec) > 0.04) continue;
       const int diff = notes[i].midi_pitch - notes[j].midi_pitch;
       if ((diff == 12 || diff == 19) &&
-          notes[i].velocity < 0.62f * notes[j].velocity) {
+          notes[i].velocity < 0.32f * notes[j].velocity) {
         keep[i] = 0;
         break;
       }

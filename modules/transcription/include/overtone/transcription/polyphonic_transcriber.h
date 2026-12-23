@@ -11,11 +11,11 @@ namespace overtone::transcription {
 
 struct PolyphonicConfig {
   int target_sample_rate = 22050;
-  int fft_size = 4096;
+  int fft_size = 8192;
   int hop_size = 512;
   int min_midi = 28;
   int max_midi = 96;
-  int max_polyphony = 6;
+  int max_polyphony = 8;
   int num_harmonics = 5;
   float harmonic_decay = 0.65f;
   float salience_threshold = 0.18f;

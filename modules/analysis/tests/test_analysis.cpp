@@ -309,4 +309,57 @@ OVT_TEST(MeasureTicksSupportsCompoundMeters) {
   OVT_EXPECT_EQ(overtone::analysis::ComputeMeasureTicks(12, {6, 8}), 36);
 }
 
+OVT_TEST(FourStemPresenceOmitsGuitarAndPianoAndJsonContract) {
+  constexpr int kSampleRate = 16000;
+  const auto audio = overtone::core::SynthNotes(
+      {{0.0, 0.9, 60, 0.4f, 3},
+       {0.0, 0.9, 64, 0.4f, 3},
+       {0.0, 0.9, 67, 0.4f, 3},
+       {1.0, 1.9, 55, 0.4f, 3},
+       {1.0, 1.9, 59, 0.4f, 3},
+       {1.0, 1.9, 62, 0.4f, 3}},
+      kSampleRate, 2.0);
+
+  overtone::analysis::LiveAnalyzerConfig cfg;
+  cfg.separator_backend = "hpss";
+  cfg.transcriber_backend = "poly";
+  cfg.instrument = "guitar";
+  cfg.hop_size = 256;
+  overtone::analysis::LiveAnalyzer analyzer(audio, cfg);
+
+  const auto& presence = analyzer.stem_presence();
+  OVT_EXPECT_TRUE(presence.find("guitar") == presence.end());
+  OVT_EXPECT_TRUE(presence.find("piano") == presence.end());
+  OVT_EXPECT_TRUE(presence.find("vocals") != presence.end());
+  OVT_EXPECT_TRUE(presence.find("bass") != presence.end());
+  OVT_EXPECT_TRUE(presence.find("drums") != presence.end());
+  OVT_EXPECT_TRUE(presence.find("other") != presence.end());
+
+  // Apply an edited note with a pitch bend so tab_notes[] emits pitch_bends.
+  const std::vector<overtone::core::NoteEvent> bend_notes = {
+      {analyzer.TickToSec(0),
+       analyzer.TickToSec(4),
+       64,
+       0.8f,
+       0.9f,
+       "guitar",
+       {{analyzer.TickToSec(1), 50.0}}},
+      {analyzer.TickToSec(0), analyzer.TickToSec(4), 60, 0.8f, 0.9f, "guitar",
+       {}},
+      {analyzer.TickToSec(0), analyzer.TickToSec(4), 67, 0.8f, 0.9f, "guitar",
+       {}},
+  };
+  analyzer.ApplyEditedNotes(bend_notes, nullptr, true);
+
+  const std::string json = overtone::analysis::FullScoreToJson(analyzer);
+  OVT_EXPECT_TRUE(json.find("\"tonic_pitch_class\":") != std::string::npos);
+  OVT_EXPECT_TRUE(json.find("\"hop_size\":256") != std::string::npos);
+  OVT_EXPECT_TRUE(json.find("\"quality\":\"") != std::string::npos);
+  OVT_EXPECT_TRUE(json.find("\"cents\":50.00") != std::string::npos);
+  const auto tab_pos = json.find("\"tab_notes\":[");
+  OVT_EXPECT_TRUE(tab_pos != std::string::npos);
+  const auto bend_in_tab = json.find("\"pitch_bends\":[{\"time_sec\":", tab_pos);
+  OVT_EXPECT_TRUE(bend_in_tab != std::string::npos);
+}
+
 OVT_MAIN()

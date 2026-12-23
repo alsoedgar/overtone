@@ -29,6 +29,7 @@ struct LiveAnalyzerConfig {
   std::string instrument = "guitar";
   double window_sec = 0.25;
   int fft_size = 2048;
+  int hop_size = 512;
   int display_bands = 48;
   int stem_bands = 24;
   int waveform_points = 96;
@@ -118,6 +119,7 @@ class LiveAnalyzer {
   LiveAnalyzerConfig config_;
   overtone::core::AudioBuffer mix_;
   overtone::core::AudioBuffer mix_mono_;
+  overtone::core::AudioBuffer harmonic_mono_;
   overtone::core::StemSet stems_;
   overtone::core::StemSet stems_mono_;
   std::map<std::string, bool> stem_presence_;

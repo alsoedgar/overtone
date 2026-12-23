@@ -767,4 +767,99 @@ OVT_TEST(ScrollingAsciiTabWindowPlayheadAndCollisions) {
   OVT_EXPECT_TRUE(tight_lines[1].find("14") != std::string::npos);
 }
 
+OVT_TEST(ChordEstimatorLeadingBeatAndDetunedA432) {
+  // Leading audio before first detected beat (beat 0 at 0.5s).
+  overtone::core::BeatGrid grid;
+  grid.bpm = 120.0;
+  grid.time_signature = {4, 4};
+  grid.beats_sec = {0.5, 1.0, 1.5, 2.0};
+
+  // Synthesize C major tuned to A4 = 432 Hz starting at t = 0.0.
+  const double scale = 432.0 / 440.0;
+  const std::vector<int> c_maj = {48, 52, 55, 60};
+  overtone::core::AudioBuffer audio;
+  audio.sample_rate = 44100;
+  audio.channels = 1;
+  audio.samples.assign(static_cast<std::size_t>(2.0 * 44100), 0.0f);
+  constexpr double kTwoPi = 6.28318530717958647692;
+  for (std::size_t i = 0; i < audio.samples.size(); ++i) {
+    const double t = static_cast<double>(i) / 44100.0;
+    double v = 0.0;
+    for (int midi : c_maj) {
+      const double f = overtone::core::MidiToHz(midi) * scale;
+      v += 0.2 * std::sin(kTwoPi * f * t) +
+           0.08 * std::sin(kTwoPi * 2.0 * f * t);
+    }
+    audio.samples[i] = static_cast<float>(v);
+  }
+
+  overtone::notation::ChordEstimatorConfig cfg;
+  cfg.reference_a4_hz = 432.0;
+  const auto chords =
+      overtone::notation::EstimateChordsFromAudio(audio, grid, cfg);
+  OVT_EXPECT_TRUE(!chords.empty());
+  OVT_EXPECT_NEAR(chords.front().start_sec, 0.0, 1e-6);
+  OVT_EXPECT_EQ(chords.front().symbol, std::string("C"));
+
+  const auto key = overtone::notation::EstimateKeyFromAudio(audio, 432.0);
+  OVT_EXPECT_EQ(key.tonic_pitch_class, 0);
+  OVT_EXPECT_EQ(key.is_minor, false);
+}
+
+OVT_TEST(ChordEstimatorIgnoresTinyTrailingBassOverlap) {
+  overtone::core::BeatGrid grid;
+  grid.bpm = 120.0;
+  grid.time_signature = {4, 4};
+  grid.beats_sec = {0.0, 0.5, 1.0, 1.5, 2.0};
+
+  // Beat 0..1s: C major (C3, E3, G3), with E3 bleeding only 2 ms past 1.0s.
+  // Beat 1..2s: G major (G3, B3, D4). Should NOT become G/E!
+  const std::vector<overtone::core::NoteEvent> notes = {
+      {0.0, 1.0, 48, 0.8f, 1.0f, "piano", {}},
+      {0.0, 1.002, 52, 0.8f, 1.0f, "piano", {}},  // 2 ms overlap tail
+      {0.0, 1.0, 55, 0.8f, 1.0f, "piano", {}},
+      {1.0, 2.0, 55, 0.8f, 1.0f, "piano", {}},
+      {1.0, 2.0, 59, 0.8f, 1.0f, "piano", {}},
+      {1.0, 2.0, 62, 0.8f, 1.0f, "piano", {}},
+  };
+  const auto chords = overtone::notation::EstimateChords(notes, grid);
+  OVT_EXPECT_EQ(chords.size(), std::size_t{2});
+  OVT_EXPECT_EQ(chords[0].symbol, std::string("C"));
+  OVT_EXPECT_EQ(chords[1].symbol, std::string("G"));
+  OVT_EXPECT_EQ(chords[1].bass_pitch_class, 7);
+}
+
+OVT_TEST(MusicXmlUsesBeatGridForHarmonyPlacement) {
+  overtone::notation::QuantizedScore score;
+  score.key = {0, false, 0, 0.9};
+  score.time_signature = {4, 4};
+  score.bpm = 120.0;
+  score.divisions = 4;
+  overtone::notation::QuantizedMeasure m1{1, {{60, 0, 16, 0.8f, false, false, false}}};
+  overtone::notation::QuantizedMeasure m2{2, {{67, 16, 16, 0.8f, false, false, false}}};
+  score.measures = {m1, m2};
+
+  // Beat 4 (measure 2 start) actually occurs at 3.0s instead of constant-BPM 2.0s.
+  overtone::notation::ChordEvent g_chord;
+  g_chord.start_sec = 3.0;
+  g_chord.end_sec = 4.0;
+  g_chord.root_pitch_class = 7;
+  g_chord.bass_pitch_class = 7;
+  g_chord.quality = overtone::notation::ChordQuality::kMajor;
+  g_chord.symbol = "G";
+
+  overtone::notation::MusicXmlOptions opts;
+  opts.include_chords = true;
+  opts.chords = {g_chord};
+  opts.beats_sec = {0.0, 0.75, 1.5, 2.25, 3.0, 3.75};
+
+  const std::string xml = overtone::notation::RenderMusicXml(score, {}, opts);
+  OVT_EXPECT_TRUE(IsWellFormedXml(xml));
+  const auto m2_pos = xml.find("<measure number=\"2\">");
+  const auto h_pos = xml.find("<harmony>");
+  OVT_EXPECT_TRUE(m2_pos != std::string::npos);
+  OVT_EXPECT_TRUE(h_pos != std::string::npos);
+  OVT_EXPECT_TRUE(h_pos > m2_pos);
+}
+
 OVT_MAIN()

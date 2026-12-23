@@ -676,6 +676,7 @@ int CmdScore(int argc, char** argv) {
       xml_opts.chords = EstimateChordsFromAudio(audio, grid, chord_cfg);
     }
     xml_opts.include_chords = !xml_opts.chords.empty();
+    xml_opts.beats_sec = grid.beats_sec;
   }
   if (!WriteMusicXml(argv[3], score, tab_notes, xml_opts)) {
     throw std::runtime_error("Failed to write MusicXML file: " +
@@ -716,26 +717,64 @@ int CmdPipeline(int argc, char** argv) {
   const auto transcriber = MakeTranscriber(tr_backend, tr_model);
   const float mix_rms = mix.Rms();
   const bool other_usable = stems.other.Rms() >= kMinStemRmsRatio * mix_rms;
+  const bool guitar_usable =
+      !stems.guitar.empty() && stems.guitar.Rms() >= kMinStemRmsRatio * mix_rms;
+  const bool piano_usable =
+      !stems.piano.empty() && stems.piano.Rms() >= kMinStemRmsRatio * mix_rms;
 
   std::vector<NoteEvent> harmony_notes;
   if (other_usable) {
     harmony_notes = transcriber->Transcribe(stems.other, instrument);
   }
+  std::vector<NoteEvent> guitar_notes;
+  if (guitar_usable) {
+    guitar_notes = transcriber->Transcribe(stems.guitar, "guitar");
+  }
+  std::vector<NoteEvent> piano_notes;
+  if (piano_usable) {
+    piano_notes = transcriber->Transcribe(stems.piano, "piano");
+  }
   const auto vocal_notes = transcriber->Transcribe(stems.vocals, "vocals");
-  const auto bass_notes = YinTranscriber().Transcribe(stems.bass, "bass");
+  const auto bass_notes =
+      YinTranscriber(overtone::transcription::MakeBassYinConfig())
+          .Transcribe(stems.bass, "bass");
 
   std::string target_source = "other";
   std::vector<NoteEvent> target_notes;
   if (instrument == "bass" && !bass_notes.empty()) {
     target_notes = bass_notes;
     target_source = "bass";
-  } else if (other_usable && !harmony_notes.empty()) {
+  } else if (instrument == "piano" && !piano_notes.empty()) {
+    target_notes = piano_notes;
+    target_source = "piano";
+  } else if ((instrument == "guitar" || instrument == "dropd" ||
+              instrument == "ukulele") &&
+             !guitar_notes.empty()) {
+    target_notes = guitar_notes;
+    target_source = "guitar";
+  } else if (instrument == "vocals" && !vocal_notes.empty()) {
+    target_notes = vocal_notes;
+    target_source = "vocals";
+  } else if (instrument == "full" || instrument == "all") {
+    target_notes.insert(target_notes.end(), guitar_notes.begin(),
+                        guitar_notes.end());
+    target_notes.insert(target_notes.end(), piano_notes.begin(),
+                        piano_notes.end());
+    target_notes.insert(target_notes.end(), harmony_notes.begin(),
+                        harmony_notes.end());
+    target_notes.insert(target_notes.end(), vocal_notes.begin(),
+                        vocal_notes.end());
+    target_notes.insert(target_notes.end(), bass_notes.begin(),
+                        bass_notes.end());
+    target_source = "full";
+  }
+  if (target_notes.empty() && other_usable && !harmony_notes.empty()) {
     target_notes = harmony_notes;
     target_source = "other";
-  } else if (!vocal_notes.empty()) {
+  } else if (target_notes.empty() && !vocal_notes.empty()) {
     target_notes = vocal_notes;
     target_source = "vocals (fallback)";
-  } else {
+  } else if (target_notes.empty()) {
     target_notes = transcriber->Transcribe(mix, instrument);
     target_source = "mix (fallback)";
   }
@@ -745,6 +784,12 @@ int CmdPipeline(int argc, char** argv) {
   MidiWriteOptions midi_opts;
   midi_opts.bpm = grid.bpm;
   WriteMidiFile((out_dir / "other.mid").string(), harmony_notes, midi_opts);
+  if (!guitar_notes.empty()) {
+    WriteMidiFile((out_dir / "guitar.mid").string(), guitar_notes, midi_opts);
+  }
+  if (!piano_notes.empty()) {
+    WriteMidiFile((out_dir / "piano.mid").string(), piano_notes, midi_opts);
+  }
   WriteMidiFile((out_dir / "vocals.mid").string(), vocal_notes, midi_opts);
   WriteMidiFile((out_dir / "bass.mid").string(), bass_notes, midi_opts);
 
@@ -757,6 +802,7 @@ int CmdPipeline(int argc, char** argv) {
   xml_opts.part_name = tuning.name;
   xml_opts.include_tab = true;
   xml_opts.tuning = tuning;
+  xml_opts.beats_sec = grid.beats_sec;
   if (include_chords) {
     ChordEstimatorConfig chord_cfg;
     xml_opts.chords = EstimateChords(target_notes, grid, chord_cfg);

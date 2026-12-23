@@ -38,6 +38,9 @@ struct WebServerConfig {
   std::string ffmpeg_path = "ffmpeg";
   bool allow_ytdlp = true;
   std::string ytdlp_path = "yt-dlp";
+  std::vector<std::string> ytdlp_prefix_args;
+  bool ytdlp_auto_detected = false;
+  bool ffmpeg_auto_detected = false;
   bool allow_direct_url = true;
   bool enable_spotify_oembed = true;
   std::string curl_path = "curl";
@@ -182,6 +185,10 @@ class WebServer {
                                  const std::string& sep,
                                  const std::string& tr,
                                  std::string* out_err) const;
+  bool IsYtdlpAvailable() const;
+  std::string BuildYtdlpProbeKey() const;
+  std::vector<std::string> PrependYtdlpArgs(
+      const std::vector<std::string>& args) const;
   bool ProbeYtdlpJsRuntimes();
 
   WebServerConfig config_;
@@ -199,9 +206,11 @@ class WebServer {
   std::thread gpu_probe_thread_;
   mutable std::mutex gpu_mutex_;
   std::string gpu_device_name_;
-  std::mutex ytdlp_probe_mutex_;
-  std::string ytdlp_probed_path_;
-  bool ytdlp_supports_js_runtimes_ = false;
+  mutable std::mutex ytdlp_probe_mutex_;
+  mutable std::string ytdlp_version_probed_key_;
+  mutable bool ytdlp_version_ok_ = false;
+  mutable std::string ytdlp_js_probed_key_;
+  mutable bool ytdlp_supports_js_runtimes_ = false;
   std::mutex clients_mutex_;
   std::vector<std::unique_ptr<ClientEntry>> clients_;
 

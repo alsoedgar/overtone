@@ -118,7 +118,8 @@ OVT_TEST(JsonParserAndUrlGuardHardening) {
       overtone::web_ui::SanitizeMetadataField("AC/DC - Back in Black"),
       std::string("AC/DC - Back in Black"));
   OVT_EXPECT_EQ(
-      overtone::web_ui::SanitizeMetadataField("  AC/DC\r\n - Back\t in Black  "),
+      overtone::web_ui::SanitizeMetadataField(
+          "  AC/DC\r\n - Back\t in Black  "),
       std::string("AC/DC - Back in Black"));
   const auto sp = overtone::web_ui::ClassifySongInput(
       "https://open.spotify.com/intl-en-US/track/4uLU6hMCjMI75M1A2tKUQC");
@@ -148,8 +149,8 @@ OVT_TEST(JsonParserAndUrlGuardHardening) {
                   overtone::web_ui::UrlKind::kYouTubeVideo);
   OVT_EXPECT_EQ(yt_noscheme1.canonical_url,
                 std::string("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
-  const auto yt_noscheme2 =
-      overtone::web_ui::ClassifySongInput("www.youtube.com/watch?v=dQw4w9WgXcQ");
+  const auto yt_noscheme2 = overtone::web_ui::ClassifySongInput(
+      "www.youtube.com/watch?v=dQw4w9WgXcQ");
   OVT_EXPECT_TRUE(yt_noscheme2.kind ==
                   overtone::web_ui::UrlKind::kYouTubeVideo);
   OVT_EXPECT_EQ(yt_noscheme2.canonical_url,
@@ -461,8 +462,13 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(status.find("\"separator\":\"hpss\"") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"transcriber\":\"poly\"") != std::string::npos);
 
-  OVT_EXPECT_TRUE(html.find("frame-src https://open.spotify.com/embed/") !=
+  OVT_EXPECT_TRUE(status.find("\"auto_detected_ytdlp\":false") !=
                   std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"auto_detected_ffmpeg\":false") !=
+                  std::string::npos);
+  OVT_EXPECT_TRUE(
+      html.find("frame-src https://open.spotify.com "
+                "https://accounts.spotify.com") != std::string::npos);
   const std::string link_body =
       R"({"session_rev":1,"url":"spotify:track:4uLU6hMCjMI75M1A2tKUQC"})";
   OVT_EXPECT_TRUE(

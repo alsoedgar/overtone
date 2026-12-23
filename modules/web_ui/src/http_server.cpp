@@ -79,7 +79,7 @@ constexpr char kIndexCspHeader[] =  // NOLINT(whitespace/indent_namespace)
     "https://lh3.googleusercontent.com "                           // NOLINT
     "https://i1.sndcdn.com https://i2.sndcdn.com https://i3.sndcdn.com "  // NOLINT
     "https://i4.sndcdn.com https://f4.bcbits.com https://i.vimeocdn.com; "  // NOLINT
-    "frame-src https://open.spotify.com/embed/; "
+    "frame-src https://open.spotify.com https://accounts.spotify.com; "  // NOLINT
     "frame-ancestors 'none'\r\n";  // NOLINT
 
 namespace fs = std::filesystem;
@@ -292,7 +292,8 @@ bool SendJsonError(SocketHandle sock, int status_code,
                         "application/json; charset=utf-8", body);
 }
 
-void DrainAndHalfClose(SocketHandle sock, std::uint64_t expected_remaining = 0) {
+void DrainAndHalfClose(SocketHandle sock,
+                       std::uint64_t expected_remaining = 0) {
   if (sock == kInvalidSocket) return;
 #ifdef _WIN32
   shutdown(sock, SD_SEND);
@@ -888,13 +889,69 @@ void AppendOembedPreviewFields(std::ostringstream& oss,
   }
 }
 
+const char* SuggestedInstallCommand() {
+#ifdef _WIN32
+  return "start-overtone.bat";
+#else
+  return "./start-overtone.sh";
+#endif
+}
+
+std::string MissingYtdlpMessage(bool ffmpeg_missing) {
+#ifdef _WIN32
+  std::string msg =
+      "URL import needs yt-dlp. Re-run start-overtone.bat to set it up "
+      "automatically, or run: winget install yt-dlp.yt-dlp Gyan.FFmpeg";
+#else
+  std::string msg =
+      "URL import needs yt-dlp. Re-run ./start-overtone.sh to set it up "
+      "automatically, or run: brew install yt-dlp ffmpeg";
+#endif
+  if (ffmpeg_missing) {
+    msg += " (ffmpeg is also missing)";
+  }
+  msg += ". You can also upload a local file or use Tab Audio capture.";
+  return msg;
+}
+
+std::string DetectAvailableJsRuntime() {
+  for (const char* rt : {"node", "deno", "bun", "qjs"}) {
+    if (overtone::core::IsExecutableAvailable(rt)) {
+      return rt;
+    }
+  }
+  return {};
+}
+
+std::string ResolveYtdlpFfmpegLocation(const std::string& ffmpeg_path) {
+  if (!HasExistingFile(ffmpeg_path)) return {};
+  const fs::path p(ffmpeg_path);
+  const std::string fname = ToLowerAscii(p.filename().string());
+  if (fname == "ffmpeg" || fname == "ffmpeg.exe") {
+    return ffmpeg_path;
+  }
+  const fs::path parent = p.parent_path();
+  if (!parent.empty()) {
+    for (const char* name : {"ffmpeg.exe", "ffmpeg"}) {
+      const fs::path candidate = parent / name;
+      if (HasExistingFile(candidate.string())) {
+        return candidate.string();
+      }
+    }
+  }
+  return {};
+}
+
 void SendProviderImportError(SocketHandle client, int status_code,
                              const std::string& status_text,
                              const std::string& code,
                              const std::string& provider,
                              const std::string& official_url,
                              const std::string& message,
-                             const OembedMetadata& preview) {
+                             const OembedMetadata& preview,
+                             const std::string& suggested_command = {},
+                             bool emit_ffmpeg_missing = false,
+                             bool ffmpeg_missing = false) {
   const std::string esc_msg = overtone::analysis::EscapeJsonString(message);
   std::ostringstream oss;
   oss << "{\"ok\":false,\"code\":\""
@@ -904,6 +961,13 @@ void SendProviderImportError(SocketHandle client, int status_code,
       << overtone::analysis::EscapeJsonString(official_url)
       << "\",\"supports_live_tab_capture\":true,\"error\":\"" << esc_msg
       << "\",\"message\":\"" << esc_msg << "\"";
+  if (!suggested_command.empty()) {
+    oss << ",\"suggested_command\":\""
+        << overtone::analysis::EscapeJsonString(suggested_command) << "\"";
+  }
+  if (emit_ffmpeg_missing) {
+    oss << ",\"ffmpeg_missing\":" << (ffmpeg_missing ? "true" : "false");
+  }
   AppendOembedPreviewFields(oss, preview);
   oss << "}";
   SendHttpString(client, status_code, status_text,
@@ -1429,8 +1493,9 @@ void WebServer::HandleTrackCaptions(SocketHandle client,
   }
   if (!HasExistingFile(config_.caption_script) ||
       !overtone::core::IsExecutableAvailable(config_.caption_python)) {
-    SendJsonError(client, 503, "Unavailable",
-                  "Set up local Whisper as described in the README.");
+    SendJsonError(
+        client, 503, "Unavailable",
+        "Local Whisper is not set up. Re-run start-overtone --with-captions.");
     return;
   }
   if (captions_busy_.exchange(true)) {
@@ -1479,8 +1544,8 @@ void WebServer::HandleTrackCaptions(SocketHandle client,
     SendJsonError(client, 422, "Unprocessable Entity",
                   result.exit_code == 2
                       ? "Use English or install a multilingual Whisper model."
-                      : "Check the local Whisper installation and cached model "
-                        "in the README.");
+                      : "Check local Whisper or re-run "
+                        "start-overtone --with-captions.");
     return;
   }
   // Return a draft only. The normal lyrics route owns validation and saving.
@@ -1492,6 +1557,10 @@ void WebServer::HandleTrackCaptions(SocketHandle client,
 void WebServer::HandleWaveform(SocketHandle client) {
   std::uint64_t rev = 0;
   const auto analyzer = GetActiveAnalyzer(&rev);
+  if (!analyzer) {
+    SendJsonError(client, 404, "Not Found", "No active track.");
+    return;
+  }
   const auto& mix = analyzer->mix();
   const std::size_t frames = mix.num_frames();
   const std::size_t count = std::min<std::size_t>(frames, 1200);
@@ -2136,8 +2205,7 @@ std::string WebServer::BuildStatusJson(
   const bool ffmpeg_ok =
       config_.allow_ffmpeg &&
       overtone::core::IsExecutableAvailable(config_.ffmpeg_path);
-  const bool ytdlp_ok =
-      overtone::core::IsExecutableAvailable(config_.ytdlp_path);
+  const bool ytdlp_ok = IsYtdlpAvailable();
   const bool curl_ok =
       overtone::core::IsExecutableAvailable(config_.curl_path);
   const bool onnx_sep_ok =
@@ -2203,8 +2271,12 @@ std::string WebServer::BuildStatusJson(
       << ",\"caption_english_only\":"
       << (config_.caption_model.ends_with(".en") ? "true" : "false")
       << ",\"ffmpeg_available\":" << (ffmpeg_ok ? "true" : "false")
+      << ",\"auto_detected_ffmpeg\":"
+      << (config_.ffmpeg_auto_detected ? "true" : "false")
       << ",\"ytdlp_allowed\":" << (config_.allow_ytdlp ? "true" : "false")
       << ",\"ytdlp_available\":" << (ytdlp_ok ? "true" : "false")
+      << ",\"auto_detected_ytdlp\":"
+      << (config_.ytdlp_auto_detected ? "true" : "false")
       << ",\"curl_available\":" << (curl_ok ? "true" : "false")
       << ",\"direct_url_allowed\":"
       << (config_.allow_direct_url ? "true" : "false")
@@ -2896,8 +2968,9 @@ void WebServer::HandleDirectAudioImport(SocketHandle client,
   }
   if (!overtone::core::IsExecutableAvailable(config_.curl_path)) {
     SendJsonError(client, 503, "Service Unavailable",
-                  "curl was not found on PATH. Install curl or upload a local "
-                  "audio file.",
+                  std::string("curl was not found on PATH. Re-run ") +
+                      SuggestedInstallCommand() +
+                      ", install curl, or upload a local audio file.",
                   "curl_missing");
     return;
   }
@@ -2955,7 +3028,10 @@ void WebServer::HandleDirectAudioImport(SocketHandle client,
   popts.max_stderr_bytes = 8192;
   const auto proc = overtone::core::RunProcess(config_.curl_path, args, popts);
   if (!proc.spawned) {
-    SendJsonError(client, 503, "Service Unavailable", "Failed to launch curl",
+    SendJsonError(client, 503, "Service Unavailable",
+                  std::string("Failed to launch curl. Re-run ") +
+                      SuggestedInstallCommand() +
+                      " or upload a local audio file.",
                   "curl_missing");
     return;
   }
@@ -3153,14 +3229,15 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
         "permission_required");
     return;
   }
-  if (!overtone::core::IsExecutableAvailable(config_.ytdlp_path)) {
+  if (!IsYtdlpAvailable()) {
     const OembedMetadata preview = maybe_yt_preview();
+    const bool ffmpeg_missing =
+        !config_.allow_ffmpeg ||
+        !overtone::core::IsExecutableAvailable(config_.ffmpeg_path);
     SendProviderImportError(
         client, 503, "Service Unavailable", "ytdlp_missing", info.provider,
-        info.canonical_url,
-        "yt-dlp was not found on PATH. Install yt-dlp and ffmpeg, "
-        "upload a local WAV/MP3, or use Tab Audio capture.",
-        preview);
+        info.canonical_url, MissingYtdlpMessage(ffmpeg_missing), preview,
+        SuggestedInstallCommand(), true, ffmpeg_missing);
     return;
   }
   if (import_busy_.exchange(true)) {
@@ -3221,26 +3298,36 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
       "-o",
       out_tmpl,
   };
-  if (HasExistingFile(config_.ffmpeg_path)) {
+  const std::string ffmpeg_loc =
+      ResolveYtdlpFfmpegLocation(config_.ffmpeg_path);
+  if (!ffmpeg_loc.empty()) {
     args.push_back("--ffmpeg-location");
-    args.push_back(config_.ffmpeg_path);
+    args.push_back(ffmpeg_loc);
   }
   if (ProbeYtdlpJsRuntimes()) {
-    args.insert(args.begin(), {"--js-runtimes", "node"});
+    const std::string js_rt = DetectAvailableJsRuntime();
+    if (!js_rt.empty()) {
+      args.insert(args.begin(), {"--js-runtimes", js_rt});
+    }
   }
   args.push_back("--");
   args.push_back(info.canonical_url);
+  const auto full_args = PrependYtdlpArgs(args);
 
   overtone::core::ProcessOptions popts;
   popts.timeout_ms = kYtdlpTimeoutMs;
   popts.max_stdout_bytes = 65536;
   popts.max_stderr_bytes = 8192;
   const auto proc =
-      overtone::core::RunProcess(config_.ytdlp_path, args, popts);
+      overtone::core::RunProcess(config_.ytdlp_path, full_args, popts);
   if (!proc.spawned) {
+    const bool ffmpeg_missing =
+        !config_.allow_ffmpeg ||
+        !overtone::core::IsExecutableAvailable(config_.ffmpeg_path);
     SendProviderImportError(
         client, 503, "Service Unavailable", "ytdlp_missing", info.provider,
-        info.canonical_url, "Failed to launch yt-dlp", maybe_yt_preview());
+        info.canonical_url, MissingYtdlpMessage(ffmpeg_missing),
+        maybe_yt_preview(), SuggestedInstallCommand(), true, ffmpeg_missing);
     return;
   }
   if (proc.timed_out) {
@@ -3378,9 +3465,53 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
                         sep, tr, imported_meta);
 }
 
-bool WebServer::ProbeYtdlpJsRuntimes() {
+std::string WebServer::BuildYtdlpProbeKey() const {
+  std::string key =
+      std::to_string(config_.ytdlp_path.size()) + ":" + config_.ytdlp_path;
+  for (const auto& arg : config_.ytdlp_prefix_args) {
+    key += "|" + std::to_string(arg.size()) + ":" + arg;
+  }
+  return key;
+}
+
+std::vector<std::string> WebServer::PrependYtdlpArgs(
+    const std::vector<std::string>& args) const {
+  if (config_.ytdlp_prefix_args.empty()) return args;
+  std::vector<std::string> out;
+  out.reserve(config_.ytdlp_prefix_args.size() + args.size());
+  out.insert(out.end(), config_.ytdlp_prefix_args.begin(),
+             config_.ytdlp_prefix_args.end());
+  out.insert(out.end(), args.begin(), args.end());
+  return out;
+}
+
+bool WebServer::IsYtdlpAvailable() const {
+  if (!overtone::core::IsExecutableAvailable(config_.ytdlp_path)) {
+    return false;
+  }
+  if (config_.ytdlp_prefix_args.empty()) {
+    return true;
+  }
+  const std::string key = BuildYtdlpProbeKey();
   std::lock_guard<std::mutex> lock(ytdlp_probe_mutex_);
-  if (ytdlp_probed_path_ == config_.ytdlp_path) {
+  if (ytdlp_version_probed_key_ == key) {
+    return ytdlp_version_ok_;
+  }
+  overtone::core::ProcessOptions probe_opts;
+  probe_opts.timeout_ms = 5000;
+  probe_opts.max_stdout_bytes = 4096;
+  probe_opts.max_stderr_bytes = 4096;
+  const auto res = overtone::core::RunProcess(
+      config_.ytdlp_path, PrependYtdlpArgs({"--version"}), probe_opts);
+  ytdlp_version_probed_key_ = key;
+  ytdlp_version_ok_ = res.spawned && !res.timed_out && res.exit_code == 0;
+  return ytdlp_version_ok_;
+}
+
+bool WebServer::ProbeYtdlpJsRuntimes() {
+  const std::string key = BuildYtdlpProbeKey();
+  std::lock_guard<std::mutex> lock(ytdlp_probe_mutex_);
+  if (ytdlp_js_probed_key_ == key) {
     return ytdlp_supports_js_runtimes_;
   }
   overtone::core::ProcessOptions probe_opts;
@@ -3388,10 +3519,11 @@ bool WebServer::ProbeYtdlpJsRuntimes() {
   probe_opts.max_stdout_bytes = 131072;
   probe_opts.max_stderr_bytes = 8192;
   const auto help = overtone::core::RunProcess(
-      config_.ytdlp_path, {"--ignore-config", "--help"}, probe_opts);
+      config_.ytdlp_path, PrependYtdlpArgs({"--ignore-config", "--help"}),
+      probe_opts);
   const std::string help_text(help.stdout_bytes.begin(),
                               help.stdout_bytes.end());
-  ytdlp_probed_path_ = config_.ytdlp_path;
+  ytdlp_js_probed_key_ = key;
   ytdlp_supports_js_runtimes_ =
       help.spawned && !help.timed_out && help.exit_code == 0 &&
       help_text.find("--js-runtimes") != std::string::npos;

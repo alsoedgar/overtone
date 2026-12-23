@@ -83,6 +83,8 @@ interface UrlMetadataResult extends ImportUrlResponse {
   author_name?: string;
   author_url?: string;
   oembed?: boolean;
+  suggested_command?: string;
+  ffmpeg_missing?: boolean;
 }
 
 const state = {
@@ -358,10 +360,11 @@ function setNotice(
   tone: 'info' | 'ok' | 'warn' | 'err' = 'info',
   links?: ImportUrlLink[],
   extraAction?: { label: string; onClick: () => void },
+  suggestedCommand?: string,
 ): void {
   const box = el('statusNotice');
   window.clearTimeout(noticeTimer);
-  if (tone === 'ok' && !links?.length && !extraAction) {
+  if (tone === 'ok' && !links?.length && !extraAction && !suggestedCommand) {
     noticeTimer = window.setTimeout(() => box.classList.add('hidden'), 5000);
   }
   box.className = `notice ${tone}`;
@@ -374,6 +377,25 @@ function setNotice(
     btn.textContent = extraAction.label;
     btn.addEventListener('click', extraAction.onClick);
     actions.appendChild(btn);
+  }
+  if (suggestedCommand) {
+    const cmd = document.createElement('code');
+    cmd.className = 'notice-cmd';
+    cmd.textContent = suggestedCommand;
+    cmd.title = 'Click to copy command';
+    cmd.style.cssText =
+      'font-family:var(--mono,ui-monospace,monospace);font-size:12px;padding:3px 7px;border-radius:4px;border:1px solid var(--hairline-strong,currentColor);cursor:pointer;user-select:all';
+    cmd.addEventListener('click', () => {
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard
+          .writeText(suggestedCommand)
+          .then(() => {
+            cmd.title = 'Copied!';
+          })
+          .catch(() => {});
+      }
+    });
+    actions.appendChild(cmd);
   }
   if (links) {
     for (const item of links) {
@@ -466,7 +488,7 @@ function updateSpotifyCardDetails(body: HTMLElement, d: UrlMetadataResult): void
     const img = document.createElement('img');
     img.src = thumb;
     img.alt = '';
-    img.addEventListener('error', () => coverRow?.remove());
+    img.addEventListener('error', () => img.remove());
     const textWrap = document.createElement('div');
     if (heading) textWrap.appendChild(heading);
     if (metaLine) textWrap.appendChild(metaLine);
@@ -474,7 +496,15 @@ function updateSpotifyCardDetails(body: HTMLElement, d: UrlMetadataResult): void
     body.prepend(coverRow);
   } else if (thumb && coverRow) {
     const existingImg = coverRow.querySelector('img');
-    if (existingImg) existingImg.src = thumb;
+    if (existingImg) {
+      existingImg.src = thumb;
+    } else {
+      const img = document.createElement('img');
+      img.src = thumb;
+      img.alt = '';
+      img.addEventListener('error', () => img.remove());
+      coverRow.prepend(img);
+    }
   }
 }
 
@@ -572,22 +602,42 @@ async function fetchSpotifyMetadata(link: string): Promise<void> {
         transcriber: pipe.transcriber,
       }),
     });
-    if (reqId !== state.spotifyMetaReqId || !res.ok || !res.data) return;
-    const merged: UrlMetadataResult = {
-      ...(state.spotifyMeta?.official_url === link ? state.spotifyMeta : {}),
-      ...res.data,
-      official_url: link,
-    };
-    state.spotifyMeta = merged;
-    const card = el('sourceCard');
-    if (!card.classList.contains('hidden') && card.dataset.spotifyUrl === link) {
-      const iframe = card.querySelector('iframe');
-      if (iframe && merged.title) iframe.title = 'Spotify · ' + merged.title;
-      const body = card.querySelector('div');
-      if (body) updateSpotifyCardDetails(body, merged);
+    if (reqId !== state.spotifyMetaReqId) return;
+    if (
+      res.data &&
+      (res.data.title || res.data.artist || res.data.author_name || res.data.thumbnail_url)
+    ) {
+      const merged: UrlMetadataResult = {
+        ...(state.spotifyMeta?.official_url === link ? state.spotifyMeta : {}),
+        ...res.data,
+        official_url: link,
+      };
+      state.spotifyMeta = merged;
+      const card = el('sourceCard');
+      if (!card.classList.contains('hidden') && card.dataset.spotifyUrl === link) {
+        const iframe = card.querySelector('iframe');
+        if (iframe && merged.title) iframe.title = 'Spotify · ' + merged.title;
+        const body = card.querySelector('div');
+        if (body) updateSpotifyCardDetails(body, merged);
+      }
+      if (state.spotifyUrl === link) {
+        applySpotifyMetaToActive(link, merged);
+      }
     }
-    if (state.spotifyUrl === link) {
-      applySpotifyMetaToActive(link, merged);
+    if (!res.ok) {
+      console.warn(
+        'Spotify metadata unavailable (HTTP %d): %s',
+        res.status,
+        res.error || res.data?.error || 'unknown error',
+      );
+      const card = el('sourceCard');
+      if (!card.classList.contains('hidden') && card.dataset.spotifyUrl === link) {
+        const metaLine = card.querySelector('.source-meta-line') as HTMLElement | null;
+        if (metaLine && metaLine.hidden) {
+          metaLine.textContent = 'Metadata unavailable; player ready below.';
+          metaLine.hidden = false;
+        }
+      }
     }
   } catch {
     // Offline or server unavailable; embed still works cleanly.
@@ -756,7 +806,7 @@ function updateToolStatus(st?: ServerStatus): void {
       st.ytdlp_available ? 'is-ok' : 'is-off',
       st.ytdlp_available
         ? `yt-dlp available${ytAuto}`
-        : 'yt-dlp not found (install for YouTube/SoundCloud/Bandcamp/Vimeo import)',
+        : 'yt-dlp not found. Re-run start-overtone.bat or ./start-overtone.sh for URL import.',
     );
   } else {
     apply(ytEl, 'is-off', 'yt-dlp availability not reported');
@@ -769,7 +819,7 @@ function updateToolStatus(st?: ServerStatus): void {
     apply(
       modeEl,
       'is-warn',
-      `yt-dlp is not installed. Install yt-dlp for URL import, or use Tab Audio capture${providersHint}`,
+      `yt-dlp is not installed. Re-run start-overtone.bat or ./start-overtone.sh for URL import, or use Tab Audio capture${providersHint}`,
     );
     modeLabel.textContent = 'url: no bin';
   } else if (st.ytdlp_allowed === false) {
@@ -783,7 +833,7 @@ function updateToolStatus(st?: ServerStatus): void {
     apply(
       modeEl,
       'is-warn',
-      `yt-dlp is available, but ffmpeg is missing. Install ffmpeg to decode downloaded URL audio${providersHint}`,
+      `yt-dlp is available, but ffmpeg is missing. Re-run start-overtone.bat or ./start-overtone.sh to decode downloaded URL audio${providersHint}`,
     );
     modeLabel.textContent = 'url: no ffmpeg';
   } else if (st.ytdlp_available === true || st.ytdlp_allowed === true) {
@@ -4171,7 +4221,8 @@ function bindEvents(): void {
       const captureAction = offerCapture
         ? { label: 'Capture Tab Audio', onClick: () => void startLive('tab') }
         : undefined;
-      setNotice(msg, res.ok ? 'info' : 'warn', links, captureAction);
+      const suggestedCmd = d?.suggested_command?.trim() || undefined;
+      setNotice(msg, res.ok ? 'info' : 'warn', links, captureAction, suggestedCmd);
     } catch (err) {
       setNotice(`Import failed: ${(err as Error).message}`, 'err');
     } finally {

@@ -70,6 +70,11 @@ std::vector<StringFret> GetCandidates(int midi_pitch, const Tuning& tuning,
   std::sort(cands.begin(), cands.end(),
             [](const StringFret& a, const StringFret& b) {
               if (a.fret != b.fret) return a.fret < b.fret;
+              if (a.fret >= 5 && b.fret >= 5) {
+                const bool a_mid = a.string_idx >= 1 && a.string_idx <= 2;
+                const bool b_mid = b.string_idx >= 1 && b.string_idx <= 2;
+                if (a_mid != b_mid) return a_mid;
+              }
               return a.string_idx < b.string_idx;
             });
   return cands;
@@ -103,10 +108,14 @@ ChordState ScoreState(const std::vector<StringFret>& pos,
       fretted_sum += static_cast<double>(sf.fret);
       ++fretted_count;
       // Prefer playable lower positions (frets 0-5) over unnecessary
-      // high-neck fingerings on thicker strings.
-      const double string_weight =
-          1.0 + 0.12 * static_cast<double>(sf.string_idx);
+      // high-neck fingerings on thicker strings, while softening the high-e
+      // bias on mid/high fretted notes (fret >= 5) so melodies spread
+      // naturally across strings 1-3.
       const double f = static_cast<double>(sf.fret);
+      const double string_weight =
+          (sf.fret >= 5)
+              ? 1.0 + 0.03 * static_cast<double>(sf.string_idx)
+              : 1.0 + 0.12 * static_cast<double>(sf.string_idx);
       double pos_cost = config.high_fret_weight * f * string_weight;
       if (f > 5.0) {
         pos_cost += 0.08 * (f - 5.0) * (f - 5.0);

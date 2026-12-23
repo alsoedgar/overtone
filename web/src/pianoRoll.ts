@@ -63,10 +63,32 @@ interface RollNote {
   endSec: number;
   velocity: number;
   instrument: RollInstrument;
+  isDrum: boolean;
   noteName: string;
   stringNumber?: number;
   fret?: number;
   pitchBends?: PitchBendPoint[];
+}
+
+export interface FretPosition {
+  stringNumber: number;
+  fret: number;
+}
+
+export interface FretVoiceNote {
+  midi: number;
+  startSec: number;
+  endSec: number;
+  stringNumber?: number;
+  fret?: number;
+}
+
+export interface FretSolveContext {
+  occupied?: Set<number>;
+  startSec?: number;
+  stringFreeAt?: number[];
+  lastFret?: number | null;
+  lastLane?: number | null;
 }
 
 interface ColorRgb {
@@ -220,6 +242,12 @@ function drawFittedText(
   return false;
 }
 
+function isDrumInstrument(raw: string | undefined): boolean {
+  const s = (raw ?? '').trim().toLowerCase();
+  if (!s) return false;
+  return /\b(drum|drums|perc|percussion|kick|snare|hihat|hi-hat|cymbal)\b/.test(s);
+}
+
 function normalizeInstrument(raw: string | undefined): RollInstrument {
   const s = (raw ?? '').trim().toLowerCase();
   if (!s) return 'other';
@@ -287,36 +315,148 @@ function tuningsMatch(a: number[], b: number[]): boolean {
   return true;
 }
 
-function solveFretPosition(
+export function solveFretPosition(
   midi: number,
   openMidi: number[],
   capo: number,
   maxFret = 22,
-  occupied?: Set<number>,
-): { stringNumber: number; fret: number } | null {
+  ctx?: Set<number> | FretSolveContext,
+): FretPosition | null {
+  const numStrings = openMidi.length;
+  const occupied = ctx instanceof Set ? ctx : ctx?.occupied;
+  const startSec = ctx instanceof Set ? undefined : ctx?.startSec;
+  const stringFreeAt = ctx instanceof Set ? undefined : ctx?.stringFreeAt;
+  const lastFret = ctx instanceof Set ? null : (ctx?.lastFret ?? null);
+  const lastLane = ctx instanceof Set ? null : (ctx?.lastLane ?? null);
+
   let bestAbove: { stringNumber: number; fret: number; score: number } | null = null;
   let bestBelow: { stringNumber: number; fret: number; score: number } | null = null;
-  for (let i = 0; i < openMidi.length; i++) {
+  for (let i = 0; i < numStrings; i++) {
     const fret = midi - openMidi[i];
     if (fret < 0 || fret > maxFret) continue;
     const stringNumber = i + 1;
-    const occupiedPenalty = occupied?.has(stringNumber) ? 35 : 0;
-    const openBonus = fret === 0 || (capo > 0 && fret === capo) ? -1.5 : 0;
+    const lane = numStrings - stringNumber;
+
+    let busyPenalty = 0;
+    if (occupied?.has(stringNumber)) {
+      busyPenalty = 50;
+    } else if (stringFreeAt && startSec !== undefined) {
+      const freeAt = stringFreeAt[i] ?? -Infinity;
+      const overlap = freeAt + 0.04 - startSec;
+      if (overlap > 0) {
+        // Strongly steer overlapping/rapid notes onto a free string; if every
+        // string is busy, prefer the one that frees up soonest.
+        busyPenalty = 40 + Math.min(10, overlap * 4);
+      }
+    }
+
+    const isOpen = fret === 0 || (capo > 0 && fret === capo);
+    const openBonus = isOpen ? -1.5 : 0;
+    // Soften high-e preference on mid/high fretted notes (frets 5-14) so
+    // melodies spread naturally across B/G/D strings.
+    const stringBias = fret < 5 ? i * 0.04 : 0;
+    const laneCost = lastLane !== null && !isOpen ? Math.abs(lane - lastLane) * 0.12 : 0;
+    const handCost =
+      lastFret !== null && !isOpen
+        ? (() => {
+            const dist = Math.abs(fret - lastFret);
+            return dist * 0.9 + (dist > 4 ? (dist - 4) * 1.4 : 0);
+          })()
+        : 0;
+
     if (capo > 0 && fret < capo) {
-      const score = occupiedPenalty + fret + i * 0.08;
+      const score = busyPenalty + fret * 0.35 + handCost + laneCost + stringBias;
       if (!bestBelow || score < bestBelow.score) {
         bestBelow = { stringNumber, fret, score };
       }
       continue;
     }
     const relFret = capo > 0 ? fret - capo : fret;
-    const score = occupiedPenalty + relFret + openBonus + i * 0.08;
+    const highNeckPenalty = relFret > 14 ? (relFret - 14) * 0.45 : 0;
+    const baseFretCost = relFret * 0.28 + highNeckPenalty;
+    const score = busyPenalty + baseFretCost + openBonus + handCost + laneCost + stringBias;
     if (!bestAbove || score < bestAbove.score) {
       bestAbove = { stringNumber, fret, score };
     }
   }
   const chosen = bestAbove ?? bestBelow;
   return chosen ? { stringNumber: chosen.stringNumber, fret: chosen.fret } : null;
+}
+
+export function assignFretPositions(
+  notes: FretVoiceNote[],
+  openMidi: number[],
+  capo: number,
+  scoreMatchesModeTuning = false,
+  maxFret = 22,
+): Array<FretPosition | null> {
+  const numStrings = openMidi.length;
+  const assignments: Array<FretPosition | null> = new Array(notes.length).fill(null);
+  const stringFreeAt = new Array<number>(numStrings).fill(-Infinity);
+  let lastFret: number | null = null;
+  let lastLane: number | null = null;
+  let lastStartSec = -Infinity;
+
+  for (let i = 0; i < notes.length; i++) {
+    const n = notes[i];
+    // After a long pause with all strings free, allow a fresh hand position.
+    if (n.startSec - lastStartSec > 2.0 && stringFreeAt.every((t) => n.startSec >= t + 0.04)) {
+      lastFret = null;
+    }
+    lastStartSec = n.startSec;
+
+    if (
+      scoreMatchesModeTuning &&
+      n.stringNumber !== undefined &&
+      n.fret !== undefined &&
+      n.stringNumber >= 1 &&
+      n.stringNumber <= numStrings &&
+      (capo === 0 || n.fret >= capo)
+    ) {
+      const sIdx = n.stringNumber - 1;
+      const collides = n.startSec < stringFreeAt[sIdx] + 0.04;
+      if (!collides) {
+        assignments[i] = { stringNumber: n.stringNumber, fret: n.fret };
+        stringFreeAt[sIdx] = Math.max(stringFreeAt[sIdx], n.endSec);
+        if (n.fret > 0 && (capo === 0 || n.fret > capo)) {
+          lastFret = n.fret;
+        }
+        lastLane = numStrings - n.stringNumber;
+        continue;
+      }
+    }
+
+    const solved = solveFretPosition(n.midi, openMidi, capo, maxFret, {
+      startSec: n.startSec,
+      stringFreeAt,
+      lastFret,
+      lastLane,
+    });
+    if (solved) {
+      const sIdx = solved.stringNumber - 1;
+      assignments[i] = solved;
+      stringFreeAt[sIdx] = Math.max(stringFreeAt[sIdx], n.endSec);
+      if (solved.fret > 0 && (capo === 0 || solved.fret > capo)) {
+        lastFret = solved.fret;
+      }
+      lastLane = numStrings - solved.stringNumber;
+    } else if (
+      scoreMatchesModeTuning &&
+      n.stringNumber !== undefined &&
+      n.fret !== undefined &&
+      n.stringNumber >= 1 &&
+      n.stringNumber <= numStrings
+    ) {
+      const sIdx = n.stringNumber - 1;
+      assignments[i] = { stringNumber: n.stringNumber, fret: n.fret };
+      stringFreeAt[sIdx] = Math.max(stringFreeAt[sIdx], n.endSec);
+      if (n.fret > 0 && (capo === 0 || n.fret > capo)) {
+        lastFret = n.fret;
+      }
+      lastLane = numStrings - n.stringNumber;
+    }
+  }
+  return assignments;
 }
 
 function bendAtProgress(
@@ -369,6 +509,7 @@ export class FallingTileVisualizer {
   private readonly opts: FallingTileOptions;
   private score: ScoreData | null = null;
   private mode: RollMode = 'all';
+  private arrangeMode = false;
   private capo = 0;
   private lookAheadSec = 3.2;
   private liveMidi: number | null = null;
@@ -429,9 +570,19 @@ export class FallingTileVisualizer {
     this.requestRender();
   }
 
-  setMode(mode: RollMode): void {
-    if (this.mode === mode) return;
+  setMode(mode: RollMode, arrange?: boolean): void {
+    const nextArrange = arrange !== undefined ? Boolean(arrange) : this.arrangeMode;
+    if (this.mode === mode && this.arrangeMode === nextArrange) return;
     this.mode = mode;
+    this.arrangeMode = nextArrange;
+    this.rebuildActiveNotes();
+    this.requestRender();
+  }
+
+  setArrangeMode(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.arrangeMode === next) return;
+    this.arrangeMode = next;
     this.rebuildActiveNotes();
     this.requestRender();
   }
@@ -636,6 +787,7 @@ export class FallingTileVisualizer {
           endSec,
           velocity: normalizeVelocity(ev.velocity),
           instrument,
+          isDrum: isDrumInstrument(ev.instrument),
           noteName: ev.note_name?.trim() || midiName(midi),
           stringNumber,
           fret,
@@ -651,6 +803,7 @@ export class FallingTileVisualizer {
           endSec: tm.endSec,
           velocity: tm.velocity,
           instrument: defaultInst,
+          isDrum: false,
           noteName: midiName(midi),
           stringNumber: tm.stringNumber,
           fret: tm.fret,
@@ -670,6 +823,9 @@ export class FallingTileVisualizer {
 
     if (mode === 'all') {
       filtered = this.allNotes;
+    } else if (this.arrangeMode) {
+      const harmonic = this.allNotes.filter((n) => !n.isDrum);
+      filtered = harmonic.length > 0 ? harmonic : this.allNotes;
     } else if (mode === 'piano') {
       filtered = this.allNotes.filter((n) => n.instrument === 'piano');
     } else if (mode === 'vocals') {
@@ -693,7 +849,7 @@ export class FallingTileVisualizer {
     }
     this.prefixMaxEnd = maxEnds;
 
-    if (this.isFretboardMode() && this.score) {
+    if (this.isFretboardMode() && this.score && !this.arrangeMode) {
       const preset = TUNING_PRESETS[mode as 'guitar' | 'dropd' | 'bass' | 'ukulele'];
       this.scoreMatchesModeTuning = tuningsMatch(this.score.open_midi ?? [], preset.openMidi);
     } else {
@@ -712,56 +868,13 @@ export class FallingTileVisualizer {
     }
     const mode = this.mode as 'guitar' | 'dropd' | 'bass' | 'ukulele';
     const preset = TUNING_PRESETS[mode];
-    const numStrings = preset.openMidi.length;
-    const assignments: Array<{ stringNumber: number; fret: number } | null> = new Array(
-      this.activeNotes.length,
-    ).fill(null);
-
-    const chordOccupied = new Set<number>();
-    let chordAnchorSec = -1;
-
-    for (let i = 0; i < this.activeNotes.length; i++) {
-      const n = this.activeNotes[i];
-      if (Math.abs(n.startSec - chordAnchorSec) > 0.04) {
-        chordOccupied.clear();
-        chordAnchorSec = n.startSec;
-      }
-
-      if (
-        this.scoreMatchesModeTuning &&
-        n.stringNumber !== undefined &&
-        n.fret !== undefined &&
-        n.stringNumber >= 1 &&
-        n.stringNumber <= numStrings &&
-        (this.capo === 0 || n.fret >= this.capo)
-      ) {
-        assignments[i] = { stringNumber: n.stringNumber, fret: n.fret };
-        chordOccupied.add(n.stringNumber);
-        continue;
-      }
-
-      const solved = solveFretPosition(
-        n.midi,
-        preset.openMidi,
-        this.capo,
-        22,
-        chordOccupied,
-      );
-      if (solved) {
-        assignments[i] = solved;
-        chordOccupied.add(solved.stringNumber);
-      } else if (
-        this.scoreMatchesModeTuning &&
-        n.stringNumber !== undefined &&
-        n.fret !== undefined &&
-        n.stringNumber >= 1 &&
-        n.stringNumber <= numStrings
-      ) {
-        assignments[i] = { stringNumber: n.stringNumber, fret: n.fret };
-        chordOccupied.add(n.stringNumber);
-      }
-    }
-    this.fretAssignments = assignments;
+    this.fretAssignments = assignFretPositions(
+      this.activeNotes,
+      preset.openMidi,
+      this.capo,
+      this.scoreMatchesModeTuning,
+      22,
+    );
   }
 
   private shouldShowPianoKeyboard(): boolean {
@@ -1671,14 +1784,45 @@ export class FallingTileVisualizer {
     ctx.rect(0, 0, w, strikeY);
     ctx.clip();
 
+    // Group visible tiles by lane so consecutive tiles on the same string
+    // leave at least a 3px gap and never smear over each other.
+    const TILE_GAP_PX = 3;
+    const tilesByLane = new Map<number, VisibleFretTile[]>();
+    for (let i = 0; i < tiles.length; i++) {
+      const list = tilesByLane.get(tiles[i].lane);
+      if (list) list.push(tiles[i]);
+      else tilesByLane.set(tiles[i].lane, [tiles[i]]);
+    }
+    const drawBounds = new Map<VisibleFretTile, { drawY: number; tileH: number }>();
+    for (const laneTiles of tilesByLane.values()) {
+      laneTiles.sort((a, b) => b.yBottom - a.yBottom);
+      for (let k = 0; k < laneTiles.length; k++) {
+        const t = laneTiles[k];
+        const next = k + 1 < laneTiles.length ? laneTiles[k + 1] : null;
+        const bot = t.yBottom - 1;
+        const naturalTop = t.yTop + 1;
+        const minAllowedTop = next ? next.yBottom - 1 + TILE_GAP_PX : -Infinity;
+        const availH = bot - minAllowedTop;
+        const isCrowded = (next !== null && availH < 25) || t.yBottom - t.yTop < 24;
+        const minH = isCrowded ? 16 : 22;
+        let drawTop = Math.min(naturalTop, bot - minH);
+        if (next && drawTop < minAllowedTop) {
+          drawTop = Math.min(bot - 6, minAllowedTop);
+        }
+        const tileH = Math.max(6, bot - drawTop);
+        drawBounds.set(t, { drawY: bot - tileH, tileH });
+      }
+    }
+
     const tileMaxW = Math.min(laneW - 10, 62);
     for (let i = 0; i < tiles.length; i++) {
       const t = tiles[i];
       const cx = marginX + (t.lane + 0.5) * laneW;
       const tileW = Math.max(24, tileMaxW);
+      const bounds = drawBounds.get(t);
       const rawH = t.yBottom - t.yTop;
-      const tileH = Math.max(22, rawH - 2);
-      const drawY = rawH < 24 ? t.yBottom - tileH : t.yTop + 1;
+      const tileH = bounds ? bounds.tileH : Math.max(16, rawH - 2);
+      const drawY = bounds ? bounds.drawY : rawH < 18 ? t.yBottom - tileH : t.yTop + 1;
       const drawX = cx - tileW * 0.5;
 
       const velBright = 0.76 + t.velocity * 0.3;
@@ -1726,15 +1870,20 @@ export class FallingTileVisualizer {
         ctx.restore();
       }
 
-      // Crisp bold fret badge anchored near the leading (bottom) edge of the tile.
-      const badgeY = drawY + tileH - 11;
-      ctx.save();
-      ctx.font = `700 12px ${this.theme.fontMono}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = isLightColor(t.color) && !t.oob ? '#14120e' : this.theme.paper;
-      drawFittedText(ctx, t.oob ? `(${t.fret})` : String(t.dispFret), cx, badgeY, tileW - 4);
-      ctx.restore();
+      // Crisp bold fret badge centered inside compact tiles or anchored near
+      // the leading (bottom) edge of sustained tiles.
+      if (tileH >= 11) {
+        const isCompact = tileH <= 24;
+        const badgeY = isCompact ? drawY + tileH * 0.5 + 0.5 : drawY + tileH - 11;
+        const fontSize = tileH < 18 ? 10 : isCompact ? 11 : 12;
+        ctx.save();
+        ctx.font = `700 ${fontSize}px ${this.theme.fontMono}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = isLightColor(t.color) && !t.oob ? '#14120e' : this.theme.paper;
+        drawFittedText(ctx, t.oob ? `(${t.fret})` : String(t.dispFret), cx, badgeY, tileW - 4);
+        ctx.restore();
+      }
     }
 
     // Upward strike sparks on active lanes.

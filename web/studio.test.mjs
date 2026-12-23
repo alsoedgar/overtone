@@ -15,11 +15,13 @@ const [
   { captionAt, parseLrc, formatLrc },
   scoreTiming,
   synth,
+  pianoRoll,
 ] = await Promise.all([
   server.ssrLoadModule('/src/api.ts'),
   server.ssrLoadModule('/src/captions.ts'),
   server.ssrLoadModule('/src/scoreTiming.ts'),
   server.ssrLoadModule('/src/synth.ts'),
+  server.ssrLoadModule('/src/pianoRoll.ts'),
 ]).finally(() => server.close());
 
 const cues = [
@@ -174,4 +176,42 @@ test('key signatures, enharmonic spelling, transposition, and dotted durations',
   assert.equal(scoreTiming.pickDottedDuration(3, 4).code, '8d');
   assert.equal(scoreTiming.pickDottedDuration(12, 4).code, 'hd');
   assert.deepEqual(scoreTiming.decomposeRestTicks(6, 4).map((r) => r.code), ['qd']);
+});
+
+test('assignFretPositions spreads overlapping E4-D6 notes across multiple strings', () => {
+  const dropDTuning = [64, 59, 55, 50, 45, 38];
+  const notes = [
+    { midi: 64, startSec: 0.0, endSec: 1.0 }, // E4
+    { midi: 66, startSec: 0.1, endSec: 1.1 }, // F#4
+    { midi: 67, startSec: 0.2, endSec: 1.2 }, // G4
+    { midi: 69, startSec: 0.3, endSec: 1.3 }, // A4
+    { midi: 71, startSec: 0.4, endSec: 1.4 }, // B4
+    { midi: 74, startSec: 0.5, endSec: 1.5 }, // D5
+    { midi: 76, startSec: 0.6, endSec: 1.6 }, // E5
+    { midi: 86, startSec: 0.7, endSec: 1.7 }, // D6
+  ];
+  const assigned = pianoRoll.assignFretPositions(notes, dropDTuning, 0, false, 22);
+  assert.equal(assigned.length, notes.length);
+  const stringsUsed = new Set();
+  for (let i = 0; i < assigned.length; i++) {
+    const pos = assigned[i];
+    assert.ok(pos, `expected fret assignment for note ${i}`);
+    assert.equal(dropDTuning[pos.stringNumber - 1] + pos.fret, notes[i].midi);
+    stringsUsed.add(pos.stringNumber);
+  }
+  assert.ok(stringsUsed.size >= 3, `expected >= 3 strings used, got ${[...stringsUsed]}`);
+
+  // Even when backend string numbers match the tuning, colliding notes on the
+  // same string are re-voiced onto a free string.
+  const colliding = [
+    { midi: 64, startSec: 0.0, endSec: 0.8, stringNumber: 1, fret: 0 },
+    { midi: 67, startSec: 0.1, endSec: 0.9, stringNumber: 1, fret: 3 },
+    { midi: 69, startSec: 0.2, endSec: 1.0, stringNumber: 1, fret: 5 },
+  ];
+  const revoiced = pianoRoll.assignFretPositions(colliding, dropDTuning, 0, true, 22);
+  const revoicedStrings = new Set(revoiced.map((p) => p?.stringNumber));
+  assert.equal(revoicedStrings.size, 3);
+  for (let i = 0; i < revoiced.length; i++) {
+    assert.equal(dropDTuning[revoiced[i].stringNumber - 1] + revoiced[i].fret, colliding[i].midi);
+  }
 });

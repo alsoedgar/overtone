@@ -864,4 +864,56 @@ OVT_TEST(MusicXmlUsesBeatGridForHarmonyPlacement) {
   OVT_EXPECT_TRUE(h_pos > m2_pos);
 }
 
+OVT_TEST(TabSolverDropDMidHighMultiStringVoicing) {
+  const auto tuning = overtone::notation::GuitarDropDTuning();
+  overtone::notation::QuantizedScore score;
+  score.time_signature = {4, 4};
+  score.divisions = 4;
+  score.bpm = 120.0;
+
+  overtone::notation::QuantizedMeasure m1;
+  m1.number = 1;
+  // Mid/high Em triad (E4, G4, B4) followed by descending melody notes.
+  m1.notes.push_back({64, 0, 4, 0.8f, false, false, false});
+  m1.notes.push_back({67, 0, 4, 0.8f, false, false, true});
+  m1.notes.push_back({71, 0, 4, 0.8f, false, false, true});
+  const std::vector<int> melody = {74, 71, 69, 67, 64};
+  for (std::size_t i = 0; i < melody.size(); ++i) {
+    m1.notes.push_back({melody[i], static_cast<int>(4 + i * 2), 2, 0.8f,
+                        false, false, false});
+  }
+  score.measures.push_back(m1);
+
+  const auto tabs = overtone::notation::SolveTablature(score, tuning);
+  OVT_EXPECT_EQ(tabs.size(), 3 + melody.size());
+
+  std::set<int> used_strings;
+  std::set<int> chord_strings;
+  int chord_min_fret = std::numeric_limits<int>::max();
+  int chord_max_fret = -1;
+  for (const auto& tn : tabs) {
+    OVT_EXPECT_TRUE(tn.string_number >= 1 &&
+                    tn.string_number <=
+                        static_cast<int>(tuning.open_midi.size()));
+    OVT_EXPECT_EQ(
+        tuning.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
+            tn.fret,
+        tn.midi_pitch);
+    used_strings.insert(tn.string_number);
+    if (tn.tick == 0) {
+      OVT_EXPECT_TRUE(chord_strings.insert(tn.string_number).second);
+      if (tn.fret > 0) {
+        chord_min_fret = std::min(chord_min_fret, tn.fret);
+        chord_max_fret = std::max(chord_max_fret, tn.fret);
+      }
+    }
+  }
+  // Should voice the Em triad cleanly across strings 1-3 in a tight box
+  // rather than funneling mid/high notes onto high e (string 1).
+  OVT_EXPECT_EQ(chord_strings.size(), std::size_t{3});
+  OVT_EXPECT_TRUE(chord_max_fret >= chord_min_fret);
+  OVT_EXPECT_TRUE((chord_max_fret - chord_min_fret) <= 4);
+  OVT_EXPECT_TRUE(used_strings.size() >= 3);
+}
+
 OVT_MAIN()

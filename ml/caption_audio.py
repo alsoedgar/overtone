@@ -96,6 +96,7 @@ def cuda_ready(runtime, load=ctypes.CDLL):
 def run_caption_model(factory, model_name, audio, language, use_cuda):
     """Retry the entire recording, including failures in the lazy decoder."""
     for device in (("cuda", "cpu") if use_cuda else ("cpu",)):
+        model = None
         try:
             audio.seek(0)
             model = factory(model_name, device=device,
@@ -107,6 +108,7 @@ def run_caption_model(factory, model_name, audio, language, use_cuda):
             print(f"caption_device={device}", file=sys.stderr)
             return cues
         except (RuntimeError, OSError, ValueError, MemoryError):
+            model = None
             if device == "cpu":
                 raise
             print("Caption GPU failed. Retrying on CPU.", file=sys.stderr)

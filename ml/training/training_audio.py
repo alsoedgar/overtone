@@ -23,42 +23,128 @@ def resolve_splits(data_root: Path) -> tuple[Path, Path | None]:
     return train, None
 
 
-def note_intervals(messages) -> list[tuple[float, float, int]]:
-    """Convert delta-second MIDI messages to sounding notes, including CC64."""
-    down = defaultdict(list)
-    sustained = defaultdict(list)
-    pedal = set()
-    events = []
+def _append_bend_point(
+    curve: list[tuple[float, float]], now: float, bend_semitones: float
+) -> None:
+    if curve and curve[-1][0] == now:
+        curve[-1] = (now, bend_semitones)
+    else:
+        curve.append((now, bend_semitones))
+
+
+def _update_rpn_bend_range(
+    msg,
+    rpn_msb: dict[int, int],
+    rpn_lsb: dict[int, int],
+    bend_range: dict[int, float],
+) -> None:
+    ch = msg.channel
+    if msg.control == 101:
+        rpn_msb[ch] = msg.value
+    elif msg.control == 100:
+        rpn_lsb[ch] = msg.value
+    elif (rpn_msb[ch], rpn_lsb[ch]) == (0, 0):
+        if msg.control == 6:
+            # Data entry MSB sets integer semitones (default ±2).
+            frac = bend_range[ch] - math.floor(bend_range[ch])
+            bend_range[ch] = max(0.0, float(msg.value) + frac)
+        elif msg.control == 38:
+            # Data entry LSB sets fractional cents (1/100 semitone).
+            bend_range[ch] = math.floor(bend_range[ch]) + float(msg.value) / 100.0
+
+
+def pitch_bend_curves(
+    messages, pitch_bend_range: float = 2.0
+) -> dict[int, list[tuple[float, float]]]:
+    """Extract per-channel MIDI pitchwheel curves as (time_sec, semitone_offset)."""
+    curves: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    rpn_msb: dict[int, int] = defaultdict(lambda: 127)
+    rpn_lsb: dict[int, int] = defaultdict(lambda: 127)
+    bend_range: dict[int, float] = defaultdict(lambda: float(pitch_bend_range))
+    now = 0.0
+    for msg in messages:
+        now += msg.time
+        if msg.type == "control_change":
+            _update_rpn_bend_range(msg, rpn_msb, rpn_lsb, bend_range)
+        elif msg.type == "pitchwheel":
+            ch = msg.channel
+            semitones = (float(msg.pitch) / 8192.0) * bend_range[ch]
+            _append_bend_point(curves[ch], now, semitones)
+    return dict(curves)
+
+
+def note_events_with_bends(
+    messages, pitch_bend_range: float = 2.0
+) -> list[tuple[float, float, int, list[tuple[float, float]]]]:
+    """Convert delta-second MIDI messages to sounding notes with pitch-bend curves.
+
+    Each returned item is (start_sec, end_sec, midi_pitch, bend_curve), where
+    bend_curve is a list of (time_sec, semitone_offset) points covering the note.
+    Tracks CC64 sustain pedal, RPN 0/0 pitch-bend sensitivity (default ±2
+    semitones), and active/sustained notes per channel.
+    """
+    down: dict[tuple[int, int], list[tuple[float, list[tuple[float, float]]]]] = defaultdict(list)
+    sustained: dict[tuple[int, int], list[tuple[float, list[tuple[float, float]]]]] = defaultdict(list)
+    pedal: set[int] = set()
+    bend_semitones: dict[int, float] = defaultdict(float)
+    rpn_msb: dict[int, int] = defaultdict(lambda: 127)
+    rpn_lsb: dict[int, int] = defaultdict(lambda: 127)
+    bend_range: dict[int, float] = defaultdict(lambda: float(pitch_bend_range))
+    events: list[tuple[float, float, int, list[tuple[float, float]]]] = []
     now = 0.0
 
-    def release(key, starts):
-        events.extend((start, now, key[1]) for start in starts if start < now)
+    def release(key, items):
+        for start, curve in items:
+            if start < now:
+                final_curve = list(curve)
+                if not final_curve:
+                    final_curve.append((start, 0.0))
+                if final_curve[-1][0] < now:
+                    final_curve.append((now, final_curve[-1][1]))
+                events.append((start, now, key[1], final_curve))
 
     for msg in messages:
         now += msg.time
-        if msg.type == "control_change" and msg.control == 64:
-            if msg.value >= 64:
-                pedal.add(msg.channel)
+        if msg.type == "control_change":
+            if msg.control == 64:
+                if msg.value >= 64:
+                    pedal.add(msg.channel)
+                else:
+                    pedal.discard(msg.channel)
+                    for key in list(sustained):
+                        if key[0] == msg.channel:
+                            release(key, sustained.pop(key))
             else:
-                pedal.discard(msg.channel)
-                for key in list(sustained):
-                    if key[0] == msg.channel:
-                        release(key, sustained.pop(key))
+                _update_rpn_bend_range(msg, rpn_msb, rpn_lsb, bend_range)
+        elif msg.type == "pitchwheel":
+            ch = msg.channel
+            semitones = (float(msg.pitch) / 8192.0) * bend_range[ch]
+            bend_semitones[ch] = semitones
+            for pool in (down, sustained):
+                for key, items in pool.items():
+                    if key[0] == ch:
+                        for _, curve in items:
+                            _append_bend_point(curve, now, semitones)
         elif msg.type in ("note_on", "note_off"):
             key = (msg.channel, msg.note)
             if msg.type == "note_on" and msg.velocity > 0:
                 release(key, sustained.pop(key, []))
-                down[key].append(now)
+                down[key].append((now, [(now, bend_semitones[msg.channel])]))
             elif down[key]:
-                start = down[key].pop(0)
+                item = down[key].pop(0)
                 if msg.channel in pedal:
-                    sustained[key].append(start)
+                    sustained[key].append(item)
                 else:
-                    release(key, [start])
+                    release(key, [item])
     for pending in (down, sustained):
-        for key, starts in pending.items():
-            release(key, starts)
+        for key, items in pending.items():
+            release(key, items)
     return events
+
+
+def note_intervals(messages) -> list[tuple[float, float, int]]:
+    """Convert delta-second MIDI messages to sounding notes, including CC64."""
+    return [(start, end, pitch) for start, end, pitch, _ in note_events_with_bends(messages)]
 
 
 def output_frames(audio, sample_rate: int) -> int:

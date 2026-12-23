@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import json
 import math
 import pathlib
 import random
 from collections import defaultdict
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -24,9 +25,23 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 if __package__:
-    from .training_audio import crop_start, note_intervals, output_frames, read_crop, resolve_splits
+    from .training_audio import (
+        crop_start,
+        note_events_with_bends,
+        note_intervals,
+        output_frames,
+        read_crop,
+        resolve_splits,
+    )
 else:
-    from training_audio import crop_start, note_intervals, output_frames, read_crop, resolve_splits
+    from training_audio import (
+        crop_start,
+        note_events_with_bends,
+        note_intervals,
+        output_frames,
+        read_crop,
+        resolve_splits,
+    )
 
 try:
     import mido
@@ -54,8 +69,19 @@ def parse_midi_notes(mid_path: pathlib.Path) -> List[Tuple[float, float, int]]:
     return note_intervals(mido.MidiFile(str(mid_path)))
 
 
+def parse_midi_notes_with_bends(
+    mid_path: pathlib.Path, pitch_bend_range: float = 2.0
+) -> List[Tuple[float, float, int, List[Tuple[float, float]]]]:
+    """Parse SMF note intervals with per-note pitch-bend curves."""
+    if mido is None:
+        raise ImportError("mido is required to parse MIDI datasets")
+    return note_events_with_bends(
+        mido.MidiFile(str(mid_path)), pitch_bend_range=pitch_bend_range
+    )
+
+
 def events_to_targets(
-    events: List[Tuple[float, float, int]],
+    events: Sequence[Tuple[Any, ...]],
     start_sec: float,
     num_frames: int,
     hop_sec: float,
@@ -65,12 +91,18 @@ def events_to_targets(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     notes = np.zeros((num_frames, num_pitches), dtype=np.float32)
     onsets = np.zeros((num_frames, num_pitches), dtype=np.float32)
-    contours = np.zeros((num_frames, num_pitches * contour_bins), dtype=np.float32)
+    total_contour = num_pitches * contour_bins
+    contours = np.zeros((num_frames, total_contour), dtype=np.float32)
     midi_max = midi_offset + num_pitches - 1
     win_end_sec = start_sec + num_frames * hop_sec
     center_offset = contour_bins // 2
 
-    for note_start, note_end, pitch in events:
+    for ev in events:
+        if len(ev) == 3:
+            note_start, note_end, pitch = ev
+            bend_curve = None
+        else:
+            note_start, note_end, pitch, bend_curve = ev
         if pitch < midi_offset or pitch > midi_max:
             continue
         if note_end <= start_sec or note_start >= win_end_sec:
@@ -81,7 +113,22 @@ def events_to_targets(
         f0 = max(0, min(num_frames - 1, int(round(rel_start / hop_sec))))
         f1 = max(f0 + 1, min(num_frames, int(round(rel_end / hop_sec))))
         notes[f0:f1, p] = 1.0
-        contours[f0:f1, p * contour_bins + center_offset] = 1.0
+        if bend_curve:
+            frame_times = start_sec + np.arange(f0, f1, dtype=np.float64) * hop_sec
+            ts = np.fromiter((pt[0] for pt in bend_curve), dtype=np.float64)
+            bs = np.fromiter((pt[1] for pt in bend_curve), dtype=np.float64)
+            bends = np.interp(frame_times, ts, bs)
+            bins = (
+                np.rint((pitch + bends - midi_offset) * float(contour_bins)).astype(
+                    np.int64
+                )
+                + center_offset
+            )
+            frames = np.arange(f0, f1, dtype=np.int64)
+            valid = (bins >= 0) & (bins < total_contour)
+            contours[frames[valid], bins[valid]] = 1.0
+        else:
+            contours[f0:f1, p * contour_bins + center_offset] = 1.0
         if rel_start >= 0.0:
             onsets[f0, p] = 1.0
             if f0 + 1 < num_frames:
@@ -173,8 +220,6 @@ def _soft_knee_compress_batch(
     sample_rate: int,
     active_mask: torch.Tensor,
 ) -> torch.Tensor:
-    if not bool(active_mask.any().item()):
-        return x
     win = max(16, int(round(sample_rate * 0.015)))
     padded_sq = F.pad(x.unsqueeze(1).square(), (win - 1, 0))
     rms_env = torch.sqrt(
@@ -213,30 +258,33 @@ def _room_reverb_batch(
     sample_rate: int,
     active_mask: torch.Tensor,
 ) -> torch.Tensor:
-    if not bool(active_mask.any().item()):
-        return x
+    """Vectorized 4-tap early-reflection reverb with zero host-device syncs."""
     tap_mults = (1.0, 1.37, 1.79, 2.31)
     tap_gains = (0.55, 0.35, 0.22, 0.14)
     gain_sum = sum(tap_gains)
-    n = x.shape[-1]
-    out = x.clone()
-    for i in range(x.shape[0]):
-        if not bool(active_mask[i].item()):
-            continue
-        base_ms = float(torch.empty((), device=x.device).uniform_(30.0, 140.0).item())
-        wet = float(torch.empty((), device=x.device).uniform_(0.05, 0.22).item())
-        dry = x[i]
-        rev = torch.zeros_like(dry)
-        for mult, g in zip(tap_mults, tap_gains):
-            d = int(round(sample_rate * base_ms * mult / 1000.0))
-            if 0 < d < n:
-                rev[d:] += (g / gain_sum) * dry[:-d]
-        out[i] = (1.0 - wet) * dry + wet * rev
-    return out
+    b, n = x.shape
+    base_ms = torch.empty((b,), device=x.device, dtype=torch.float32).uniform_(30.0, 140.0)
+    wet = torch.empty((b, 1), device=x.device, dtype=x.dtype).uniform_(0.05, 0.22)
+    pos = torch.arange(n, device=x.device, dtype=torch.long).unsqueeze(0)
+    rev = torch.zeros_like(x)
+    for mult, g in zip(tap_mults, tap_gains):
+        delays = (
+            torch.round(base_ms * (sample_rate * mult / 1000.0))
+            .to(torch.long)
+            .unsqueeze(1)
+        )
+        src_idx = pos - delays
+        valid = (src_idx >= 0) & (delays > 0) & (delays < n)
+        gathered = torch.gather(x, dim=1, index=src_idx.clamp(min=0, max=max(0, n - 1)))
+        rev = rev + (g / gain_sum) * torch.where(
+            valid, gathered, torch.zeros_like(gathered)
+        )
+    out = (1.0 - wet) * x + wet * rev
+    return torch.where(active_mask.unsqueeze(1), out, x)
 
 
 def apply_fx_augmentation(audio_bnc: torch.Tensor, sample_rate: int) -> torch.Tensor:
-    """Batch waveform FX chain run during training only (outside ONNX graph)."""
+    """Vectorized batch waveform FX chain run during training only (outside ONNX)."""
     x = audio_bnc.squeeze(-1)
     b = x.shape[0]
     device = x.device
@@ -246,18 +294,16 @@ def apply_fx_augmentation(audio_bnc: torch.Tensor, sample_rate: int) -> torch.Te
     x = x * gain
 
     drv_mask = torch.rand(b, device=device) < 0.55
-    if bool(drv_mask.any().item()):
-        drive = torch.empty((b, 1), device=device, dtype=dtype).uniform_(1.5, 6.0)
-        peak = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
-        od = torch.tanh(drive * (x / peak)) / torch.tanh(drive) * peak
-        x = torch.where(drv_mask.unsqueeze(1), od, x)
+    drive = torch.empty((b, 1), device=device, dtype=dtype).uniform_(1.5, 6.0)
+    peak = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
+    od = torch.tanh(drive * (x / peak)) / torch.tanh(drive) * peak
+    x = torch.where(drv_mask.unsqueeze(1), od, x)
 
     eq_mask = torch.rand(b, device=device) < 0.65
-    if bool(eq_mask.any().item()):
-        hp_hz = torch.empty(b, device=device, dtype=dtype).uniform_(60.0, 180.0)
-        lp_hz = torch.empty(b, device=device, dtype=dtype).uniform_(2800.0, 9500.0)
-        eq_x = _one_pole_eq_batch(x, sample_rate, hp_hz, lp_hz)
-        x = torch.where(eq_mask.unsqueeze(1), eq_x, x)
+    hp_hz = torch.empty(b, device=device, dtype=dtype).uniform_(60.0, 180.0)
+    lp_hz = torch.empty(b, device=device, dtype=dtype).uniform_(2800.0, 9500.0)
+    eq_x = _one_pole_eq_batch(x, sample_rate, hp_hz, lp_hz)
+    x = torch.where(eq_mask.unsqueeze(1), eq_x, x)
 
     comp_mask = torch.rand(b, device=device) < 0.50
     x = _soft_knee_compress_batch(x, sample_rate, comp_mask)
@@ -266,10 +312,9 @@ def apply_fx_augmentation(audio_bnc: torch.Tensor, sample_rate: int) -> torch.Te
     x = _room_reverb_batch(x, sample_rate, rev_mask)
 
     noise_mask = torch.rand(b, device=device) < 0.50
-    if bool(noise_mask.any().item()):
-        std = torch.empty((b, 1), device=device, dtype=dtype).uniform_(0.0, 0.006)
-        noise = torch.randn_like(x) * std
-        x = torch.where(noise_mask.unsqueeze(1), x + noise, x)
+    std = torch.empty((b, 1), device=device, dtype=dtype).uniform_(0.0, 0.006)
+    noise = torch.randn_like(x) * std
+    x = torch.where(noise_mask.unsqueeze(1), x + noise, x)
 
     return x.unsqueeze(-1)
 
@@ -287,6 +332,7 @@ class AudioMidiDataset(Dataset):
         random_crop: bool = True,
         pairs: Optional[Sequence[Tuple[pathlib.Path, pathlib.Path]]] = None,
         crops_per_track: int = 1,
+        pitch_bend_range: float = 2.0,
     ) -> None:
         if pairs is not None:
             self.pairs = list(pairs)
@@ -301,7 +347,10 @@ class AudioMidiDataset(Dataset):
         self.contour_bins = contour_bins
         self.augment = augment
         self.random_crop = random_crop
-        self._event_cache: Dict[pathlib.Path, List[Tuple[float, float, int]]] = {}
+        self.pitch_bend_range = float(pitch_bend_range)
+        self._event_cache: Dict[
+            pathlib.Path, List[Tuple[float, float, int, List[Tuple[float, float]]]]
+        ] = {}
         self.examples = []
         for wav, mid in self.pairs:
             count = crops_per_track
@@ -315,10 +364,14 @@ class AudioMidiDataset(Dataset):
     def __len__(self) -> int:
         return len(self.examples)
 
-    def _get_events(self, mid_path: pathlib.Path) -> List[Tuple[float, float, int]]:
+    def _get_events(
+        self, mid_path: pathlib.Path
+    ) -> List[Tuple[float, float, int, List[Tuple[float, float]]]]:
         cached = self._event_cache.get(mid_path)
         if cached is None:
-            cached = parse_midi_notes(mid_path)
+            cached = parse_midi_notes_with_bends(
+                mid_path, pitch_bend_range=self.pitch_bend_range
+            )
             self._event_cache[mid_path] = cached
         return cached
 
@@ -441,10 +494,13 @@ class SyntheticAudioMidiDataset(Dataset):
 
 def build_dft_kernels(
     n_fft: int,
+    max_bins: Optional[int] = None,
+    scale: float = 1.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fixed periodic-Hann real and imaginary DFT Conv1d filterbanks."""
-    n_bins = n_fft // 2 + 1
-    win = torch.hann_window(n_fft, periodic=True, dtype=torch.float64)
+    full_bins = n_fft // 2 + 1
+    n_bins = full_bins if max_bins is None else max(1, min(full_bins, int(max_bins)))
+    win = torch.hann_window(n_fft, periodic=True, dtype=torch.float64) * float(scale)
     n = torch.arange(n_fft, dtype=torch.float64)
     k = torch.arange(n_bins, dtype=torch.float64)
     angle = 2.0 * math.pi * k[:, None] * n[None, :] / float(n_fft)
@@ -460,16 +516,23 @@ def build_harmonic_filterbank(
     num_pitches: int,
     contour_bins: int,
     num_harmonics: int = NUM_HARMONICS,
+    c_start: int = 0,
+    c_end: Optional[int] = None,
+    max_bins: Optional[int] = None,
 ) -> torch.Tensor:
-    """Triangular filterbank mapping linear FFT bins to [H * P * B, n_bins]."""
-    n_bins = n_fft // 2 + 1
-    freq_bins = torch.linspace(0.0, sample_rate / 2.0, n_bins, dtype=torch.float64)
+    """Triangular filterbank mapping linear FFT bins to [H * (c_end-c_start), n_bins]."""
+    full_bins = n_fft // 2 + 1
+    n_bins = full_bins if max_bins is None else max(1, min(full_bins, int(max_bins)))
+    freq_bins = torch.arange(n_bins, dtype=torch.float64) * (sample_rate / float(n_fft))
     bin_hz = sample_rate / float(n_fft)
     total_contour = num_pitches * contour_bins
+    c_hi = total_contour if c_end is None else min(total_contour, int(c_end))
+    c_lo = max(0, min(c_hi, int(c_start)))
+    span = c_hi - c_lo
     center_offset = contour_bins // 2
-    bank = torch.zeros((num_harmonics, total_contour, n_bins), dtype=torch.float32)
+    bank = torch.zeros((num_harmonics, span, n_bins), dtype=torch.float32)
 
-    for c_idx in range(total_contour):
+    for local_idx, c_idx in enumerate(range(c_lo, c_hi)):
         pitch_idx = c_idx // contour_bins
         sub = c_idx % contour_bins
         midi_val = midi_offset + pitch_idx + (sub - center_offset) / float(contour_bins)
@@ -483,8 +546,41 @@ def build_harmonic_filterbank(
             weights = torch.clamp(1.0 - dist / half_bw, min=0.0)
             w_sum = float(weights.sum().item())
             if w_sum > 0.0:
-                bank[h_idx, c_idx] = (weights / w_sum).to(torch.float32)
-    return bank.reshape(num_harmonics * total_contour, n_bins)
+                bank[h_idx, local_idx] = (weights / w_sum).to(torch.float32)
+    return bank.reshape(num_harmonics * span, n_bins)
+
+
+def build_low_res_split(
+    sample_rate: int,
+    base_n_fft: int,
+    low_n_fft: int,
+    midi_offset: int,
+    num_pitches: int,
+    contour_bins: int,
+    low_midi_cutoff: float = 52.0,
+    num_harmonics: int = NUM_HARMONICS,
+) -> Tuple[int, int]:
+    """Compute (low_contour_count, low_n_bins) for multi-resolution low-end DFT."""
+    total_contour = num_pitches * contour_bins
+    center_offset = contour_bins // 2
+    low_c = 0
+    max_midi = float(midi_offset)
+    for c_idx in range(total_contour):
+        pitch_idx = c_idx // contour_bins
+        sub = c_idx % contour_bins
+        midi_val = midi_offset + pitch_idx + (sub - center_offset) / float(contour_bins)
+        if midi_val < low_midi_cutoff:
+            low_c = c_idx + 1
+            max_midi = midi_val
+        else:
+            break
+    if low_c == 0:
+        return 0, 0
+    max_f0 = 440.0 * (2.0 ** ((max_midi - 69.0) / 12.0))
+    low_bin_hz = sample_rate / float(low_n_fft)
+    max_hz = min(sample_rate * 0.5, num_harmonics * max_f0 + 4.0 * low_bin_hz)
+    low_n_bins = min(low_n_fft // 2 + 1, int(math.ceil(max_hz / low_bin_hz)) + 2)
+    return low_c, low_n_bins
 
 
 class DilatedTemporalBlock(nn.Module):
@@ -522,6 +618,9 @@ class WideRangeTranscriber(nn.Module):
         num_pitches: int = DEFAULT_NUM_PITCHES,
         contour_bins: int = DEFAULT_CONTOUR_BINS,
         num_harmonics: int = NUM_HARMONICS,
+        multi_res_fft: bool = False,
+        low_n_fft: int = 8192,
+        low_midi_cutoff: float = 52.0,
     ) -> None:
         super().__init__()
         self.n_fft = n_fft
@@ -531,14 +630,62 @@ class WideRangeTranscriber(nn.Module):
         self.contour_bins = contour_bins
         self.num_harmonics = num_harmonics
         self.num_contour_bins = num_pitches * contour_bins
+        self.multi_res_fft = bool(multi_res_fft)
+        self.low_n_fft = int(low_n_fft)
+        self.low_midi_cutoff = float(low_midi_cutoff)
 
-        dft_real, dft_imag = build_dft_kernels(n_fft)
-        harm_fb = build_harmonic_filterbank(
-            sample_rate, n_fft, midi_offset, num_pitches, contour_bins, num_harmonics
-        )
-        self.register_buffer("dft_real", dft_real)
-        self.register_buffer("dft_imag", dft_imag)
-        self.register_buffer("harm_fb", harm_fb)
+        low_c = 0
+        if self.multi_res_fft:
+            low_c, low_n_bins = build_low_res_split(
+                sample_rate,
+                n_fft,
+                self.low_n_fft,
+                midi_offset,
+                num_pitches,
+                contour_bins,
+                self.low_midi_cutoff,
+                num_harmonics,
+            )
+        self.low_contour_bins = low_c
+        self.hi_contour_bins = self.num_contour_bins - low_c
+
+        if self.low_contour_bins > 0:
+            # Normalize low-res Hann window gain to match base n_fft magnitude scale.
+            low_real, low_imag = build_dft_kernels(
+                self.low_n_fft,
+                max_bins=low_n_bins,
+                scale=float(n_fft) / float(self.low_n_fft),
+            )
+            low_fb = build_harmonic_filterbank(
+                sample_rate,
+                self.low_n_fft,
+                midi_offset,
+                num_pitches,
+                contour_bins,
+                num_harmonics,
+                c_start=0,
+                c_end=self.low_contour_bins,
+                max_bins=low_n_bins,
+            )
+            self.register_buffer("low_dft_real", low_real)
+            self.register_buffer("low_dft_imag", low_imag)
+            self.register_buffer("low_harm_fb", low_fb)
+
+        if self.hi_contour_bins > 0:
+            dft_real, dft_imag = build_dft_kernels(n_fft)
+            harm_fb = build_harmonic_filterbank(
+                sample_rate,
+                n_fft,
+                midi_offset,
+                num_pitches,
+                contour_bins,
+                num_harmonics,
+                c_start=self.low_contour_bins,
+                c_end=self.num_contour_bins,
+            )
+            self.register_buffer("dft_real", dft_real)
+            self.register_buffer("dft_imag", dft_imag)
+            self.register_buffer("harm_fb", harm_fb)
 
         self.stem = nn.Sequential(
             nn.Conv2d(num_harmonics, 32, kernel_size=(7, 3), padding=(3, 1)),
@@ -583,21 +730,52 @@ class WideRangeTranscriber(nn.Module):
             nn.Conv2d(16, 1, kernel_size=(1, 1)),
         )
 
+    def _compute_harmonics(self, wav: torch.Tensor) -> torch.Tensor:
+        b = wav.shape[0]
+        parts: List[torch.Tensor] = []
+        if self.low_contour_bins > 0:
+            re_l = F.conv1d(
+                wav,
+                self.low_dft_real,
+                stride=self.hop_length,
+                padding=self.low_n_fft // 2,
+            )
+            im_l = F.conv1d(
+                wav,
+                self.low_dft_imag,
+                stride=self.hop_length,
+                padding=self.low_n_fft // 2,
+            )
+            mag_l = torch.log1p(torch.sqrt(re_l * re_l + im_l * im_l + 1e-8))
+            low_harm = torch.matmul(self.low_harm_fb, mag_l).reshape(
+                b, self.num_harmonics, self.low_contour_bins, -1
+            )
+            parts.append(low_harm)
+        if self.hi_contour_bins > 0:
+            re = F.conv1d(
+                wav, self.dft_real, stride=self.hop_length, padding=self.n_fft // 2
+            )
+            im = F.conv1d(
+                wav, self.dft_imag, stride=self.hop_length, padding=self.n_fft // 2
+            )
+            mag = torch.log1p(torch.sqrt(re * re + im * im + 1e-8))
+            hi_harm = torch.matmul(self.harm_fb, mag).reshape(
+                b, self.num_harmonics, self.hi_contour_bins, -1
+            )
+            parts.append(hi_harm)
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+
     def forward_logits(
         self, audio_bnc: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        b = audio_bnc.shape[0]
         wav = audio_bnc.transpose(1, 2)  # [B, 1, N]
-        re = F.conv1d(
-            wav, self.dft_real, stride=self.hop_length, padding=self.n_fft // 2
-        )
-        im = F.conv1d(
-            wav, self.dft_imag, stride=self.hop_length, padding=self.n_fft // 2
-        )
-        mag = torch.log1p(torch.sqrt(re * re + im * im + 1e-8))  # [B, n_bins, T]
-        harm = torch.matmul(self.harm_fb, mag).reshape(
-            b, self.num_harmonics, self.num_contour_bins, -1
-        )  # [B, H, P*B, T]
+        if torch.is_autocast_enabled():
+            with torch.amp.autocast(
+                device_type=audio_bnc.device.type, enabled=False
+            ):
+                harm = self._compute_harmonics(wav.float())
+        else:
+            harm = self._compute_harmonics(wav)
 
         c_feat = self.stem(harm)
         c_feat = F.silu(c_feat + self.contour_res(c_feat))
@@ -688,6 +866,144 @@ def export_and_verify(
     )
 
 
+def _f1_from_counts(tp: torch.Tensor, fp: torch.Tensor, total_pos: torch.Tensor) -> torch.Tensor:
+    denom = tp + fp + total_pos
+    return torch.where(denom > 0, (2.0 * tp.float()) / denom.float().clamp_min(1.0), torch.zeros_like(denom, dtype=torch.float32))
+
+
+def calibrate_thresholds_from_logits(
+    note_logits: torch.Tensor,
+    onset_logits: torch.Tensor,
+    note_targets: torch.Tensor,
+    onset_targets: torch.Tensor,
+    thresholds: Sequence[float] = (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80),
+) -> Dict[str, Any]:
+    """Select (note_thresh, onset_thresh) via exact histogram reverse-cumsum sweep."""
+    t_list = [float(t) for t in thresholds]
+    edges = torch.tensor(t_list, dtype=torch.float32, device=note_logits.device)
+    nb = len(t_list) + 1
+    bn = torch.bucketize(torch.sigmoid(note_logits.float()).reshape(-1), edges, right=True)
+    bo = torch.bucketize(torch.sigmoid(onset_logits.float()).reshape(-1), edges, right=True)
+    tn = note_targets.reshape(-1) >= 0.5
+    to = onset_targets.reshape(-1) >= 0.5
+
+    n_pos_h = torch.bincount(bn[tn], minlength=nb)
+    n_neg_h = torch.bincount(bn[~tn], minlength=nb)
+    o_pos_h = torch.bincount(bo[to], minlength=nb)
+    o_neg_h = torch.bincount(bo[~to], minlength=nb)
+    idx2d = bn * nb + bo
+    g_pos_h = torch.bincount(idx2d[to], minlength=nb * nb).reshape(nb, nb)
+    g_neg_h = torch.bincount(idx2d[~to], minlength=nb * nb).reshape(nb, nb)
+    return _summarize_threshold_histograms(
+        t_list, n_pos_h, n_neg_h, o_pos_h, o_neg_h, g_pos_h, g_neg_h
+    )
+
+
+def _summarize_threshold_histograms(
+    t_list: List[float],
+    n_pos_h: torch.Tensor,
+    n_neg_h: torch.Tensor,
+    o_pos_h: torch.Tensor,
+    o_neg_h: torch.Tensor,
+    g_pos_h: torch.Tensor,
+    g_neg_h: torch.Tensor,
+) -> Dict[str, Any]:
+    tp_n = torch.flip(torch.cumsum(torch.flip(n_pos_h, [0]), 0), [0])[1:]
+    fp_n = torch.flip(torch.cumsum(torch.flip(n_neg_h, [0]), 0), [0])[1:]
+    f1_n = _f1_from_counts(tp_n, fp_n, n_pos_h.sum())
+
+    tp_o = torch.flip(torch.cumsum(torch.flip(o_pos_h, [0]), 0), [0])[1:]
+    fp_o = torch.flip(torch.cumsum(torch.flip(o_neg_h, [0]), 0), [0])[1:]
+    f1_o = _f1_from_counts(tp_o, fp_o, o_pos_h.sum())
+
+    tp_g = torch.flip(
+        torch.cumsum(
+            torch.cumsum(torch.flip(g_pos_h, [0, 1]), dim=0),
+            dim=1,
+        ),
+        [0, 1],
+    )[1:, 1:]
+    fp_g = torch.flip(
+        torch.cumsum(
+            torch.cumsum(torch.flip(g_neg_h, [0, 1]), dim=0),
+            dim=1,
+        ),
+        [0, 1],
+    )[1:, 1:]
+    f1_g = _f1_from_counts(tp_g, fp_g, g_pos_h.sum())
+
+    combined = 0.5 * (f1_n.unsqueeze(1) + f1_g)
+    flat_idx = int(torch.argmax(combined).item())
+    k = len(t_list)
+    best_ni, best_oi = divmod(flat_idx, k)
+    ung_ni = int(torch.argmax(f1_n).item())
+    ung_oi = int(torch.argmax(f1_o).item())
+
+    return {
+        "note_thresh": t_list[best_ni],
+        "onset_thresh": t_list[best_oi],
+        "val_frame_f1": float(f1_n[best_ni].item()),
+        "val_onset_f1": float(f1_o[ung_oi].item()),
+        "val_gated_onset_f1": float(f1_g[best_ni, best_oi].item()),
+        "val_combined_f1": float(combined[best_ni, best_oi].item()),
+        "ungated_best_note_thresh": t_list[ung_ni],
+        "ungated_best_onset_thresh": t_list[ung_oi],
+        "threshold_grid": t_list,
+    }
+
+
+def sweep_validation_thresholds(
+    model: WideRangeTranscriber,
+    val_loader: DataLoader,
+    device: torch.device,
+    *,
+    use_amp: bool = False,
+    amp_dtype: torch.dtype = torch.float32,
+    pin_mem: bool = False,
+    thresholds: Sequence[float] = (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80),
+) -> Dict[str, Any]:
+    """Sweep (note_thresh, onset_thresh) across validation logits in constant memory."""
+    t_list = [float(t) for t in thresholds]
+    edges = torch.tensor(t_list, dtype=torch.float32, device=device)
+    nb = len(t_list) + 1
+    n_pos_h = torch.zeros(nb, dtype=torch.long, device=device)
+    n_neg_h = torch.zeros(nb, dtype=torch.long, device=device)
+    o_pos_h = torch.zeros(nb, dtype=torch.long, device=device)
+    o_neg_h = torch.zeros(nb, dtype=torch.long, device=device)
+    g_pos_h = torch.zeros((nb, nb), dtype=torch.long, device=device)
+    g_neg_h = torch.zeros((nb, nb), dtype=torch.long, device=device)
+
+    model.eval()
+    with torch.no_grad():
+        for audio, notes, onsets, _contours in val_loader:
+            audio = audio.to(device, non_blocking=pin_mem)
+            notes_d = notes.to(device, non_blocking=pin_mem)
+            onsets_d = onsets.to(device, non_blocking=pin_mem)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                l_n, l_o, _l_c = model.forward_logits(audio)
+            bn = torch.bucketize(torch.sigmoid(l_n.float()).reshape(-1), edges, right=True)
+            bo = torch.bucketize(torch.sigmoid(l_o.float()).reshape(-1), edges, right=True)
+            tn = notes_d.reshape(-1) >= 0.5
+            to = onsets_d.reshape(-1) >= 0.5
+            n_pos_h += torch.bincount(bn[tn], minlength=nb)
+            n_neg_h += torch.bincount(bn[~tn], minlength=nb)
+            o_pos_h += torch.bincount(bo[to], minlength=nb)
+            o_neg_h += torch.bincount(bo[~to], minlength=nb)
+            idx2d = bn * nb + bo
+            g_pos_h += torch.bincount(idx2d[to], minlength=nb * nb).reshape(nb, nb)
+            g_neg_h += torch.bincount(idx2d[~to], minlength=nb * nb).reshape(nb, nb)
+
+    return _summarize_threshold_histograms(
+        t_list,
+        n_pos_h.cpu(),
+        n_neg_h.cpu(),
+        o_pos_h.cpu(),
+        o_neg_h.cpu(),
+        g_pos_h.cpu(),
+        g_neg_h.cpu(),
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Train and export an ONNX opset-17 polyphonic transcriber."
@@ -707,6 +1023,30 @@ def main() -> None:
     parser.add_argument("--sample-rate", type=int, default=DEFAULT_SAMPLE_RATE)
     parser.add_argument("--hop-length", type=int, default=DEFAULT_HOP_LENGTH)
     parser.add_argument("--n-fft", type=int, default=DEFAULT_N_FFT)
+    parser.add_argument(
+        "--multi-res-fft",
+        action="store_true",
+        help="Combine base STFT with a longer Hann DFT filterbank for low notes (<52 MIDI).",
+    )
+    parser.add_argument(
+        "--low-n-fft",
+        type=int,
+        choices=(4096, 8192),
+        default=8192,
+        help="FFT size for low-end branch when --multi-res-fft is enabled.",
+    )
+    parser.add_argument(
+        "--low-midi-cutoff",
+        type=float,
+        default=52.0,
+        help="MIDI pitch cutoff below which the low-end DFT branch is used.",
+    )
+    parser.add_argument(
+        "--pitch-bend-range",
+        type=float,
+        default=2.0,
+        help="Default MIDI pitchwheel range in semitones (overridden by RPN 0/0).",
+    )
     parser.add_argument("--midi-offset", type=int, default=DEFAULT_MIDI_OFFSET)
     parser.add_argument("--num-pitches", type=int, default=DEFAULT_NUM_PITCHES)
     parser.add_argument("--contour-bins", type=int, default=DEFAULT_CONTOUR_BINS)
@@ -718,6 +1058,35 @@ def main() -> None:
         "--augment-fx",
         action="store_true",
         help="Enable batch waveform FX augmentation (overdrive, EQ, comp, reverb, noise).",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=0,
+        help="DataLoader worker count (0 is safest on Windows).",
+    )
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help="Enable CUDA mixed precision (bf16 if supported, else fp16 + GradScaler).",
+    )
+    parser.add_argument(
+        "--grad-accum",
+        type=int,
+        default=1,
+        help="Gradient accumulation micro-batches per optimizer step.",
+    )
+    parser.add_argument(
+        "--resume",
+        type=pathlib.Path,
+        default=None,
+        help="Resume from a .last.pt checkpoint dict or legacy .pt state_dict.",
+    )
+    parser.add_argument(
+        "--select-metric",
+        choices=("loss", "f1"),
+        default="f1",
+        help="Validation metric used to select the best checkpoint (default: f1).",
     )
     parser.add_argument(
         "--val-split",
@@ -750,8 +1119,10 @@ def main() -> None:
         parser.error("Sample rate and hop length must be positive")
     if min(args.crops_per_track, args.val_crops, args.epochs, args.batch_size) < 1:
         parser.error("Crop counts, epochs and batch size must be positive")
-    if args.num_threads < 0:
-        parser.error("--num-threads must be non-negative")
+    if args.num_threads < 0 or args.num_workers < 0 or args.grad_accum < 1:
+        parser.error("--num-threads >= 0, --num-workers >= 0, and --grad-accum >= 1 required")
+    if args.pitch_bend_range < 0.0:
+        parser.error("--pitch-bend-range must be non-negative")
     if args.num_pitches <= 0 or args.contour_bins <= 0:
         raise SystemExit("--num-pitches and --contour-bins must be positive")
     if args.n_fft <= 0 or args.n_fft % 2 != 0:
@@ -813,6 +1184,7 @@ def main() -> None:
             random_crop=True,
             pairs=train_pairs,
             crops_per_track=args.crops_per_track,
+            pitch_bend_range=args.pitch_bend_range,
         )
         val_ds = (
             AudioMidiDataset(
@@ -826,6 +1198,7 @@ def main() -> None:
                 random_crop=False,
                 pairs=val_pairs,
                 crops_per_track=args.val_crops,
+                pitch_bend_range=args.pitch_bend_range,
             )
             if val_pairs
             else None
@@ -836,13 +1209,40 @@ def main() -> None:
         )
         epochs = args.epochs
 
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = bool(args.amp and device.type == "cuda")
+    amp_dtype = (
+        torch.bfloat16
+        if (use_amp and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    use_scaler = use_amp and amp_dtype == torch.float16
+    scaler = (
+        torch.amp.GradScaler("cuda", enabled=use_scaler)
+        if device.type == "cuda"
+        else None
+    )
+    pin_mem = device.type == "cuda"
+
+    loader = DataLoader(
+        ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=pin_mem,
+        persistent_workers=(args.num_workers > 0),
+    )
     val_loader = (
-        DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
+        DataLoader(
+            val_ds,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            pin_memory=pin_mem,
+        )
         if val_ds is not None and len(val_ds) > 0
         else None
     )
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = WideRangeTranscriber(
         sample_rate=args.sample_rate,
         n_fft=args.n_fft,
@@ -850,6 +1250,9 @@ def main() -> None:
         midi_offset=args.midi_offset,
         num_pitches=args.num_pitches,
         contour_bins=args.contour_bins,
+        multi_res_fft=args.multi_res_fft,
+        low_n_fft=args.low_n_fft,
+        low_midi_cutoff=args.low_midi_cutoff,
     ).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
@@ -860,85 +1263,249 @@ def main() -> None:
 
     args.out_onnx.parent.mkdir(parents=True, exist_ok=True)
     ckpt = args.out_onnx.with_suffix(".pt")
+    last_ckpt = args.out_onnx.with_suffix(".last.pt")
+    start_epoch = 0
     best_val_loss = float("inf")
+    best_val_f1 = -1.0
+    best_weights: Optional[pathlib.Path] = None
 
-    for epoch in range(1, epochs + 1):
+    if args.resume is not None:
+        if not args.resume.exists():
+            raise SystemExit(f"Resume checkpoint not found: {args.resume}")
+        payload = torch.load(args.resume, map_location=device, weights_only=True)
+        if isinstance(payload, dict) and "model" in payload:
+            for key, expected in (
+                ("midi_offset", args.midi_offset),
+                ("num_pitches", args.num_pitches),
+                ("contour_bins", args.contour_bins),
+                ("n_fft", args.n_fft),
+                ("multi_res_fft", bool(args.multi_res_fft)),
+            ):
+                if key in payload and payload[key] != expected:
+                    raise SystemExit(
+                        f"Checkpoint {key} mismatch: got {payload[key]}, expected {expected}"
+                    )
+            if args.multi_res_fft:
+                if "low_n_fft" in payload and int(payload["low_n_fft"]) != args.low_n_fft:
+                    raise SystemExit(
+                        f"Checkpoint low_n_fft mismatch: got {payload['low_n_fft']}, expected {args.low_n_fft}"
+                    )
+                if "low_midi_cutoff" in payload and float(payload["low_midi_cutoff"]) != float(args.low_midi_cutoff):
+                    raise SystemExit(
+                        f"Checkpoint low_midi_cutoff mismatch: got {payload['low_midi_cutoff']}, expected {args.low_midi_cutoff}"
+                    )
+            model.load_state_dict(payload["model"])
+            if "optimizer" in payload:
+                opt.load_state_dict(payload["optimizer"])
+            if "scheduler" in payload:
+                sched.load_state_dict(payload["scheduler"])
+            if scaler is not None and payload.get("scaler") is not None:
+                scaler.load_state_dict(payload["scaler"])
+            start_epoch = int(payload.get("epoch", 0))
+            candidate = args.resume.with_name(
+                args.resume.name.removesuffix(".last.pt") + ".pt"
+            )
+            if (
+                payload.get("select_metric") == args.select_metric
+                and args.resume.name.endswith(".last.pt")
+                and candidate.is_file()
+            ):
+                best_weights = candidate
+                best_val_loss = float(payload.get("best_val_loss", float("inf")))
+                best_val_f1 = float(payload.get("best_val_f1", -1.0))
+            print(
+                f"Resumed checkpoint {args.resume} at epoch {start_epoch} "
+                f"(best_val_loss={best_val_loss:.4f} best_val_f1={best_val_f1:.3f})"
+            )
+        else:
+            model.load_state_dict(payload)
+            print(f"Loaded model weights from {args.resume} (starting fresh schedule)")
+
+    if start_epoch >= epochs:
+        print(f"Checkpoint already at epoch {start_epoch} >= target {epochs}; calibrating & exporting.")
+
+    for epoch in range(start_epoch + 1, epochs + 1):
         model.train()
         total = 0.0
-        for audio, notes, onsets, contours in loader:
-            audio = audio.to(device)
+        opt.zero_grad(set_to_none=True)
+        num_batches = len(loader)
+        for batch_idx, (audio, notes, onsets, contours) in enumerate(loader):
+            audio = audio.to(device, non_blocking=pin_mem)
             if args.augment_fx:
                 audio = apply_fx_augmentation(audio, args.sample_rate)
-            l_n, l_o, l_c = model.forward_logits(audio)
+            notes_d = notes.to(device, non_blocking=pin_mem)
+            onsets_d = onsets.to(device, non_blocking=pin_mem)
+            contours_d = contours.to(device, non_blocking=pin_mem)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                l_n, l_o, l_c = model.forward_logits(audio)
             loss = (
                 F.binary_cross_entropy_with_logits(
-                    l_n, notes.to(device), pos_weight=pw_note
+                    l_n.float(), notes_d.float(), pos_weight=pw_note
                 )
                 + 2.0
                 * F.binary_cross_entropy_with_logits(
-                    l_o, onsets.to(device), pos_weight=pw_onset
+                    l_o.float(), onsets_d.float(), pos_weight=pw_onset
                 )
                 + F.binary_cross_entropy_with_logits(
-                    l_c, contours.to(device), pos_weight=pw_contour
+                    l_c.float(), contours_d.float(), pos_weight=pw_contour
                 )
             )
-            opt.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            opt.step()
-            total += float(loss.item())
+            loss_scaled = loss / float(args.grad_accum)
+            if use_scaler and scaler is not None:
+                scaler.scale(loss_scaled).backward()
+            else:
+                loss_scaled.backward()
+
+            should_step = (
+                (batch_idx + 1) % args.grad_accum == 0
+                or (batch_idx + 1) == num_batches
+            )
+            if should_step:
+                if use_scaler and scaler is not None:
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), 1.0, error_if_nonfinite=False
+                    )
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), 1.0, error_if_nonfinite=True
+                    )
+                    opt.step()
+                opt.zero_grad(set_to_none=True)
+            total += float(loss.detach().item())
         sched.step()
-        train_loss = total / max(1, len(loader))
+        train_loss = total / max(1, num_batches)
 
         if val_loader is not None:
             model.eval()
             val_total = 0.0
-            tp = 0
-            fp = 0
-            fn = 0
+            tp = fp = fn = 0
+            o_tp = o_fp = o_fn = 0
             with torch.no_grad():
                 for audio, notes, onsets, contours in val_loader:
-                    audio = audio.to(device)
-                    notes_d = notes.to(device)
-                    onsets_d = onsets.to(device)
-                    contours_d = contours.to(device)
-                    l_n, l_o, l_c = model.forward_logits(audio)
+                    audio = audio.to(device, non_blocking=pin_mem)
+                    notes_d = notes.to(device, non_blocking=pin_mem)
+                    onsets_d = onsets.to(device, non_blocking=pin_mem)
+                    contours_d = contours.to(device, non_blocking=pin_mem)
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        l_n, l_o, l_c = model.forward_logits(audio)
                     v_loss = (
                         F.binary_cross_entropy_with_logits(
-                            l_n, notes_d, pos_weight=pw_note
+                            l_n.float(), notes_d.float(), pos_weight=pw_note
                         )
                         + 2.0
                         * F.binary_cross_entropy_with_logits(
-                            l_o, onsets_d, pos_weight=pw_onset
+                            l_o.float(), onsets_d.float(), pos_weight=pw_onset
                         )
                         + F.binary_cross_entropy_with_logits(
-                            l_c, contours_d, pos_weight=pw_contour
+                            l_c.float(), contours_d.float(), pos_weight=pw_contour
                         )
                     )
                     val_total += float(v_loss.item()) * audio.shape[0]
-                    pred_n = torch.sigmoid(l_n) >= 0.5
+                    pred_n = torch.sigmoid(l_n.float()) >= 0.5
                     true_n = notes_d >= 0.5
                     tp += int((pred_n & true_n).sum().item())
                     fp += int((pred_n & ~true_n).sum().item())
                     fn += int((~pred_n & true_n).sum().item())
+                    pred_o = torch.sigmoid(l_o.float()) >= 0.5
+                    true_o = onsets_d >= 0.5
+                    o_tp += int((pred_o & true_o).sum().item())
+                    o_fp += int((pred_o & ~true_o).sum().item())
+                    o_fn += int((~pred_o & true_o).sum().item())
             val_loss = val_total / max(1, len(val_loader.dataset))
             denom = 2 * tp + fp + fn
             frame_f1 = (2.0 * tp / float(denom)) if denom > 0 else 0.0
+            o_denom = 2 * o_tp + o_fp + o_fn
+            onset_f1 = (2.0 * o_tp / float(o_denom)) if o_denom > 0 else 0.0
+            if args.select_metric == "f1":
+                improved = (frame_f1 > best_val_f1) or (
+                    frame_f1 == best_val_f1 and val_loss < best_val_loss
+                )
+            else:
+                improved = val_loss < best_val_loss
             marker = ""
-            if val_loss < best_val_loss:
+            if improved:
                 best_val_loss = val_loss
+                best_val_f1 = frame_f1
                 torch.save(model.state_dict(), ckpt)
+                best_weights = ckpt
                 marker = " *"
             print(
                 f"epoch {epoch:03d} loss={train_loss:.4f} "
-                f"val_loss={val_loss:.4f} val_frame_f1={frame_f1:.3f}{marker}"
+                f"val_loss={val_loss:.4f} val_frame_f1={frame_f1:.3f} "
+                f"val_onset_f1={onset_f1:.3f}{marker}"
             )
         else:
             torch.save(model.state_dict(), ckpt)
+            best_weights = ckpt
             print(f"epoch {epoch:03d} loss={train_loss:.4f}")
 
-    if ckpt.exists():
-        model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
+        torch.save(
+            {
+                "model": model.state_dict(),
+                "optimizer": opt.state_dict(),
+                "scheduler": sched.state_dict(),
+                "scaler": scaler.state_dict() if (use_scaler and scaler is not None) else None,
+                "epoch": epoch,
+                "best_val_loss": best_val_loss,
+                "best_val_f1": best_val_f1,
+                "select_metric": args.select_metric,
+                "sample_rate": args.sample_rate,
+                "n_fft": args.n_fft,
+                "hop_length": args.hop_length,
+                "midi_offset": args.midi_offset,
+                "num_pitches": args.num_pitches,
+                "contour_bins": args.contour_bins,
+                "multi_res_fft": bool(args.multi_res_fft),
+                "low_n_fft": args.low_n_fft,
+                "low_midi_cutoff": args.low_midi_cutoff,
+            },
+            last_ckpt,
+        )
+
+    if best_weights is not None:
+        model.load_state_dict(torch.load(best_weights, map_location=device, weights_only=True))
+    elif ckpt.exists():
+        model.load_state_dict(torch.load(ckpt, map_location=device, weights_only=True))
+
+    if val_loader is not None:
+        cal = sweep_validation_thresholds(
+            model,
+            val_loader,
+            device,
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            pin_mem=pin_mem,
+        )
+        cal.update(
+            {
+                "model": args.out_onnx.name,
+                "midi_offset": args.midi_offset,
+                "num_pitches": args.num_pitches,
+                "contour_bins": args.contour_bins,
+                "sample_rate": args.sample_rate,
+                "hop_length": args.hop_length,
+                "n_fft": args.n_fft,
+                "multi_res_fft": bool(args.multi_res_fft),
+                "low_n_fft": args.low_n_fft if args.multi_res_fft else None,
+                "low_midi_cutoff": args.low_midi_cutoff if args.multi_res_fft else None,
+                "select_metric": args.select_metric,
+                "best_val_loss": None if not math.isfinite(best_val_loss) else best_val_loss,
+                "best_val_f1": None if best_val_f1 < 0.0 else best_val_f1,
+            }
+        )
+        cal_path = pathlib.Path(f"{args.out_onnx}.calibration.json")
+        cal_path.write_text(json.dumps(cal, indent=2), encoding="utf-8")
+        print(
+            f"Calibrated thresholds: note_thresh={cal['note_thresh']:.2f} "
+            f"onset_thresh={cal['onset_thresh']:.2f} "
+            f"(frame_f1={cal['val_frame_f1']:.3f} "
+            f"gated_onset_f1={cal['val_gated_onset_f1']:.3f} "
+            f"ungated_onset_f1={cal['val_onset_f1']:.3f}) -> {cal_path}"
+        )
+
     export_and_verify(
         model, args.out_onnx, args.hop_length, args.num_pitches, args.contour_bins
     )

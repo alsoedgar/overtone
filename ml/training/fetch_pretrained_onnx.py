@@ -7,6 +7,11 @@ Fetches permissively licensed checkpoints for optional ONNX Runtime execution
   - htdemucs_6s_fp32: HTDemucs 6-stem fp32 ONNX (MIT, ~258 MB).
   - htdemucs_6s_fp16: HTDemucs 6-stem fp16-weights ONNX (MIT, ~136 MB).
   - htdemucs_4s_fp16: HTDemucs 4-stem fp16-weights ONNX (MIT, ~166 MB).
+  - htdemucs_ft_conv: Single-graph fused 4-stem specialist HTDemucs bag ONNX
+    (MIT, ~811 MB; input mix [1,2,343980] fp32, output sources [1,4,2,343980] fp32).
+  - melband_roformer_vocals: Mel-Band RoFormer Kim Vocal 2, FP16 + fused opset-23
+    Attention (MIT, ~495 MB; input mix [1,2,352800] fp32, output sources
+    [1,2,2,352800] fp16 where index 0=vocals, index 1=accompaniment).
 """
 
 import argparse
@@ -59,6 +64,24 @@ MODELS = {
         "filename": "htdemucs_fp16weights.onnx",
         "license": "MIT",
         "approx_size": "~166 MB",
+    },
+    "htdemucs_ft_conv": {
+        "url": (
+            "https://huggingface.co/smank/htdemucs-onnx/resolve/main/"
+            "htdemucs_ft.onnx"
+        ),
+        "filename": "htdemucs_ft_conv.onnx",
+        "license": "MIT",
+        "approx_size": "~811 MB",
+    },
+    "melband_roformer_vocals": {
+        "url": (
+            "https://huggingface.co/nyatori/mel-band-roformer-vocals-onnx/resolve/main/"
+            "melband_roformer_vocals_fp16_fused.onnx"
+        ),
+        "filename": "melband_roformer_vocals_fp16_fused.onnx",
+        "license": "MIT",
+        "approx_size": "~495 MB",
     },
 }
 

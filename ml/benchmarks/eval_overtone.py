@@ -751,6 +751,14 @@ def _parse_cli_stdout(stdout: str) -> Tuple[Optional[float], Optional[str]]:
     return bpm, key
 
 
+def _rms_dbfs(sig: np.ndarray, floor: float = 1e-12) -> float:
+    flat = np.asarray(sig, dtype=np.float64).reshape(-1)
+    if flat.size == 0:
+        return float(10.0 * np.log10(floor))
+    mean_sq = float(np.mean(flat * flat))
+    return float(10.0 * np.log10(max(floor, mean_sq)))
+
+
 def evaluate_stems(
     ref_stems: Dict[str, pathlib.Path],
     pred_stems: Dict[str, pathlib.Path],
@@ -758,13 +766,15 @@ def evaluate_stems(
     # MUSDB's "other" includes guitar and piano. When comparing a six-output
     # separator with four references, count those outputs in the backing.
     fold_extras = set(STEM_NAMES) == set(ref_stems)
-    backing_ref = backing_pred = None
-    voice_ref = voice_pred = None
+    aligned_ref: Dict[str, np.ndarray] = {}
+    aligned_pred: Dict[str, np.ndarray] = {}
+    first_shape: Optional[Tuple[int, ...]] = None
     rate = None
     comparable = set(STEM_NAMES).issubset(ref_stems)
     per_stem: Dict[str, Dict[str, Optional[float]]] = {}
     sdrs: List[float] = []
     si_sdrs: List[float] = []
+    silent_leaks_dbfs: List[float] = []
     for name in ALL_STEM_NAMES:
         rp = ref_stems.get(name)
         pp = pred_stems.get(name)
@@ -785,36 +795,51 @@ def evaluate_stems(
         # Keep individual metrics available for partial or resampled sets.
         if rate is None:
             rate = r_sr
-        comparable &= rate == r_sr == p_sr and r_wav.shape == p_wav.shape
-        if voice_ref is not None:
-            comparable &= voice_ref.shape == r_wav.shape
-        if comparable and name == "vocals":
-            voice_ref, voice_pred = r_al, p_al
-        elif comparable and voice_ref is not None:
-            if backing_ref is None:
-                backing_ref, backing_pred = r_al.copy(), p_al.copy()
-            else:
-                backing_ref += r_al
-                backing_pred += p_al
+        if first_shape is None:
+            first_shape = r_wav.shape
+        comparable &= (
+            rate == r_sr == p_sr
+            and r_wav.shape == p_wav.shape
+            and first_shape == r_wav.shape
+        )
+        aligned_ref[name] = r_al
+        aligned_pred[name] = p_al
         sdr = compute_sdr_db(r_al, p_al)
         si_sdr = compute_si_sdr_db(r_al, p_al)
         per_stem[name] = {"sdr_db": sdr, "si_sdr_db": si_sdr}
         if sdr is not None:
             sdrs.append(sdr)
+        else:
+            silent_leaks_dbfs.append(_rms_dbfs(p_al))
         if si_sdr is not None:
             si_sdrs.append(si_sdr)
     if not per_stem:
         return {}
-    remix = {}
-    if comparable and set(per_stem) == set(ref_stems) and backing_ref is not None:
-        for label, gain in (("mute_vocals", 0.0), ("half_vocals", 0.5), ("full_mix", 1.0)):
-            remix[label] = compute_sdr_db(backing_ref + gain * voice_ref,
-                                          backing_pred + gain * voice_pred)
+    remix: Dict[str, Optional[float]] = {}
+    if comparable and set(per_stem) == set(ref_stems) and len(aligned_ref) >= 2:
+        present = [s for s in ALL_STEM_NAMES if s in aligned_ref]
+        for stem in present:
+            others_ref = [aligned_ref[s] for s in present if s != stem]
+            others_pred = [aligned_pred[s] for s in present if s != stem]
+            rest_ref = np.sum(others_ref, axis=0)
+            rest_pred = np.sum(others_pred, axis=0)
+            remix[f"mute_{stem}"] = compute_sdr_db(rest_ref, rest_pred)
+            remix[f"half_{stem}"] = compute_sdr_db(
+                rest_ref + 0.5 * aligned_ref[stem],
+                rest_pred + 0.5 * aligned_pred[stem],
+            )
+        remix["full_mix"] = compute_sdr_db(
+            np.sum([aligned_ref[s] for s in present], axis=0),
+            np.sum([aligned_pred[s] for s in present], axis=0),
+        )
     return {
         "stems": per_stem,
         "remix_sdr_db": remix,
         "mean_sdr_db": float(np.mean(sdrs)) if sdrs else None,
         "mean_si_sdr_db": float(np.mean(si_sdrs)) if si_sdrs else None,
+        "silent_stem_leak_dbfs": (
+            float(np.mean(silent_leaks_dbfs)) if silent_leaks_dbfs else None
+        ),
     }
 
 
@@ -1030,6 +1055,7 @@ def _aggregate_results(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     stem_si_sdr: Dict[str, List[float]] = {s: [] for s in ALL_STEM_NAMES}
     clip_mean_sdr: List[float] = []
     clip_mean_si_sdr: List[float] = []
+    silent_leaks: List[float] = []
 
     frame_tp = frame_fp = frame_fn = 0
     onset_tp = onset_fp = onset_fn = 0
@@ -1053,6 +1079,8 @@ def _aggregate_results(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 clip_mean_sdr.append(sep["mean_sdr_db"])
             if sep.get("mean_si_sdr_db") is not None:
                 clip_mean_si_sdr.append(sep["mean_si_sdr_db"])
+            if sep.get("silent_stem_leak_dbfs") is not None:
+                silent_leaks.append(sep["silent_stem_leak_dbfs"])
             for s, vals in sep.get("stems", {}).items():
                 if vals.get("sdr_db") is not None:
                     stem_sdr[s].append(vals["sdr_db"])
@@ -1083,7 +1111,7 @@ def _aggregate_results(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 rtf_vals.append(pf["rtf"])
 
     summary: Dict[str, Any] = {"num_clips": len(results)}
-    if clip_mean_sdr or clip_mean_si_sdr:
+    if clip_mean_sdr or clip_mean_si_sdr or silent_leaks:
         active_stems = list(STEM_NAMES) + [
             s for s in OPTIONAL_STEM_NAMES if stem_sdr[s] or stem_si_sdr[s]
         ]
@@ -1091,6 +1119,9 @@ def _aggregate_results(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             "remix_sdr_db": {k: float(np.mean(v)) for k, v in remix_sdr.items()},
             "mean_sdr_db": float(np.mean(clip_mean_sdr)) if clip_mean_sdr else None,
             "mean_si_sdr_db": float(np.mean(clip_mean_si_sdr)) if clip_mean_si_sdr else None,
+            "silent_stem_leak_dbfs": (
+                float(np.mean(silent_leaks)) if silent_leaks else None
+            ),
             "per_stem_sdr_db": {
                 s: (float(np.mean(stem_sdr[s])) if stem_sdr[s] else None)
                 for s in active_stems
@@ -1165,6 +1196,10 @@ def render_markdown(report: Dict[str, Any]) -> str:
 
         for label, score in sep.get("remix_sdr_db", {}).items():
             lines.append(f"- {label.replace('_', ' ').capitalize()} SDR {_fmt(score)} dB")
+        if sep.get("silent_stem_leak_dbfs") is not None:
+            lines.append(
+                f"- Silent stem leak {_fmt(sep.get('silent_stem_leak_dbfs'))} dBFS (lower is better)"
+            )
         lines.append("")
 
     if "transcription" in summ:
@@ -1334,15 +1369,97 @@ def run_self_test() -> Dict[str, Any]:
             f"Expected optional 6-stem keys in summary: {sep6}"
         )
         assert sep6["per_stem_sdr_db"]["guitar"] > 20.0 and sep6["per_stem_sdr_db"]["piano"] > 20.0
-        assert set(sep6["remix_sdr_db"]) == {"mute_vocals", "half_vocals", "full_mix"}
+        expected_4s_remix = {
+            "mute_vocals",
+            "half_vocals",
+            "mute_bass",
+            "half_bass",
+            "mute_drums",
+            "half_drums",
+            "mute_other",
+            "half_other",
+            "full_mix",
+        }
+        expected_6s_remix = expected_4s_remix | {
+            "mute_guitar",
+            "half_guitar",
+            "mute_piano",
+            "half_piano",
+        }
+        assert set(report["summary"]["separation"]["remix_sdr_db"]) == expected_4s_remix, (
+            f"Unexpected 4-stem remix keys: {set(report['summary']['separation']['remix_sdr_db'])}"
+        )
+        assert report["summary"]["separation"]["silent_stem_leak_dbfs"] is None
+        assert set(sep6["remix_sdr_db"]) == expected_6s_remix, (
+            f"Unexpected 6-stem remix keys: {set(sep6['remix_sdr_db'])}"
+        )
+        assert sep6["remix_sdr_db"]["mute_guitar"] > 20.0
+        assert sep6["remix_sdr_db"]["half_piano"] > 20.0
+        assert sep6["remix_sdr_db"]["mute_bass"] > 20.0
+        assert sep6["remix_sdr_db"]["mute_drums"] > 20.0
         write_wav_pcm16(ref_dir / "combined.wav", other + guitar + piano, sr)
         refs = {s: ref6_dir / f"{s}.wav" for s in STEM_NAMES}
         refs["other"] = ref_dir / "combined.wav"
         folded = evaluate_stems(refs, {s: ref6_dir / f"{s}.wav" for s in ALL_STEM_NAMES})
         assert folded["stems"]["other"]["sdr_db"] > 60
+        assert set(folded["remix_sdr_db"]) == expected_4s_remix
         assert folded["remix_sdr_db"]["mute_vocals"] > 60
+        assert folded["remix_sdr_db"]["mute_bass"] > 60
+        assert folded["remix_sdr_db"]["mute_drums"] > 60
+        assert folded["remix_sdr_db"]["mute_other"] > 60
         md6 = render_markdown(report6)
         assert "| guitar |" in md6 and "| piano |" in md6, f"Missing 6-stem rows in markdown:\n{md6}"
+        assert "Mute guitar SDR" in md6 and "Half piano SDR" in md6, (
+            f"Missing per-stem remix rows in markdown:\n{md6}"
+        )
+
+        # Verify silent-stem leakage metric (lower dBFS is better).
+        silent_ref_dir = root / "silent_ref"
+        leaky_pred_dir = root / "leaky_pred"
+        clean_pred_dir = root / "clean_pred"
+        for name in ALL_STEM_NAMES:
+            if name == "guitar":
+                write_wav_pcm16(silent_ref_dir / f"{name}.wav", np.zeros_like(vocals), sr)
+                write_wav_pcm16(leaky_pred_dir / f"{name}.wav", _synth_tone(196.0, sr, dur, 0.01), sr)
+                write_wav_pcm16(clean_pred_dir / f"{name}.wav", np.zeros_like(vocals), sr)
+            elif name == "piano":
+                write_wav_pcm16(silent_ref_dir / f"{name}.wav", np.zeros_like(vocals), sr)
+                write_wav_pcm16(leaky_pred_dir / f"{name}.wav", np.zeros_like(vocals), sr)
+                write_wav_pcm16(clean_pred_dir / f"{name}.wav", np.zeros_like(vocals), sr)
+            else:
+                sig = {"vocals": vocals, "bass": bass, "drums": drums, "other": other}[name]
+                write_wav_pcm16(silent_ref_dir / f"{name}.wav", sig, sr)
+                write_wav_pcm16(leaky_pred_dir / f"{name}.wav", sig, sr)
+                write_wav_pcm16(clean_pred_dir / f"{name}.wav", sig, sr)
+        leaky_eval = evaluate_stems(
+            {s: silent_ref_dir / f"{s}.wav" for s in ALL_STEM_NAMES},
+            {s: leaky_pred_dir / f"{s}.wav" for s in ALL_STEM_NAMES},
+        )
+        clean_eval = evaluate_stems(
+            {s: silent_ref_dir / f"{s}.wav" for s in ALL_STEM_NAMES},
+            {s: clean_pred_dir / f"{s}.wav" for s in ALL_STEM_NAMES},
+        )
+        assert leaky_eval["silent_stem_leak_dbfs"] is not None
+        assert clean_eval["silent_stem_leak_dbfs"] is not None
+        assert clean_eval["silent_stem_leak_dbfs"] < leaky_eval["silent_stem_leak_dbfs"]
+        assert clean_eval["silent_stem_leak_dbfs"] < -110.0
+        assert leaky_eval["stems"]["guitar"]["sdr_db"] is None
+        manifest_leak = {
+            "clips": [
+                {
+                    "id": "leak_check",
+                    "audio": "mix.wav",
+                    "ref_stems": {s: f"silent_ref/{s}.wav" for s in ALL_STEM_NAMES},
+                    "pred_stems": {s: f"leaky_pred/{s}.wav" for s in ALL_STEM_NAMES},
+                }
+            ]
+        }
+        mpath_leak = root / "manifest_leak.json"
+        mpath_leak.write_text(json.dumps(manifest_leak, indent=2), encoding="utf-8")
+        report_leak = evaluate_manifest(mpath_leak)
+        assert report_leak["summary"]["separation"]["silent_stem_leak_dbfs"] is not None
+        md_leak = render_markdown(report_leak)
+        assert "Silent stem leak" in md_leak, f"Missing silent stem leak in markdown:\n{md_leak}"
 
         # Verify MusicXML parsing with <chord/> and <tie>.
         xml_path = root / "sample.musicxml"

@@ -11,6 +11,17 @@ export interface TabNote {
   duration_ticks: number;
   velocity: number;
   pitch_bends?: PitchBendPoint[];
+  instrument?: string;
+}
+
+export interface QuantizedNote {
+  midi_pitch: number;
+  start_tick: number;
+  duration_ticks: number;
+  velocity: number;
+  tie_start?: boolean;
+  tie_stop?: boolean;
+  is_chord?: boolean;
 }
 
 export interface ScoreNoteEvent {
@@ -26,8 +37,10 @@ export interface ScoreNoteEvent {
 
 export interface KeyInfo {
   root_pitch_class?: number;
+  tonic_pitch_class?: number;
   is_minor?: boolean;
   fifths?: number;
+  correlation?: number;
   name?: string;
 }
 
@@ -38,6 +51,7 @@ export interface ChordInfo {
   tick?: number;
   root_pitch_class?: number;
   bass_pitch_class?: number;
+  quality?: string;
   confidence?: number;
 }
 
@@ -98,6 +112,7 @@ export interface ScoreData {
   key: KeyInfo | null;
   chords: ChordInfo[];
   notes?: ScoreNoteEvent[];
+  quantized_notes?: QuantizedNote[];
   tab_notes: TabNote[];
   vocal_phrases?: VocalPhrase[];
   stem_presence?: Record<string, boolean>;
@@ -162,6 +177,7 @@ export interface ServerStatus {
   active_track_id?: string;
   track_title: string;
   artist?: string;
+  album?: string;
   thumbnail_url?: string;
   source_url?: string;
   provider?: string;
@@ -195,6 +211,7 @@ export interface TrackSummary {
   id: string;
   title: string;
   artist?: string;
+  album?: string;
   thumbnail_url?: string;
   source_url?: string;
   provider?: string;
@@ -225,6 +242,7 @@ export interface ImportUrlResponse {
   query?: string;
   title?: string;
   artist?: string;
+  album?: string;
   thumbnail_url?: string;
   source_url?: string;
   official_url?: string;

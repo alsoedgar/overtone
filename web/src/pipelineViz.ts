@@ -42,21 +42,21 @@ interface BandZone {
   stroke: string;
 }
 
-const FONT_SANS = '"IBM Plex Sans", system-ui, -apple-system, sans-serif';
-const FONT_MONO = '"IBM Plex Mono", ui-monospace, "Cascadia Code", monospace';
+let FONT_SANS = 'system-ui, -apple-system, sans-serif';
+let FONT_MONO = 'ui-monospace, Consolas, monospace';
 
 const COLORS = {
-  bg: '#141415',
-  panelTop: '#1c1c20',
-  panelBottom: '#17171a',
-  panelBorder: '#2d2d32',
+  bg: '#17141a',
+  panelTop: '#1f1b24',
+  panelBottom: '#19151d',
+  panelBorder: '#342c3c',
   panelBorderActive: 'rgba(110, 232, 202, 0.34)',
-  hairline: 'rgba(237, 237, 240, 0.08)',
-  hairlineSoft: 'rgba(237, 237, 240, 0.045)',
-  hairlineStrong: 'rgba(237, 237, 240, 0.16)',
-  text: '#ededf0',
-  textSec: '#b0b0b8',
-  textMuted: '#888894',
+  hairline: 'rgba(244, 238, 225, 0.08)',
+  hairlineSoft: 'rgba(244, 238, 225, 0.045)',
+  hairlineStrong: 'rgba(244, 238, 225, 0.16)',
+  text: '#f4eee1',
+  textSec: '#c4b8ac',
+  textMuted: '#998c84',
   paper: '#f4eee1',
   amber: '#6ee8ca',
   amberBright: '#f2c66d',
@@ -67,8 +67,8 @@ const COLORS = {
   bronze: '#ac94ff',
   coral: '#f58a9d',
   emerald: '#7ed0f5',
-  noise: '#6c727f',
-  ok: '#7ed0f5',
+  noise: '#8c817b',
+  ok: '#6ee8ca',
 };
 
 const CANONICAL_STEMS: StemSpec[] = [
@@ -86,32 +86,32 @@ const BAND_ZONES: BandZone[] = [
     shortLabel: 'Bass',
     minHz: 40,
     maxHz: 250,
-    tint: 'rgba(201, 129, 76, 0.07)',
-    stroke: 'rgba(201, 129, 76, 0.18)',
+    tint: 'rgba(172, 148, 255, 0.07)',
+    stroke: 'rgba(172, 148, 255, 0.18)',
   },
   {
-    label: 'Vocals/Keys',
-    shortLabel: 'Vox/Keys',
+    label: 'Guitar/Keys/Vocals',
+    shortLabel: 'Gtr/Vox',
     minHz: 250,
     maxHz: 1200,
     tint: 'rgba(110, 232, 202, 0.06)',
     stroke: 'rgba(110, 232, 202, 0.18)',
   },
   {
-    label: 'Guitar',
-    shortLabel: 'Gtr',
+    label: 'Presence',
+    shortLabel: 'Pres',
     minHz: 1200,
     maxHz: 3500,
-    tint: 'rgba(130, 182, 230, 0.055)',
-    stroke: 'rgba(130, 182, 230, 0.18)',
+    tint: 'rgba(247, 184, 120, 0.055)',
+    stroke: 'rgba(247, 184, 120, 0.18)',
   },
   {
     label: 'Harmonics',
     shortLabel: 'Harm',
     minHz: 3500,
     maxHz: 8000,
-    tint: 'rgba(76, 195, 138, 0.05)',
-    stroke: 'rgba(76, 195, 138, 0.16)',
+    tint: 'rgba(126, 208, 245, 0.05)',
+    stroke: 'rgba(126, 208, 245, 0.16)',
   },
 ];
 
@@ -133,8 +133,8 @@ const STAGE_LABELS_COMPACT = [
 
 const SPEC_MIN_DISP_HZ = 40;
 const SPEC_MAX_DISP_HZ = 8000;
-const SPEC_DB_FLOOR = -78;
-const SPEC_DB_CEIL = -6;
+const SPEC_DB_FLOOR = -96;
+const SPEC_DB_CEIL = 0;
 const WAVE_SAMPLES = 96;
 const MAX_FFT_BARS = 72;
 const HEATMAP_WINDOW_SEC = 4.8;
@@ -204,15 +204,53 @@ function normToDispHz(norm: number): number {
   );
 }
 
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+function readCssToken(el: Element, name: string, fallback: string): string {
+  if (typeof getComputedStyle !== 'function') return fallback;
+  const val = getComputedStyle(el).getPropertyValue(name).trim();
+  return val || fallback;
+}
+
+function syncThemeColors(el: Element): void {
+  COLORS.bg = readCssToken(el, '--scope-bg', '#17141a');
+  COLORS.amber = readCssToken(el, '--stem-vocals', '#6ee8ca');
+  COLORS.copper = readCssToken(el, '--stem-guitar', '#f7b878');
+  COLORS.cyan = readCssToken(el, '--stem-piano', '#7fb5ff');
+  COLORS.bronze = readCssToken(el, '--stem-bass', '#ac94ff');
+  COLORS.coral = readCssToken(el, '--stem-drums', '#f58a9d');
+  COLORS.emerald = readCssToken(el, '--stem-other', '#7ed0f5');
+  COLORS.paper = readCssToken(el, '--paper', '#f4eee1');
+  FONT_SANS = readCssToken(el, '--font-sans', 'system-ui, -apple-system, sans-serif');
+  FONT_MONO = readCssToken(el, '--font-mono', 'ui-monospace, Consolas, monospace');
+  CANONICAL_STEMS[0].color = COLORS.amber;
+  CANONICAL_STEMS[1].color = COLORS.copper;
+  CANONICAL_STEMS[2].color = COLORS.cyan;
+  CANONICAL_STEMS[3].color = COLORS.bronze;
+  CANONICAL_STEMS[4].color = COLORS.coral;
+  CANONICAL_STEMS[5].color = COLORS.emerald;
+}
+
 function hexWithAlpha(hex: string, alpha: number): string {
   const a = clamp(alpha, 0, 1);
-  if (!hex.startsWith('#') || (hex.length !== 7 && hex.length !== 4)) {
+  const c = hex.trim();
+  const rgbMatch = c.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+  if (rgbMatch) {
+    return `rgba(${Math.round(Number(rgbMatch[1]))},${Math.round(Number(rgbMatch[2]))},${Math.round(Number(rgbMatch[3]))},${a.toFixed(3)})`;
+  }
+  if (!c.startsWith('#') || (c.length !== 7 && c.length !== 4)) {
     return `rgba(229,169,60,${a.toFixed(3)})`;
   }
   const full =
-    hex.length === 4
-      ? `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`
-      : hex;
+    c.length === 4
+      ? `#${c[1]}${c[1]}${c[2]}${c[2]}${c[3]}${c[3]}`
+      : c;
   const r = parseInt(full.slice(1, 3), 16);
   const g = parseInt(full.slice(3, 5), 16);
   const b = parseInt(full.slice(5, 7), 16);
@@ -311,11 +349,13 @@ export class PipelineVisualizer {
   // Rolling live activation history for real-time mic/tab audio heatmaps.
   private liveHistory: LiveActivationSlice[] = [];
   private lastLivePushTime = -Infinity;
+  private lastLiveWallMs = 0;
   private virtualLiveClock = 0;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
+    syncThemeColors(canvas);
 
     for (let i = 0; i < WAVE_SAMPLES; i++) {
       this.hannCurve[i] =
@@ -447,17 +487,22 @@ export class PipelineVisualizer {
       this.hasDecomp = true;
     }
 
-    // 4. Record live active-note slices for scrolling heatmap fallback.
+    // 4. Record live active-note slices for scrolling heatmap fallback using actual wall-clock delta.
     const activeNotes = state.snapshot?.active_notes;
     if (activeNotes && activeNotes.length > 0) {
       const sounding = activeNotes
         .filter((n) => n.is_active_now && Number.isFinite(n.midi_pitch))
         .map((n) => Math.round(n.midi_pitch));
       if (now - this.lastLivePushTime >= 55) {
+        const wallDt =
+          this.lastLiveWallMs > 0
+            ? clamp((now - this.lastLiveWallMs) / 1000, 0.01, 0.5)
+            : 0.055;
+        this.lastLiveWallMs = now;
         this.virtualLiveClock =
           state.isPlaying && state.timeSec > 0
             ? state.timeSec
-            : this.virtualLiveClock + 0.065;
+            : this.virtualLiveClock + wallDt;
         this.liveHistory.push({
           timeSec: this.virtualLiveClock,
           pitches: sounding,
@@ -503,6 +548,7 @@ export class PipelineVisualizer {
     this.hasDecomp = false;
     this.liveHistory = [];
     this.lastLivePushTime = -Infinity;
+    this.lastLiveWallMs = 0;
     this.virtualLiveClock = 0;
     this.stopLoop();
     this.draw(0);
@@ -638,6 +684,7 @@ export class PipelineVisualizer {
   private draw(_dt: number): void {
     const ctx = this.ctx;
     if (!ctx || this.width <= 0 || this.height <= 0) return;
+    syncThemeColors(this.canvas);
 
     const w = this.width;
     const h = this.height;
@@ -816,9 +863,11 @@ export class PipelineVisualizer {
       Boolean(this.state.score),
     ];
 
-    const sweepIdx = this.state.isPlaying
-      ? (this.animTimeSec * 1.4) % pillCount
-      : -10;
+    const reducedMotion = prefersReducedMotion();
+    const sweepIdx =
+      this.state.isPlaying && !reducedMotion
+        ? (this.animTimeSec * 1.4) % pillCount
+        : -10;
 
     let sx = r.x + innerPad;
     for (let i = 0; i < pillCount; i++) {
@@ -903,8 +952,8 @@ export class PipelineVisualizer {
           ctx.stroke();
         }
 
-        // Animated amber data-flow pulse travelling along connector.
-        if (this.state.isPlaying && aw >= 6) {
+        // Animated data-flow pulse travelling along connector (honors reduced motion).
+        if (this.state.isPlaying && !reducedMotion && aw >= 6) {
           const p = (this.animTimeSec * 1.1 + i * 0.22) % 1;
           const px = ax0 + (ax1 - ax0) * p;
           const grad = ctx.createRadialGradient(px, ay, 0, px, ay, 4.5);
@@ -1261,8 +1310,8 @@ export class PipelineVisualizer {
       ctx.fillText(truncateText(ctx, lbl, bw - 4), bx0 + bw / 2, inner.y + bandLabelH / 2);
     }
 
-    // Horizontal dB reference lines.
-    const dbLines = [-18, -42, -66];
+    // Horizontal dB reference lines aligned to -96..0 dB.
+    const dbLines = [-24, -48, -72];
     ctx.font = `500 8px ${FONT_MONO}`;
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'right';
@@ -1478,7 +1527,12 @@ export class PipelineVisualizer {
       { label: compact ? 'N' : 'Noise', pct: nPct, color: COLORS.noise },
     ];
     let lx = inner.x;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(inner.x, inner.y, inner.w, 13);
+    ctx.clip();
     for (const item of hpnItems) {
+      if (lx + 16 > inner.x + inner.w) break;
       ctx.fillStyle = item.color;
       ctx.beginPath();
       ctx.arc(lx + 3, labelY, 2.6, 0, Math.PI * 2);
@@ -1486,9 +1540,11 @@ export class PipelineVisualizer {
       const txt =
         hasData && this.hasDecomp ? `${item.label} ${item.pct}%` : `${item.label} —`;
       ctx.fillStyle = COLORS.textSec;
-      ctx.fillText(txt, lx + 8.5, labelY + 0.5);
+      const avail = inner.x + inner.w - (lx + 8.5);
+      ctx.fillText(truncateText(ctx, txt, avail), lx + 8.5, labelY + 0.5);
       lx += 8.5 + ctx.measureText(txt).width + (compact ? 9 : 13);
     }
+    ctx.restore();
 
     const barY = inner.y + (tightY ? 13 : 15);
     const barH = tightY ? 8 : 10;
@@ -1538,19 +1594,24 @@ export class PipelineVisualizer {
       const stem = CANONICAL_STEMS[i];
       const ry = stemsTop + i * rowStep + rowStep / 2;
       const presence = this.isStemPresent(stem.key);
-      const absent = presence === false;
-      const ratio = absent ? 0 : clamp(this.stemSmooth[i], 0, 1);
       const metric = stemMetrics.find(
         (m) => m.name.toLowerCase() === stem.key,
       );
+      const isFourStemAlias =
+        presence === undefined &&
+        (stem.key === 'guitar' || stem.key === 'piano') &&
+        ((this.state.stemPresence && Object.keys(this.state.stemPresence).length > 0) ||
+          /4[\s_-]?stem|htdemucs(?!_6s)/i.test(this.state.separatorName || ''));
+      const absent = presence === false || metric?.detected === false;
+      const ratio = absent || isFourStemAlias ? 0 : clamp(this.stemSmooth[i], 0, 1);
 
       ctx.save();
-      if (absent) {
+      if (absent || isFourStemAlias) {
         ctx.globalAlpha = 1;
       }
 
       // Stem color dot + label.
-      ctx.fillStyle = absent ? '#5a5a66' : stem.color;
+      ctx.fillStyle = absent || isFourStemAlias ? '#5a5a66' : stem.color;
       ctx.beginPath();
       ctx.arc(inner.x + 3.5, ry, 2.5, 0, Math.PI * 2);
       ctx.fill();
@@ -1558,20 +1619,21 @@ export class PipelineVisualizer {
       ctx.font = `500 ${compact ? 9 : 9.5}px ${FONT_SANS}`;
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'left';
-      ctx.fillStyle = absent ? COLORS.textMuted : COLORS.text;
+      ctx.fillStyle = absent || isFourStemAlias ? COLORS.textMuted : COLORS.text;
       ctx.fillText(stem.label, inner.x + 9, ry + 0.5);
 
       // Bar track.
       const ty = ry - meterH / 2;
       roundRectPath(ctx, trackX, ty, trackW, meterH, 2.5);
-      ctx.fillStyle = absent
-        ? 'rgba(237, 237, 240, 0.02)'
-        : 'rgba(237, 237, 240, 0.055)';
+      ctx.fillStyle =
+        absent || isFourStemAlias
+          ? 'rgba(244, 238, 225, 0.02)'
+          : 'rgba(244, 238, 225, 0.055)';
       ctx.fill();
-      if (absent) {
+      if (absent || isFourStemAlias) {
         ctx.save();
         ctx.setLineDash([2.5, 2.5]);
-        ctx.strokeStyle = 'rgba(237, 237, 240, 0.14)';
+        ctx.strokeStyle = 'rgba(244, 238, 225, 0.14)';
         ctx.lineWidth = 0.8;
         ctx.stroke();
         ctx.restore();
@@ -1591,21 +1653,25 @@ export class PipelineVisualizer {
 
       // Right-hand status/value column.
       ctx.textAlign = 'right';
-      if (absent) {
-        const tag = 'Not detected';
-        ctx.font = `500 ${compact ? 7.8 : 8.5}px ${FONT_MONO}`;
-        const tw = ctx.measureText(tag).width + 8;
+      if (absent || isFourStemAlias) {
+        const tag = absent
+          ? 'Not detected'
+          : compact
+            ? 'In Other'
+            : 'In Other (4-stem)';
+        ctx.font = `500 ${compact ? 7.5 : 8.2}px ${FONT_MONO}`;
+        const tw = Math.min(valueW + 18, ctx.measureText(tag).width + 8);
         const th = Math.min(13, rowStep - 1);
         const tx = inner.x + inner.w - tw;
         roundRectPath(ctx, tx, ry - th / 2, tw, th, 3);
-        ctx.fillStyle = 'rgba(237, 237, 240, 0.06)';
+        ctx.fillStyle = 'rgba(244, 238, 225, 0.06)';
         ctx.fill();
-        ctx.strokeStyle = 'rgba(237, 237, 240, 0.14)';
+        ctx.strokeStyle = 'rgba(244, 238, 225, 0.14)';
         ctx.lineWidth = 0.8;
         ctx.stroke();
         ctx.fillStyle = COLORS.textMuted;
         ctx.textAlign = 'center';
-        ctx.fillText(tag, tx + tw / 2, ry + 0.5);
+        ctx.fillText(truncateText(ctx, tag, tw - 4), tx + tw / 2, ry + 0.5);
       } else if (hasData && this.hasDecomp) {
         ctx.font = `500 ${compact ? 8.5 : 9}px ${FONT_MONO}`;
         const pctStr = `${Math.round(ratio * 100)}%`;
@@ -1654,7 +1720,14 @@ export class PipelineVisualizer {
     ctx.rect(inner.x, inner.y, inner.w, inner.h);
     ctx.clip();
 
-    const useScoreNotes = scoreNotes.length > 0 && this.lastStateTimeSec >= 0;
+    const liveCaptureActive =
+      Boolean(this.state.liveWaveform && this.state.liveWaveform.length > 0) ||
+      (this.liveHistory.length > 0 &&
+        !this.state.isPlaying &&
+        this.lastLivePushTime > 0 &&
+        performance.now() - this.lastLivePushTime < 3000);
+    const useScoreNotes =
+      !liveCaptureActive && scoreNotes.length > 0 && this.lastStateTimeSec >= 0;
     const nowSec = useScoreNotes
       ? this.currentDisplayTimeSec()
       : this.virtualLiveClock;
@@ -1769,7 +1842,9 @@ export class PipelineVisualizer {
         const ny = plotY + (maxMidi - n.midi_pitch) * rowH + 0.4;
 
         const baseColor = noteColorForInstrument(n.instrument);
-        const vel = clamp((n.velocity ?? 92) / 127, 0.35, 1);
+        const v = n.velocity ?? 0.72;
+        const normV = v > 1 ? v / 127 : v;
+        const vel = clamp(normV, 0.25, 1);
         const conf = clamp(n.confidence ?? 0.85, 0.45, 1);
         const strength = vel * conf;
         const isActive = n.start_sec <= nowSec && n.end_sec >= nowSec - 0.04;

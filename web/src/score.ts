@@ -6,6 +6,7 @@ import {
   Beam,
   Bend,
   type BendPhrase,
+  Dot,
   Formatter,
   Renderer,
   Stave,
@@ -15,33 +16,36 @@ import {
   TabStave,
   Voice,
 } from 'vexflow';
-import { resolveNoteBends, summarizeBend, type RenderedScoreMetrics } from './scoreTiming';
-import type { ScoreData, ScoreViewMode, TabNote } from './types';
+import {
+  decomposeRestTicks,
+  getInstrumentTransposition,
+  pickDottedDuration,
+  resolveKeySpec,
+  resolveNoteBends,
+  secToTick,
+  spellMidiPitch,
+  summarizeBend,
+  type RenderedScoreMetrics,
+} from './scoreTiming';
+import type { ChordInfo, ScoreData, ScoreViewMode, TabNote } from './types';
 
-const SHARP_KEYS = ['c', 'c#', 'd', 'd#', 'e', 'f', 'f#', 'g', 'g#', 'a', 'a#', 'b'];
-const FLAT_KEYS = ['c', 'db', 'd', 'eb', 'e', 'f', 'gb', 'g', 'ab', 'a', 'bb', 'b'];
-
-const FIFTHS_TO_MAJOR_KEY: Record<number, string> = {
-  '-7': 'Cb', '-6': 'Gb', '-5': 'Db', '-4': 'Ab', '-3': 'Eb', '-2': 'Bb',
-  '-1': 'F', '0': 'C', '1': 'G', '2': 'D', '3': 'A', '4': 'E',
-  '5': 'B', '6': 'F#', '7': 'C#',
-};
-
-function durationCode(ticks: number, divisions: number): string {
-  const ratio = ticks / Math.max(1, divisions);
-  if (ratio >= 3.5) return 'w';
-  if (ratio >= 1.75) return 'h';
-  if (ratio >= 0.85) return 'q';
-  if (ratio >= 0.4) return '8';
-  return '16';
+function readFontStack(el: HTMLElement): { sans: string; mono: string; ink: string; accent: string } {
+  const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+  const sans = cs?.getPropertyValue('--font-sans').trim() || 'system-ui, -apple-system, sans-serif';
+  const mono = cs?.getPropertyValue('--font-mono').trim() || 'ui-monospace, Consolas, monospace';
+  const ink = cs?.getPropertyValue('--ink').trim() || '#1a1816';
+  const accent = cs?.getPropertyValue('--warn').trim() || '#85560c';
+  return { sans, mono, ink, accent };
 }
 
-function midiToVfKey(midi: number, useFlats: boolean): { key: string; acc?: string } {
-  const pc = ((midi % 12) + 12) % 12;
-  const oct = Math.floor(midi / 12) - 1;
-  const name = useFlats ? FLAT_KEYS[pc] : SHARP_KEYS[pc];
-  const acc = name.length > 1 ? name[1] : undefined;
-  return { key: `${name}/${oct}`, acc };
+function getChordTick(score: ScoreData, ch: ChordInfo): number {
+  if (typeof ch.tick === 'number' && Number.isFinite(ch.tick)) {
+    return Math.max(0, Math.round(ch.tick));
+  }
+  if (typeof ch.start_sec === 'number' && Number.isFinite(ch.start_sec)) {
+    return secToTick(score, ch.start_sec);
+  }
+  return 0;
 }
 
 export function renderScoreView(
@@ -69,60 +73,105 @@ export function renderScoreView(
   const beats = Math.max(1, score.beats_per_measure || 4);
   const beatType = Math.max(1, score.beat_type || 4);
   const measTicks = Math.max(1, Math.round((beats * 4 * div) / beatType));
-  const totalMeasures = Math.max(1, Math.ceil(score.total_ticks / measTicks));
-  // Group tab notes by measure with original indices preserved.
+
+  let maxNoteEndTick = Math.max(0, score.total_ticks || 0);
   const byMeasure = new Map<number, Array<{ idx: number; note: TabNote }>>();
   let outOfRangeCount = 0;
+
   score.tab_notes.forEach((note, idx) => {
     if (note.fret - safeCapo < 0) outOfRangeCount += 1;
+    const endTick = Math.max(0, note.tick) + Math.max(1, note.duration_ticks);
+    if (endTick > maxNoteEndTick) maxNoteEndTick = endTick;
     const m = Math.max(0, Math.floor(note.tick / measTicks));
     const list = byMeasure.get(m);
     if (list) list.push({ idx, note });
     else byMeasure.set(m, [{ idx, note }]);
   });
 
-  // Scale uniform measure width from densest measure so multi-digit chords fit cleanly.
-  let maxGroups = 4;
-  for (const list of byMeasure.values()) {
-    const uniqTicks = new Set(list.map((item) => item.note.tick));
-    if (uniqTicks.size > maxGroups) maxGroups = uniqTicks.size;
+  const chordsByMeasure = new Map<number, Array<{ tick: number; symbol: string }>>();
+  if (Array.isArray(score.chords)) {
+    for (const ch of score.chords) {
+      if (!ch.symbol) continue;
+      const tick = getChordTick(score, ch);
+      if (tick > maxNoteEndTick) maxNoteEndTick = tick;
+      const m = Math.max(0, Math.floor(tick / measTicks));
+      const list = chordsByMeasure.get(m);
+      if (list) list.push({ tick, symbol: ch.symbol });
+      else chordsByMeasure.set(m, [{ tick, symbol: ch.symbol }]);
+    }
   }
-  const measureWidth = Math.max(340, Math.min(640, maxGroups * 48 + 48));
-  const firstExtra = 104;
+
+  const totalMeasures = Math.max(1, Math.ceil(maxNoteEndTick / measTicks));
+
+  // Per-measure density-based widths so empty measures stay compact and dense chords breathe.
+  const measureWidths: number[] = [];
+  const measureStarts: number[] = [];
+  const firstExtra = 114;
   const startX = 18;
-  const totalWidth = startX + firstExtra + totalMeasures * measureWidth + 32;
+  let cursorX = startX;
+
+  for (let m = 0; m < totalMeasures; m++) {
+    const entries = byMeasure.get(m) ?? [];
+    const uniqTicks = new Set(entries.map((item) => item.note.tick));
+    const chordCount = chordsByMeasure.get(m)?.length ?? 0;
+    const groupCount = Math.max(uniqTicks.size, Math.min(4, chordCount));
+    const contentW =
+      uniqTicks.size === 0
+        ? 180
+        : Math.max(240, Math.min(620, groupCount * 54 + 62));
+    const mw = m === 0 ? contentW + firstExtra : contentW;
+    measureStarts.push(cursorX);
+    measureWidths.push(mw);
+    cursorX += mw;
+  }
+
+  const avgMeasureWidth =
+    measureWidths.reduce((sum, w) => sum + w, 0) / Math.max(1, measureWidths.length);
+  const totalWidth = cursorX + 34;
+
   const showSheet = view === 'both' || view === 'sheet';
   const showTab = view === 'both' || view === 'tab';
-  const staveY = 40;
-  const tabY = showSheet ? 172 : 48;
-  const height = view === 'both' ? 320 : 186;
+  const staveY = 66;
+  const tabY = showSheet ? 196 : 66;
+  const height = view === 'both' ? 350 : 210;
 
+  const fonts = readFontStack(container);
   const renderer = new Renderer(container as HTMLDivElement, Renderer.Backends.SVG);
   renderer.resize(totalWidth, height);
   const ctx = renderer.getContext();
-  ctx.setFont('IBM Plex Sans', 11);
-  ctx.setFillStyle('#1a1816');
-  ctx.setStrokeStyle('#1a1816');
+  ctx.setFont(fonts.sans, 11);
+  ctx.setFillStyle(fonts.ink);
+  ctx.setStrokeStyle(fonts.ink);
 
   if (safeCapo > 0) {
     ctx.save();
-    ctx.setFont('IBM Plex Mono', 11, '600');
-    ctx.setFillStyle('#85560c');
+    ctx.setFont(fonts.mono, 11, '600');
+    ctx.setFillStyle(fonts.accent);
     ctx.fillText(`CAPO ${safeCapo}`, startX + 2, 22);
     ctx.restore();
   }
 
-  const isBass = (score.open_midi[0] ?? 64) < 52;
-  const fifths = Math.max(-7, Math.min(7, Math.round(score.key?.fifths ?? 0)));
-  const useFlats = fifths < 0;
-  const keySpec = FIFTHS_TO_MAJOR_KEY[fifths] ?? 'C';
+  const trans = getInstrumentTransposition(score);
+  const { keySpec, useFlats } = resolveKeySpec(score.key);
+  const usedBendIndices = new Set<number>();
+  const tickAnchors: Array<{ tick: number; x: number }> = [];
+
+  let beamGroups: ReturnType<typeof Beam.getDefaultBeamGroups> | undefined;
+  try {
+    beamGroups = Beam.getDefaultBeamGroups(`${beats}/${beatType}`);
+  } catch {
+    beamGroups = undefined;
+  }
+
+  const clefName = trans.clef;
 
   for (let m = 0; m < totalMeasures; m++) {
-    const mw = m === 0 ? measureWidth + firstExtra : measureWidth;
-    const x = startX + (m === 0 ? 0 : firstExtra + m * measureWidth);
+    const mw = measureWidths[m];
+    const x = measureStarts[m];
+    const measureStartTick = m * measTicks;
     const entries = (byMeasure.get(m) ?? [])
       .slice()
-      .sort((a, b) => a.note.tick - b.note.tick);
+      .sort((a, b) => a.note.tick - b.note.tick || a.note.midi_pitch - b.note.midi_pitch);
 
     const stave = showSheet ? new Stave(x, staveY, mw) : null;
     const tabStave = showTab
@@ -131,12 +180,19 @@ export function renderScoreView(
 
     if (stave) {
       if (m === 0) {
-        stave.addClef(isBass ? 'bass' : 'treble');
+        stave.addClef(clefName);
         stave.addKeySignature(keySpec);
         stave.addTimeSignature(`${beats}/${beatType}`);
       }
       stave.setMeasure(m + 1);
       stave.setContext(ctx).draw();
+      if (m === 0 && trans.subClef8vb) {
+        ctx.save();
+        ctx.setFont(fonts.mono, 9, '700');
+        ctx.setFillStyle(fonts.ink);
+        ctx.fillText('8', x + 22, clefName === 'bass' ? staveY + 56 : staveY + 58);
+        ctx.restore();
+      }
     }
     if (tabStave) {
       if (m === 0) tabStave.addClef('tab');
@@ -155,56 +211,114 @@ export function renderScoreView(
         .draw();
     }
 
+    // Draw chord symbols above the staff/tab for this measure.
+    const measureChords = (chordsByMeasure.get(m) ?? []).slice().sort((a, b) => a.tick - b.tick);
+    if (measureChords.length > 0) {
+      const innerStart = (stave ?? tabStave)!.getNoteStartX();
+      const innerEnd = x + mw - 14;
+      const innerSpan = Math.max(40, innerEnd - innerStart);
+      const chordY = showSheet ? staveY - 22 : tabY - 18;
+      let lastChordRight = -Infinity;
+      ctx.save();
+      ctx.setFont(fonts.sans, 12, '700');
+      ctx.setFillStyle(fonts.accent);
+      for (const ch of measureChords) {
+        const frac = Math.max(0, Math.min(1, (ch.tick - measureStartTick) / measTicks));
+        const cx = Math.max(lastChordRight + 10, innerStart + frac * innerSpan);
+        if (cx > innerEnd + 8) continue;
+        ctx.fillText(ch.symbol, cx, chordY);
+        lastChordRight = cx + ch.symbol.length * 7.5;
+      }
+      ctx.restore();
+    }
+
     if (!entries.length) continue;
 
-    // Group simultaneous notes by tick.
+    // Group simultaneous notes by tick and sort each chord ascending by MIDI pitch.
     const groups: Array<Array<{ idx: number; note: TabNote }>> = [];
     for (const item of entries) {
       const prev = groups[groups.length - 1];
       if (prev && prev[0].note.tick === item.note.tick) prev.push(item);
       else groups.push([item]);
     }
+    for (const g of groups) {
+      g.sort((a, b) => a.note.midi_pitch - b.note.midi_pitch);
+    }
 
     const vfNotes: StaveNote[] = [];
     const vfTabs: VfTabNote[] = [];
+    const noteToGroupIdx: Array<{ isRest: boolean; groupIdx: number }> = [];
     const groupIndices: number[][] = [];
     const groupOobFrets: boolean[][] = [];
     const groupBends: Array<Array<ReturnType<typeof summarizeBend>>> = [];
+    const groupTicks: number[] = [];
 
-    for (const g of groups) {
-      const dur = durationCode(g[0].note.duration_ticks, div);
+    const pushRest = (restDur: ReturnType<typeof pickDottedDuration>) => {
+      if (stave) {
+        const rn = new StaveNote({
+          clef: clefName,
+          keys: [clefName === 'bass' ? 'd/3' : 'b/4'],
+          duration: `${restDur.base}r`,
+          dots: restDur.dots,
+        });
+        if (restDur.dots > 0) Dot.buildAndAttach([rn], { all: true });
+        vfNotes.push(rn);
+      }
+      if (tabStave) {
+        const tn = new VfTabNote({
+          positions: [],
+          duration: `${restDur.base}r`,
+          dots: restDur.dots,
+        });
+        // VexFlow TabNote cannot draw empty positions reliably as a rest; insert ghost spacer note.
+        tn.setGhost(true);
+        vfTabs.push(tn);
+      }
+      noteToGroupIdx.push({ isRest: true, groupIdx: -1 });
+    };
+
+    let expectedTick = measureStartTick;
+    const minGapTicks = Math.max(1, Math.round(div * 0.25));
+
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi];
+      const tick = g[0].note.tick;
+      const gap = tick - expectedTick;
+      if (gap >= minGapTicks) {
+        const rests = decomposeRestTicks(gap, div);
+        for (const r of rests) pushRest(r);
+      }
+
+      const dur = pickDottedDuration(g[0].note.duration_ticks, div);
       groupIndices.push(g.map((e) => e.idx));
-      const oobFlags = g.map((e) => e.note.fret - safeCapo < 0);
-      groupOobFrets.push(oobFlags);
-      const bends = g.map((e) => summarizeBend(resolveNoteBends(score, e.note)));
+      groupOobFrets.push(g.map((e) => e.note.fret - safeCapo < 0));
+      groupTicks.push(tick);
+      const bends = g.map((e) => summarizeBend(resolveNoteBends(score, e.note, usedBendIndices)));
       groupBends.push(bends);
 
       if (stave) {
         const keys: string[] = [];
-        const accs: Array<string | undefined> = [];
         for (const e of g) {
-          // Underlying concert MIDI pitch stays unchanged when capo shifts frets visually.
-          const writtenMidi = isBass ? e.note.midi_pitch : e.note.midi_pitch + 12;
-          const mapped = midiToVfKey(writtenMidi, useFlats);
-          keys.push(mapped.key);
-          accs.push(mapped.acc);
+          const writtenMidi = e.note.midi_pitch + trans.octaveShift;
+          keys.push(spellMidiPitch(writtenMidi, useFlats).vfKey);
         }
         const sn = new StaveNote({
-          clef: isBass ? 'bass' : 'treble',
+          clef: clefName,
           keys,
-          duration: dur,
+          duration: dur.base,
+          dots: dur.dots,
         });
-        accs.forEach((a, i) => {
-          if (a) sn.addModifier(new Accidental(a), i);
-        });
+        if (dur.dots > 0) {
+          Dot.buildAndAttach([sn], { all: true });
+        }
         const topBend = bends.find((b) => b !== null);
         if (topBend) {
           const sign = topBend.peakCents >= 0 ? '+' : '-';
           const ann = new Annotation(`bend ${sign}${topBend.label}`)
             .setJustification(AnnotationHorizontalJustify.CENTER)
             .setVerticalJustification(AnnotationVerticalJustify.TOP);
-          ann.setFont('IBM Plex Mono', 9, '500');
-          ann.setStyle({ fillStyle: '#85560c', strokeStyle: '#85560c' });
+          ann.setFont(fonts.mono, 9, '500');
+          ann.setStyle({ fillStyle: fonts.accent, strokeStyle: fonts.accent });
           sn.addModifier(ann, 0);
         }
         vfNotes.push(sn);
@@ -216,8 +330,12 @@ export function renderScoreView(
             str: e.note.string_number,
             fret: String(e.note.fret - safeCapo),
           })),
-          duration: dur,
+          duration: dur.base,
+          dots: dur.dots,
         });
+        if (dur.dots > 0) {
+          Dot.buildAndAttach([tn], { all: true });
+        }
         bends.forEach((b, i) => {
           if (!b) return;
           const phrase: BendPhrase[] = [
@@ -233,21 +351,26 @@ export function renderScoreView(
             });
           }
           const bendMod = new Bend(phrase);
-          bendMod.setFont('IBM Plex Mono', 9, '500');
-          bendMod.setStyle({ fillStyle: '#85560c', strokeStyle: '#85560c' });
-          bendMod.setStyleLine({ strokeStyle: '#85560c', fillStyle: '#85560c' });
+          bendMod.setFont(fonts.mono, 9, '500');
+          bendMod.setStyle({ fillStyle: fonts.accent, strokeStyle: fonts.accent });
+          bendMod.setStyleLine({ strokeStyle: fonts.accent, fillStyle: fonts.accent });
           tn.addModifier(bendMod, i);
         });
         vfTabs.push(tn);
       }
+
+      noteToGroupIdx.push({ isRest: false, groupIdx: gi });
+      expectedTick = Math.max(expectedTick, tick + dur.ticks);
     }
 
     const voices: Voice[] = [];
+    const staveVoices: Voice[] = [];
     const fmt = new Formatter();
     if (stave && vfNotes.length) {
       const v = new Voice({ numBeats: beats, beatValue: beatType }).setStrict(false);
       v.addTickables(vfNotes);
       voices.push(v);
+      staveVoices.push(v);
       fmt.joinVoices([v]);
     }
     if (tabStave && vfTabs.length) {
@@ -256,9 +379,19 @@ export function renderScoreView(
       voices.push(tv);
       fmt.joinVoices([tv]);
     }
+
+    if (staveVoices.length) {
+      Accidental.applyAccidentals(staveVoices, keySpec);
+    }
+
     if (voices.length) {
-      fmt.format(voices, Math.max(120, mw - (m === 0 ? 128 : 42)));
-      const beams = stave && vfNotes.length ? Beam.generateBeams(vfNotes) : [];
+      const availW = Math.max(110, mw - (m === 0 ? firstExtra + 28 : 42));
+      fmt.format(voices, availW);
+      const beams =
+        stave && vfNotes.length
+          ? Beam.generateBeams(vfNotes, beamGroups ? { groups: beamGroups } : undefined)
+          : [];
+
       for (const v of voices) {
         if (stave && vfNotes.length && v.getTickables()[0] instanceof StaveNote) {
           v.draw(ctx, stave);
@@ -268,11 +401,25 @@ export function renderScoreView(
       }
       for (const beam of beams) beam.setContext(ctx).draw();
 
+      // Collect tick anchors from formatted note x-coordinates for accurate playhead tracking.
+      const anchorItems = stave && vfNotes.length ? vfNotes : vfTabs;
+      anchorItems.forEach((item, ii) => {
+        const meta = noteToGroupIdx[ii];
+        if (!meta || meta.isRest) return;
+        const absX = item.getAbsoluteX();
+        if (Number.isFinite(absX)) {
+          tickAnchors.push({ tick: groupTicks[meta.groupIdx], x: absX });
+        }
+      });
+
       const wireHits = (
         items: Array<{ getSVGElement?: () => SVGElement | undefined }>,
         isTab: boolean,
       ) => {
-        items.forEach((item, gi) => {
+        items.forEach((item, ii) => {
+          const meta = noteToGroupIdx[ii];
+          if (!meta || meta.isRest) return;
+          const gi = meta.groupIdx;
           const el = item.getSVGElement?.();
           if (!el) return;
           const idxs = groupIndices[gi];
@@ -306,6 +453,28 @@ export function renderScoreView(
             'aria-label',
             `String ${primary.string_number}, ${capoLabel}, tick ${primary.tick}${bendLabel}`,
           );
+
+          // Allow clicking individual chord noteheads (sheet) or fret numerals (tab).
+          if (!isTab && idxs.length > 1) {
+            const heads = el.querySelectorAll('.vf-notehead');
+            heads.forEach((head, hi) => {
+              const noteIdx = idxs[hi] ?? idxs[0];
+              head.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                onSelect(noteIdx);
+              });
+            });
+          } else if (isTab && idxs.length > 1) {
+            const texts = el.querySelectorAll('text');
+            texts.forEach((tNode, ti) => {
+              const noteIdx = idxs[ti] ?? idxs[0];
+              tNode.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                onSelect(noteIdx);
+              });
+            });
+          }
+
           el.addEventListener('click', (ev) => {
             ev.stopPropagation();
             onSelect(idxs[0]);
@@ -325,10 +494,15 @@ export function renderScoreView(
   }
 
   return {
-    measureWidth,
+    measureWidth: Math.round(avgMeasureWidth),
     startX: startX + firstExtra,
     ticksPerMeasure: measTicks,
     totalMeasures,
     outOfRangeCount,
+    measureWidths,
+    measureStarts,
+    tickAnchors,
+    keySpec,
+    capo: safeCapo,
   };
 }

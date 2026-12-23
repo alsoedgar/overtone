@@ -32,7 +32,7 @@ export default defineConfig(({ mode }) => ({
         "https://i9.ytimg.com https://yt3.ggpht.com https://lh3.googleusercontent.com " +
         "https://i1.sndcdn.com https://i2.sndcdn.com https://i3.sndcdn.com " +
         "https://i4.sndcdn.com https://f4.bcbits.com https://i.vimeocdn.com; " +
-        "frame-src https://open.spotify.com/embed/",
+        "frame-src https://open.spotify.com https://accounts.spotify.com",
     },
     proxy: {
       '/api': {

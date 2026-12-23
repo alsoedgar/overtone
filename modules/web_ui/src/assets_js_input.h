@@ -382,6 +382,10 @@ async function submitUrlOrSearch(ev){
         frame.style.cssText='width:100%;height:152px;border:0';
         $('noticeLinks').appendChild(frame);
       }
+    }else if(d.code==='ytdlp_missing'){
+      const metaParts=[d.title,d.artist].filter(Boolean);
+      const extra=metaParts.length?(' ('+metaParts.join(' \u2014 ')+')'):'';
+      setNotice((d.message||'yt-dlp is not installed. Re-run start-overtone.bat or ./start-overtone.sh, upload a local file, or use Capture Tab Audio.')+extra,'warn',links);
     }else if(d.code==='ytdlp_disabled'||d.code==='ytdlp_required'){
       const metaParts=[d.title,d.artist].filter(Boolean);
       const extra=metaParts.length?(' ('+metaParts.join(' \u2014 ')+')'):'';

@@ -100,6 +100,7 @@ class WebServer {
                     std::uint64_t content_len);
   void HandleReanalyze(SocketHandle client, const HttpRequest& req);
   void HandleNotesEdit(SocketHandle client, const HttpRequest& req);
+  void HandleClear(SocketHandle client, const HttpRequest& req);
   void HandleImportUrl(SocketHandle client, const HttpRequest& req);
   void HandleDirectAudioImport(SocketHandle client, const HttpRequest& req,
                                const std::string& url, const std::string& host,

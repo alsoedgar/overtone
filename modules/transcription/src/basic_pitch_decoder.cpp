@@ -170,6 +170,25 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
           }
         }
         if (any_nonzero) {
+          // 3-point median smooth removes single-frame contour jitter while
+          // preserving sustained guitar bends and vibrato.
+          if (bends.size() >= 3) {
+            std::vector<double> smoothed(bends.size());
+            smoothed.front() = bends.front().cents;
+            smoothed.back() = bends.back().cents;
+            for (std::size_t k = 1; k + 1 < bends.size(); ++k) {
+              double a = bends[k - 1].cents;
+              double b = bends[k].cents;
+              double c = bends[k + 1].cents;
+              if (a > b) std::swap(a, b);
+              if (b > c) std::swap(b, c);
+              if (a > b) std::swap(a, b);
+              smoothed[k] = b;
+            }
+            for (std::size_t k = 0; k < bends.size(); ++k) {
+              bends[k].cents = smoothed[k];
+            }
+          }
           ev.pitch_bends = std::move(bends);
         }
       }
@@ -179,11 +198,66 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
   }
 
   std::sort(notes.begin(), notes.end(),
-            [](const overtone::core::NoteEvent& a, const overtone::core::NoteEvent& b) {
+            [](const overtone::core::NoteEvent& a,
+               const overtone::core::NoteEvent& b) {
               if (a.start_sec != b.start_sec) return a.start_sec < b.start_sec;
               return a.midi_pitch < b.midi_pitch;
             });
-  return notes;
+
+  // Suppress weak harmonic ghost notes (+12/+19 semitones) common under
+  // overdrive/distortion when a stronger fundamental attacks concurrently.
+  std::vector<uint8_t> keep(notes.size(), 1);
+  for (std::size_t i = 0; i < notes.size(); ++i) {
+    if (!keep[i]) continue;
+    for (std::size_t j = 0; j < notes.size(); ++j) {
+      if (i == j || !keep[j]) continue;
+      if (std::abs(notes[i].start_sec - notes[j].start_sec) > 0.06) continue;
+      const int diff = notes[i].midi_pitch - notes[j].midi_pitch;
+      if ((diff == 12 || diff == 19) &&
+          notes[i].velocity < 0.62f * notes[j].velocity) {
+        keep[i] = 0;
+        break;
+      }
+    }
+  }
+  std::vector<overtone::core::NoteEvent> filtered;
+  filtered.reserve(notes.size());
+  for (std::size_t i = 0; i < notes.size(); ++i) {
+    if (keep[i]) filtered.push_back(std::move(notes[i]));
+  }
+
+  // Stitch adjacent weak-onset +/-1..2 semitone steps into bent sustains.
+  if (config.include_pitch_bends) {
+    std::vector<overtone::core::NoteEvent> stitched;
+    stitched.reserve(filtered.size());
+    for (auto& cur : filtered) {
+      bool merged = false;
+      for (auto it = stitched.rbegin(); it != stitched.rend(); ++it) {
+        if (cur.start_sec - it->end_sec > 0.04) break;
+        const int semi = cur.midi_pitch - it->midi_pitch;
+        const double gap = cur.start_sec - it->end_sec;
+        if ((std::abs(semi) == 1 || std::abs(semi) == 2) && gap >= -0.03 &&
+            gap <= 0.04 && cur.velocity < 0.72f &&
+            cur.velocity <= it->velocity) {
+          const double target_cents = static_cast<double>(semi) * 100.0;
+          if (it->pitch_bends.empty()) {
+            it->pitch_bends.push_back(
+                overtone::core::PitchBendPoint{it->start_sec, 0.0});
+          }
+          it->pitch_bends.push_back(
+              overtone::core::PitchBendPoint{cur.start_sec, target_cents});
+          it->pitch_bends.push_back(
+              overtone::core::PitchBendPoint{cur.end_sec, target_cents});
+          it->end_sec = std::max(it->end_sec, cur.end_sec);
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) stitched.push_back(std::move(cur));
+    }
+    return stitched;
+  }
+  return filtered;
 }
 
 struct OnnxBasicPitchTranscriber::Impl {

@@ -207,7 +207,8 @@ bool HasFlag(int argc, char** argv, const std::string& flag) {
 }
 
 Tuning ResolveTuning(const std::string& instrument) {
-  if (instrument == "guitar" || instrument == "vocals") {
+  if (instrument == "guitar" || instrument == "vocals" ||
+      instrument == "piano" || instrument == "full" || instrument == "all") {
     return GuitarStandardTuning();
   }
   if (instrument == "dropd") return GuitarDropDTuning();
@@ -215,7 +216,7 @@ Tuning ResolveTuning(const std::string& instrument) {
   if (instrument == "ukulele") return UkuleleStandardTuning();
   throw std::invalid_argument(
       "Unknown instrument: " + instrument +
-      " (expected guitar, dropd, bass, ukulele, or vocals)");
+      " (expected guitar, dropd, bass, ukulele, vocals, piano, or full)");
 }
 
 std::string PathToUtf8String(const fs::path& p) {
@@ -504,6 +505,12 @@ void SaveStems(const StemSet& stems, const fs::path& out_dir) {
   WriteWavPcm16((out_dir / "bass.wav").string(), stems.bass);
   WriteWavPcm16((out_dir / "drums.wav").string(), stems.drums);
   WriteWavPcm16((out_dir / "other.wav").string(), stems.other);
+  if (!stems.guitar.empty()) {
+    WriteWavPcm16((out_dir / "guitar.wav").string(), stems.guitar);
+  }
+  if (!stems.piano.empty()) {
+    WriteWavPcm16((out_dir / "piano.wav").string(), stems.piano);
+  }
 }
 
 void PrintUsage() {
@@ -1068,6 +1075,17 @@ int CmdServe(int argc, char** argv) {
       "yt-dlp", GetFlagValue(argc, argv, "--ytdlp-path"));
   const std::string ffmpeg_path = DiscoverToolExecutable(
       "ffmpeg", GetFlagValue(argc, argv, "--ffmpeg-path"));
+  std::string curl_path = DiscoverToolExecutable("curl", {});
+#ifdef _WIN32
+  if (curl_path == "curl" &&
+      !overtone::core::IsExecutableAvailable(curl_path)) {
+    std::error_code ec;
+    const fs::path sys_curl = "C:/Windows/System32/curl.exe";
+    if (fs::exists(sys_curl, ec) && !ec) {
+      curl_path = PathToUtf8String(sys_curl);
+    }
+  }
+#endif
   const int fps =
       ParseStrictInt(GetFlagValue(argc, argv, "--fps", "15"), "--fps", 2, 30);
   const double window_sec = ParseStrictDouble(
@@ -1112,8 +1130,10 @@ int CmdServe(int argc, char** argv) {
   wcfg.port = port;
   wcfg.stream_fps = fps;
   wcfg.allow_ytdlp = allow_ytdlp;
+  wcfg.allow_direct_url = true;
   wcfg.ytdlp_path = ytdlp_path;
   wcfg.ffmpeg_path = ffmpeg_path;
+  wcfg.curl_path = curl_path;
   wcfg.default_unet_model = OVT_DEFAULT_UNET_MODEL;
   wcfg.default_cnn_model = OVT_DEFAULT_CNN_MODEL;
   wcfg.default_onnx_sep_model = DiscoverOnnxModelPath(

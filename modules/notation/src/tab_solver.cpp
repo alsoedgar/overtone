@@ -101,10 +101,19 @@ ChordState ScoreState(const std::vector<StringFret>& pos,
       max_fretted = std::max(max_fretted, sf.fret);
       fretted_sum += static_cast<double>(sf.fret);
       ++fretted_count;
-      // Slightly penalize high frets on thicker lower-pitched strings.
-      const double string_weight = 1.0 + 0.08 * static_cast<double>(sf.string_idx);
-      high_fret_cost +=
-          config.high_fret_weight * static_cast<double>(sf.fret) * string_weight;
+      // Prefer playable lower positions (frets 0-5) over unnecessary
+      // high-neck fingerings on thicker strings.
+      const double string_weight =
+          1.0 + 0.12 * static_cast<double>(sf.string_idx);
+      const double f = static_cast<double>(sf.fret);
+      double pos_cost = config.high_fret_weight * f * string_weight;
+      if (f > 5.0) {
+        pos_cost += 0.08 * (f - 5.0) * (f - 5.0);
+      }
+      if (f > 10.0) {
+        pos_cost += 0.15 * (f - 10.0) * (f - 10.0);
+      }
+      high_fret_cost += pos_cost;
     }
   }
 

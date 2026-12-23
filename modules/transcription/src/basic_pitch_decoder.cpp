@@ -53,7 +53,7 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
   const double frame_dur_sec = 1.0 / config.frame_rate_hz;
   const int t_count = out.num_frames;
   const int p_count = config.num_pitches;
-  const int half_contour_win = std::max(1, bins_per_semi / 2);
+  const int half_contour_win = std::max(0, bins_per_semi / 2);
 
   std::vector<overtone::core::NoteEvent> notes;
 
@@ -142,10 +142,14 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
       if (has_contour) {
         // Basic Pitch centers each semitone at bin p * B + B / 2 (e.g., 3p + 1
         // for B = 3), giving -33.3, 0, and +33.3 cents across adjacent bins.
-        const int center_bin = p * bins_per_semi + bins_per_semi / 2;
-        const int bin_lo = std::max(0, center_bin - half_contour_win);
-        const int bin_hi = std::min(static_cast<int>(total_contour_bins) - 1,
-                                    center_bin + half_contour_win);
+        const int pitch_bin_lo = p * bins_per_semi;
+        const int pitch_bin_hi = pitch_bin_lo + bins_per_semi - 1;
+        const int center_bin = pitch_bin_lo + bins_per_semi / 2;
+        const int bin_lo =
+            std::max({0, pitch_bin_lo, center_bin - half_contour_win});
+        const int bin_hi =
+            std::min({static_cast<int>(total_contour_bins) - 1, pitch_bin_hi,
+                      center_bin + half_contour_win});
         const double cents_per_bin = 100.0 / static_cast<double>(bins_per_semi);
 
         std::vector<overtone::core::PitchBendPoint> bends;
@@ -164,9 +168,26 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
               best_bin = b;
             }
           }
-          if (best_val > 0.0f) {
-            const double cents =
-                static_cast<double>(best_bin - center_bin) * cents_per_bin;
+          if (best_val > 0.0f && best_val >= config.min_contour_prob) {
+            // Probability-weighted centroid over [best_bin - 1, best_bin + 1]
+            // clamped to this semitone's contour bins gives smooth sub-bin
+            // bends without bleeding into neighboring semitones.
+            const int interp_lo = std::max(bin_lo, best_bin - 1);
+            const int interp_hi = std::min(bin_hi, best_bin + 1);
+            double w_sum = 0.0;
+            double offset_sum = 0.0;
+            for (int b = interp_lo; b <= interp_hi; ++b) {
+              const float v = out.contour[row + static_cast<std::size_t>(b)];
+              if (v > 0.0f) {
+                const double w = static_cast<double>(v);
+                w_sum += w;
+                offset_sum += w * static_cast<double>(b - center_bin);
+              }
+            }
+            const double bin_offset =
+                (w_sum > 0.0) ? (offset_sum / w_sum)
+                              : static_cast<double>(best_bin - center_bin);
+            const double cents = bin_offset * cents_per_bin;
             if (std::abs(cents) > 1e-6) any_nonzero = true;
             bends.push_back(overtone::core::PitchBendPoint{
                 static_cast<double>(t) * frame_dur_sec, cents});
@@ -211,15 +232,22 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
   // overdrive/distortion when a stronger fundamental attacks concurrently.
   // Relaxed threshold and tighter onset window preserve real chord voicings
   // and independently attacked upper tones.
+  const double ghost_window = std::max(0.0, config.ghost_window_sec);
+  const float ghost_ratio = std::max(0.0f, config.ghost_velocity_ratio);
   std::vector<uint8_t> keep(notes.size(), 1);
+  std::size_t win_start = 0;
   for (std::size_t i = 0; i < notes.size(); ++i) {
     if (!keep[i]) continue;
-    for (std::size_t j = 0; j < notes.size(); ++j) {
+    while (win_start < i &&
+           notes[i].start_sec - notes[win_start].start_sec > ghost_window) {
+      ++win_start;
+    }
+    for (std::size_t j = win_start; j < notes.size(); ++j) {
+      if (notes[j].start_sec - notes[i].start_sec > ghost_window) break;
       if (i == j || !keep[j]) continue;
-      if (std::abs(notes[i].start_sec - notes[j].start_sec) > 0.04) continue;
       const int diff = notes[i].midi_pitch - notes[j].midi_pitch;
       if ((diff == 12 || diff == 19) &&
-          notes[i].velocity < 0.32f * notes[j].velocity) {
+          notes[i].velocity < ghost_ratio * notes[j].velocity) {
         keep[i] = 0;
         break;
       }
@@ -232,33 +260,80 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
   }
 
   // Stitch adjacent weak-onset +/-1..2 semitone steps into bent sustains.
+  // Track active candidate indices so a short overlapping note never hides
+  // an earlier longer note that still ends within the stitching window.
   if (config.include_pitch_bends) {
     std::vector<overtone::core::NoteEvent> stitched;
+    std::vector<std::size_t> active;
     stitched.reserve(filtered.size());
+    active.reserve(filtered.size());
     for (auto& cur : filtered) {
+      std::size_t write_pos = 0;
+      for (std::size_t idx : active) {
+        if (cur.start_sec - stitched[idx].end_sec <= 0.04) {
+          active[write_pos++] = idx;
+        }
+      }
+      active.resize(write_pos);
+
       bool merged = false;
-      for (auto it = stitched.rbegin(); it != stitched.rend(); ++it) {
-        if (cur.start_sec - it->end_sec > 0.04) break;
-        const int semi = cur.midi_pitch - it->midi_pitch;
-        const double gap = cur.start_sec - it->end_sec;
+      for (auto it = active.rbegin(); it != active.rend(); ++it) {
+        overtone::core::NoteEvent& prev = stitched[*it];
+        const int semi = cur.midi_pitch - prev.midi_pitch;
+        const double gap = cur.start_sec - prev.end_sec;
         if ((std::abs(semi) == 1 || std::abs(semi) == 2) && gap >= -0.03 &&
             gap <= 0.04 && cur.velocity < 0.72f &&
-            cur.velocity <= it->velocity) {
+            cur.velocity <= prev.velocity) {
           const double target_cents = static_cast<double>(semi) * 100.0;
-          if (it->pitch_bends.empty()) {
-            it->pitch_bends.push_back(
-                overtone::core::PitchBendPoint{it->start_sec, 0.0});
+          if (prev.pitch_bends.empty() ||
+              prev.pitch_bends.front().time_sec > prev.start_sec + 1e-6) {
+            prev.pitch_bends.insert(
+                prev.pitch_bends.begin(),
+                overtone::core::PitchBendPoint{prev.start_sec, 0.0});
           }
-          it->pitch_bends.push_back(
-              overtone::core::PitchBendPoint{cur.start_sec, target_cents});
-          it->pitch_bends.push_back(
-              overtone::core::PitchBendPoint{cur.end_sec, target_cents});
-          it->end_sec = std::max(it->end_sec, cur.end_sec);
+          if (cur.pitch_bends.empty()) {
+            prev.pitch_bends.push_back(
+                overtone::core::PitchBendPoint{cur.start_sec, target_cents});
+            prev.pitch_bends.push_back(
+                overtone::core::PitchBendPoint{cur.end_sec, target_cents});
+          } else {
+            if (cur.pitch_bends.front().time_sec > cur.start_sec + 1e-6) {
+              prev.pitch_bends.push_back(
+                  overtone::core::PitchBendPoint{cur.start_sec, target_cents});
+            }
+            for (const auto& pb : cur.pitch_bends) {
+              prev.pitch_bends.push_back(overtone::core::PitchBendPoint{
+                  pb.time_sec, pb.cents + target_cents});
+            }
+            if (cur.pitch_bends.back().time_sec < cur.end_sec - 1e-6) {
+              prev.pitch_bends.push_back(
+                  overtone::core::PitchBendPoint{cur.end_sec, target_cents});
+            }
+          }
+          std::stable_sort(prev.pitch_bends.begin(), prev.pitch_bends.end(),
+                           [](const overtone::core::PitchBendPoint& a,
+                              const overtone::core::PitchBendPoint& b) {
+                             return a.time_sec < b.time_sec;
+                           });
+          const double prev_dur = std::max(0.0, prev.end_sec - prev.start_sec);
+          const double cur_dur = std::max(0.0, cur.end_sec - cur.start_sec);
+          const double total_dur = prev_dur + cur_dur;
+          if (total_dur > 0.0) {
+            prev.confidence = static_cast<float>(std::clamp(
+                (static_cast<double>(prev.confidence) * prev_dur +
+                 static_cast<double>(cur.confidence) * cur_dur) /
+                    total_dur,
+                0.0, 1.0));
+          }
+          prev.end_sec = std::max(prev.end_sec, cur.end_sec);
           merged = true;
           break;
         }
       }
-      if (!merged) stitched.push_back(std::move(cur));
+      if (!merged) {
+        active.push_back(stitched.size());
+        stitched.push_back(std::move(cur));
+      }
     }
     return stitched;
   }
@@ -462,13 +537,18 @@ OnnxBasicPitchTranscriber::TranscribeWithProgress(
   if (audio.empty() || audio.sample_rate <= 0) return {};
 
   constexpr int kBasicPitchSampleRate = 22050;
-  const overtone::core::AudioBuffer mono_src =
-      audio.channels == 1 ? audio : audio.ToMono();
-  const overtone::core::AudioBuffer mono =
-      (mono_src.sample_rate == kBasicPitchSampleRate)
-          ? mono_src
-          : overtone::core::ResampleAudio(mono_src, kBasicPitchSampleRate);
-  if (mono.empty()) return {};
+  overtone::core::AudioBuffer owned_mono;
+  const overtone::core::AudioBuffer* mono_ptr = &audio;
+  if (audio.channels != 1) {
+    owned_mono = audio.ToMono();
+    mono_ptr = &owned_mono;
+  }
+  if (mono_ptr->sample_rate != kBasicPitchSampleRate) {
+    owned_mono =
+        overtone::core::ResampleAudio(*mono_ptr, kBasicPitchSampleRate);
+    mono_ptr = &owned_mono;
+  }
+  if (mono_ptr->empty()) return {};
 
   std::shared_ptr<Impl> impl;
   {
@@ -497,7 +577,7 @@ OnnxBasicPitchTranscriber::TranscribeWithProgress(
   // Integer-frame hop (86 * 256) avoids drift across Basic Pitch windows.
   constexpr std::size_t kWindowSamples = 43844u;
   constexpr std::size_t kHopSamples = 86u * 256u;
-  const std::size_t total_samples = mono.samples.size();
+  const std::size_t total_samples = mono_ptr->samples.size();
   const std::size_t num_pitches = static_cast<std::size_t>(config_.num_pitches);
   const std::size_t contour_bins =
       num_pitches *
@@ -525,7 +605,7 @@ OnnxBasicPitchTranscriber::TranscribeWithProgress(
   for (std::size_t start = 0; start < total_samples;
        start += kHopSamples, ++win_idx) {
     const std::size_t take = std::min(kWindowSamples, total_samples - start);
-    std::copy_n(mono.samples.data() + start, take, win.data());
+    std::copy_n(mono_ptr->samples.data() + start, take, win.data());
     if (take < kWindowSamples) {
       std::fill(win.begin() + static_cast<std::ptrdiff_t>(take), win.end(),
                 0.0f);
@@ -558,10 +638,15 @@ OnnxBasicPitchTranscriber::TranscribeWithProgress(
     const float* w_contour_ptr = outputs[contour_idx].GetTensorData<float>();
 
     const bool is_last = (start + kWindowSamples >= total_samples);
-    const std::size_t f_off = (start == 0) ? 0 : (w_frames / 4);
+    const std::size_t quarter_frames = w_frames / 4;
+    const std::size_t half_frames = std::max<std::size_t>(1, w_frames / 2);
+    const std::size_t f_off =
+        (start == 0) ? 0 : std::min(quarter_frames, w_frames - 1);
     std::size_t f_end = w_frames;
     if (!is_last) {
-      f_end = (start == 0) ? (3 * w_frames / 4) : (f_off + w_frames / 2);
+      f_end = (start == 0) ? std::max<std::size_t>(1, (3 * w_frames) / 4)
+                           : (f_off + half_frames);
+      f_end = std::max(f_off + 1, f_end);
     } else if (take < kWindowSamples) {
       const std::size_t valid_frames =
           (take * w_frames + kWindowSamples - 1) / kWindowSamples;

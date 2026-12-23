@@ -20,6 +20,9 @@ struct BasicPitchConfig {
   float frame_threshold = 0.3f;
   double min_note_sec = 0.058;
   bool include_pitch_bends = true;
+  float min_contour_prob = 0.1f;
+  float ghost_velocity_ratio = 0.32f;
+  double ghost_window_sec = 0.04;
 };
 
 // Row-major posterior tensors matching Spotify Basic Pitch output heads:

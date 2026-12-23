@@ -14,6 +14,11 @@
 #include "overtone/transcription/onset_detector.h"
 
 namespace overtone::transcription {
+
+std::vector<double> DetectOnsetsFromSpectrogram(
+    const overtone::core::Spectrogram& spec, double duration_sec,
+    const OnsetConfig& config, double time_offset_sec);
+
 namespace {
 
 constexpr float kMinFramePeak = 1e-3f;
@@ -384,7 +389,17 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   std::vector<uint8_t> onset_before_frame(static_cast<std::size_t>(num_frames),
                                           0);
   if (config_.use_onset_retrigger) {
-    const std::vector<double> onsets = DetectOnsets(*mono_ptr);
+    // Reuse the center-padded STFT computed above (time_offset_sec = 0.0) to
+    // avoid running a second full STFT for onset detection.
+    OnsetConfig onset_cfg;
+    onset_cfg.fft_size = config_.fft_size;
+    onset_cfg.hop_size = config_.hop_size;
+    onset_cfg.median_window_frames =
+        std::max(3, static_cast<int>(std::llround(0.174 * sr /
+                                                  config_.hop_size)) |
+                        1);
+    const std::vector<double> onsets =
+        DetectOnsetsFromSpectrogram(spec, duration_sec, onset_cfg, 0.0);
     std::size_t oi = 0;
     for (int t = 1; t < num_frames; ++t) {
       while (oi < onsets.size() &&
@@ -569,12 +584,18 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   // triggered concurrently by distorted guitar or saturated timbres.
   // Relaxed threshold and tighter onset window preserve real chord tones
   // (octaves, 5ths, 3rds) and independently attacked upper voices.
+  constexpr double kGhostWindowSec = 0.04;
   std::vector<uint8_t> keep(notes.size(), 1);
+  std::size_t win_start = 0;
   for (std::size_t i = 0; i < notes.size(); ++i) {
     if (!keep[i]) continue;
-    for (std::size_t j = 0; j < notes.size(); ++j) {
+    while (win_start < i &&
+           notes[i].start_sec - notes[win_start].start_sec > kGhostWindowSec) {
+      ++win_start;
+    }
+    for (std::size_t j = win_start; j < notes.size(); ++j) {
+      if (notes[j].start_sec - notes[i].start_sec > kGhostWindowSec) break;
       if (i == j || !keep[j]) continue;
-      if (std::abs(notes[i].start_sec - notes[j].start_sec) > 0.04) continue;
       const int diff = notes[i].midi_pitch - notes[j].midi_pitch;
       const bool is_harmonic =
           (diff == 12 || diff == 19 || diff == 24 || diff == 28 || diff == 31);

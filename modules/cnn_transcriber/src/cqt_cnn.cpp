@@ -41,9 +41,16 @@ void ValidateConfig(const CqtCnnConfig& config) {
   }
 }
 
-overtone::ml::Tensor SliceColumns(const overtone::ml::Tensor& input,
-                                  int start_w, int width) {
-  overtone::ml::Tensor out(input.n, input.c, input.h, width);
+void SliceColumnsInto(const overtone::ml::Tensor& input, int start_w, int width,
+                      overtone::ml::Tensor& out) {
+  const std::size_t expected = static_cast<std::size_t>(input.n) *
+                               static_cast<std::size_t>(input.c) *
+                               static_cast<std::size_t>(input.h) *
+                               static_cast<std::size_t>(width);
+  if (out.n != input.n || out.c != input.c || out.h != input.h ||
+      out.w != width || out.data.size() != expected) {
+    out = overtone::ml::Tensor(input.n, input.c, input.h, width);
+  }
   const std::size_t in_w = static_cast<std::size_t>(input.w);
   const std::size_t out_w = static_cast<std::size_t>(width);
   const std::size_t planes =
@@ -60,7 +67,47 @@ overtone::ml::Tensor SliceColumns(const overtone::ml::Tensor& input,
       std::copy_n(src, out_w, dst);
     }
   }
+}
+
+overtone::ml::Tensor SliceColumns(const overtone::ml::Tensor& input,
+                                  int start_w, int width) {
+  overtone::ml::Tensor out;
+  SliceColumnsInto(input, start_w, width, out);
   return out;
+}
+
+void FillContextBatch(const CqtFeatureSet& features,
+                      const std::vector<int>& center_frames, int context_frames,
+                      overtone::ml::Tensor& batch) {
+  const int n = static_cast<int>(center_frames.size());
+  const int p_count = features.num_pitches;
+  const int half = context_frames / 2;
+  const std::size_t expected = static_cast<std::size_t>(n) *
+                               static_cast<std::size_t>(kInputChannels) *
+                               static_cast<std::size_t>(p_count) *
+                               static_cast<std::size_t>(context_frames);
+  if (batch.n != n || batch.c != kInputChannels || batch.h != p_count ||
+      batch.w != context_frames || batch.data.size() != expected) {
+    batch = overtone::ml::Tensor(n, kInputChannels, p_count, context_frames);
+  } else {
+    std::fill(batch.data.begin(), batch.data.end(), 0.0f);
+  }
+  for (int ni = 0; ni < n; ++ni) {
+    const int center = center_frames[static_cast<std::size_t>(ni)];
+    for (int wi = 0; wi < context_frames; ++wi) {
+      const int t = center + wi - half;
+      if (t < 0 || t >= features.num_frames) {
+        continue;
+      }
+      const std::size_t src_row =
+          static_cast<std::size_t>(t) * static_cast<std::size_t>(p_count);
+      for (int p = 0; p < p_count; ++p) {
+        batch.at(ni, 0, p, wi) = features.mag_ch[src_row + p];
+        batch.at(ni, 1, p, wi) = features.delta_pos_ch[src_row + p];
+        batch.at(ni, 2, p, wi) = features.harm2_ch[src_row + p];
+      }
+    }
+  }
 }
 
 void AccumulateColumnsGrad(const overtone::ml::Tensor& d_strip, int start_w,
@@ -230,27 +277,8 @@ overtone::ml::Tensor BuildContextBatch(const CqtFeatureSet& features,
         "BuildContextBatch: context_frames must be a positive odd integer.");
   }
 
-  const int n = static_cast<int>(center_frames.size());
-  const int p_count = features.num_pitches;
-  const int half = context_frames / 2;
-
-  overtone::ml::Tensor batch(n, kInputChannels, p_count, context_frames);
-  for (int ni = 0; ni < n; ++ni) {
-    const int center = center_frames[static_cast<std::size_t>(ni)];
-    for (int wi = 0; wi < context_frames; ++wi) {
-      const int t = center + wi - half;
-      if (t < 0 || t >= features.num_frames) {
-        continue;
-      }
-      const std::size_t src_row =
-          static_cast<std::size_t>(t) * static_cast<std::size_t>(p_count);
-      for (int p = 0; p < p_count; ++p) {
-        batch.at(ni, 0, p, wi) = features.mag_ch[src_row + p];
-        batch.at(ni, 1, p, wi) = features.delta_pos_ch[src_row + p];
-        batch.at(ni, 2, p, wi) = features.harm2_ch[src_row + p];
-      }
-    }
-  }
+  overtone::ml::Tensor batch;
+  FillContextBatch(features, center_frames, context_frames, batch);
   return batch;
 }
 
@@ -439,9 +467,12 @@ CnnPrediction CqtPitchOnsetCnn::PredictClip(const CqtFeatureSet& features,
 
   std::vector<int> frame_indices;
   frame_indices.reserve(static_cast<std::size_t>(batch_size));
+  overtone::ml::Tensor batch;
   overtone::ml::Tensor h1;
   overtone::ml::Tensor h2;
   overtone::ml::Tensor h3;
+  overtone::ml::Tensor h2_strip;
+  overtone::ml::Tensor h3_center;
   overtone::ml::Tensor local_out;
   overtone::ml::Tensor frame_logits;
   overtone::ml::Tensor onset_logits;
@@ -453,19 +484,18 @@ CnnPrediction CqtPitchOnsetCnn::PredictClip(const CqtFeatureSet& features,
       frame_indices.push_back(t);
     }
 
-    const overtone::ml::Tensor batch =
-        BuildContextBatch(features, frame_indices, config_.context_frames);
+    FillContextBatch(features, frame_indices, config_.context_frames, batch);
     conv1_.ForwardInference(batch, h1);
     act1_.ForwardInPlace(h1);
     conv2_.ForwardInference(h1, h2);
     act2_.ForwardInPlace(h2);
     conv3_.ForwardInference(h2, h3);
     act3_.ForwardInPlace(h3);
-    const overtone::ml::Tensor h3_center = SliceColumns(h3, center_w, 1);
+    SliceColumnsInto(h3, center_w, 1, h3_center);
 
     int local_col = center_w;
     if (h2.w >= 3) {
-      const overtone::ml::Tensor h2_strip = SliceColumns(h2, center_w - 1, 3);
+      SliceColumnsInto(h2, center_w - 1, 3, h2_strip);
       local_head_.ForwardInference(h2_strip, local_out);
       local_col = 1;
     } else {

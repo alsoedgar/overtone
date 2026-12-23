@@ -100,18 +100,27 @@ overtone::core::NoteEvent BuildNoteEvent(
 
   // Snap note boundaries to nearby detected onsets when they lie within 40 ms.
   constexpr double kSnapTolSec = 0.04;
-  double best_start_dist = kSnapTolSec;
-  double best_end_dist = kSnapTolSec;
-  for (double onset : onsets) {
-    const double ds = std::abs(onset - start_sec);
-    if (ds < best_start_dist && onset < end_sec) {
-      best_start_dist = ds;
-      start_sec = onset;
+  if (!onsets.empty()) {
+    const double orig_start = start_sec;
+    const double orig_end = end_sec;
+    double best_start_dist = kSnapTolSec;
+    auto it = std::lower_bound(onsets.begin(), onsets.end(),
+                               orig_start - kSnapTolSec);
+    for (; it != onsets.end() && *it <= orig_start + kSnapTolSec; ++it) {
+      const double ds = std::abs(*it - orig_start);
+      if (ds < best_start_dist && *it < orig_end) {
+        best_start_dist = ds;
+        start_sec = *it;
+      }
     }
-    const double de = std::abs(onset - end_sec);
-    if (de < best_end_dist && onset > start_sec) {
-      best_end_dist = de;
-      end_sec = onset;
+    double best_end_dist = kSnapTolSec;
+    it = std::lower_bound(onsets.begin(), onsets.end(), orig_end - kSnapTolSec);
+    for (; it != onsets.end() && *it <= orig_end + kSnapTolSec; ++it) {
+      const double de = std::abs(*it - orig_end);
+      if (de < best_end_dist && *it > start_sec) {
+        best_end_dist = de;
+        end_sec = *it;
+      }
     }
   }
 
@@ -190,13 +199,20 @@ std::vector<PitchFrame> EstimateYinPitch(
   }
 
   // Zero-padded linear cross-correlation avoids circular wraparound for all
-  // lag values in [0, tau_max].
+  // lag values in [0, tau_max]. Use a local FftPlan with real transforms to
+  // avoid global mutex contention and halve FFT work.
   const std::size_t fft_n = overtone::core::NextPowerOfTwo(
       static_cast<std::size_t>(w_int + tau_max + 1));
-  std::vector<std::complex<float>> fft_a(fft_n);
-  std::vector<std::complex<float>> fft_b(fft_n);
+  const std::size_t num_bins = fft_n / 2 + 1;
+  const overtone::core::FftPlan fft_plan(fft_n);
+  std::vector<float> buf_a(fft_n, 0.0f);
+  std::vector<float> buf_b(fft_n, 0.0f);
+  std::vector<std::complex<float>> spec_a(num_bins);
+  std::vector<std::complex<float>> spec_b(num_bins);
+  std::vector<float> corr_buf(fft_n, 0.0f);
   std::vector<double> diff(static_cast<std::size_t>(tau_max + 1), 0.0);
   std::vector<double> cmndf(static_cast<std::size_t>(tau_max + 1), 1.0);
+  const int b_len = w_int + tau_max;
 
   std::vector<PitchFrame> frames;
   const int num_frames = 1 + (n_samples - frame_size) / config.hop_size;
@@ -217,24 +233,16 @@ std::vector<PitchFrame> EstimateYinPitch(
       continue;
     }
 
-    std::fill(fft_a.begin(), fft_a.end(), std::complex<float>{0.0f, 0.0f});
-    std::fill(fft_b.begin(), fft_b.end(), std::complex<float>{0.0f, 0.0f});
-    for (int j = 0; j < w_int; ++j) {
-      fft_a[static_cast<std::size_t>(j)] = {
-          mono_ptr->samples[static_cast<std::size_t>(start + j)], 0.0f};
-    }
-    const int b_len = w_int + tau_max;
-    for (int j = 0; j < b_len; ++j) {
-      fft_b[static_cast<std::size_t>(j)] = {
-          mono_ptr->samples[static_cast<std::size_t>(start + j)], 0.0f};
-    }
+    const float* frame_ptr = mono_ptr->samples.data() + start;
+    std::copy_n(frame_ptr, w_int, buf_a.data());
+    std::copy_n(frame_ptr, b_len, buf_b.data());
 
-    overtone::core::FftInPlace(fft_a, false);
-    overtone::core::FftInPlace(fft_b, false);
-    for (std::size_t k = 0; k < fft_n; ++k) {
-      fft_a[k] = std::conj(fft_a[k]) * fft_b[k];
+    fft_plan.ExecuteReal(buf_a.data(), spec_a.data());
+    fft_plan.ExecuteReal(buf_b.data(), spec_b.data());
+    for (std::size_t k = 0; k < num_bins; ++k) {
+      spec_a[k] = std::conj(spec_a[k]) * spec_b[k];
     }
-    overtone::core::FftInPlace(fft_a, true);
+    fft_plan.ExecuteInverseReal(spec_a.data(), corr_buf.data());
 
     const double e0 = prefix_sq[static_cast<std::size_t>(start + w_int)] -
                       prefix_sq[static_cast<std::size_t>(start)];
@@ -246,7 +254,7 @@ std::vector<PitchFrame> EstimateYinPitch(
           prefix_sq[static_cast<std::size_t>(start + w_int + tau)] -
           prefix_sq[static_cast<std::size_t>(start + tau)];
       const double corr =
-          static_cast<double>(fft_a[static_cast<std::size_t>(tau)].real());
+          static_cast<double>(corr_buf[static_cast<std::size_t>(tau)]);
       const double d = std::max(0.0, e0 + e_tau - 2.0 * corr);
       diff[static_cast<std::size_t>(tau)] = d;
       running_sum += d;

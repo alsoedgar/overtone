@@ -57,6 +57,47 @@ export function spotifyEmbedUrl(link?: string): string | null {
   return match ? 'https://open.spotify.com/embed/' + match[1] + '/' + match[2] : null;
 }
 
+export function isEmbeddableSpotifyInput(raw: string): boolean {
+  const share = spotifyShareUrl(raw);
+  return share !== null && spotifyEmbedUrl(share) !== null;
+}
+
+export function youtubeWatchUrl(raw: string): string | null {
+  const value = raw.trim();
+  if (!value || /\s/.test(value)) return null;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : 'https://' + value;
+  let u: URL;
+  try {
+    u = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  const host = u.hostname.toLowerCase();
+  const isValidId = (id: string | null): id is string => !!id && /^[A-Za-z0-9_-]{11}$/.test(id);
+  const path = u.pathname.endsWith('/') && u.pathname.length > 1
+    ? u.pathname.slice(0, -1)
+    : u.pathname;
+  if (host === 'youtu.be') {
+    const id = path.slice(1);
+    return isValidId(id) ? 'https://www.youtube.com/watch?v=' + id : null;
+  }
+  if (host === 'youtube-nocookie.com' || host === 'www.youtube-nocookie.com') {
+    const m = /^\/(?:embed|v)\/([A-Za-z0-9_-]{11})$/.exec(path);
+    return m ? 'https://www.youtube.com/watch?v=' + m[1] : null;
+  }
+  if (host === 'youtube.com' || host === 'www.youtube.com' ||
+      host === 'm.youtube.com' || host === 'music.youtube.com') {
+    if (path === '/watch') {
+      const id = u.searchParams.get('v');
+      return isValidId(id) ? 'https://www.youtube.com/watch?v=' + id : null;
+    }
+    const m = /^\/(?:shorts|live|embed|v)\/([A-Za-z0-9_-]{11})$/.exec(path);
+    return m ? 'https://www.youtube.com/watch?v=' + m[1] : null;
+  }
+  return null;
+}
+
 export function formatTime(sec: number): string {
   const t = Math.max(0, Math.round((Number(sec) || 0) * 10));
   const m = Math.floor(t / 600);

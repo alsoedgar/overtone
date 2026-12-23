@@ -114,9 +114,63 @@ OVT_TEST(JsonParserAndUrlGuardHardening) {
   OVT_EXPECT_EQ(
       overtone::web_ui::SanitizeDisplayTitle("riff.wav", "Fallback"),
       std::string("riff"));
+  OVT_EXPECT_EQ(
+      overtone::web_ui::SanitizeMetadataField("AC/DC - Back in Black"),
+      std::string("AC/DC - Back in Black"));
+  OVT_EXPECT_EQ(
+      overtone::web_ui::SanitizeMetadataField("  AC/DC\r\n - Back\t in Black  "),
+      std::string("AC/DC - Back in Black"));
   const auto sp = overtone::web_ui::ClassifySongInput(
       "https://open.spotify.com/intl-en-US/track/4uLU6hMCjMI75M1A2tKUQC");
   OVT_EXPECT_TRUE(sp.kind == overtone::web_ui::UrlKind::kSpotifyResource);
+  const auto sp_upper = overtone::web_ui::ClassifySongInput(
+      "SPOTIFY:TRACK:4uLU6hMCjMI75M1A2tKUQC");
+  OVT_EXPECT_TRUE(sp_upper.kind == overtone::web_ui::UrlKind::kSpotifyResource);
+  OVT_EXPECT_EQ(
+      sp_upper.canonical_url,
+      std::string("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"));
+  const auto sp_http = overtone::web_ui::ClassifySongInput(
+      "http://open.spotify.com/Track/4uLU6hMCjMI75M1A2tKUQC?si=abc");
+  OVT_EXPECT_TRUE(sp_http.kind == overtone::web_ui::UrlKind::kSpotifyResource);
+  OVT_EXPECT_EQ(
+      sp_http.canonical_url,
+      std::string("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"));
+  const auto sp_noscheme = overtone::web_ui::ClassifySongInput(
+      "open.spotify.com/embed/album/4uLU6hMCjMI75M1A2tKUQC");
+  OVT_EXPECT_TRUE(sp_noscheme.kind ==
+                  overtone::web_ui::UrlKind::kSpotifyResource);
+  OVT_EXPECT_EQ(
+      sp_noscheme.canonical_url,
+      std::string("https://open.spotify.com/album/4uLU6hMCjMI75M1A2tKUQC"));
+  const auto yt_noscheme1 =
+      overtone::web_ui::ClassifySongInput("youtu.be/dQw4w9WgXcQ");
+  OVT_EXPECT_TRUE(yt_noscheme1.kind ==
+                  overtone::web_ui::UrlKind::kYouTubeVideo);
+  OVT_EXPECT_EQ(yt_noscheme1.canonical_url,
+                std::string("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+  const auto yt_noscheme2 =
+      overtone::web_ui::ClassifySongInput("www.youtube.com/watch?v=dQw4w9WgXcQ");
+  OVT_EXPECT_TRUE(yt_noscheme2.kind ==
+                  overtone::web_ui::UrlKind::kYouTubeVideo);
+  OVT_EXPECT_EQ(yt_noscheme2.canonical_url,
+                std::string("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+  const auto yt_nocookie = overtone::web_ui::ClassifySongInput(
+      "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ");
+  OVT_EXPECT_TRUE(yt_nocookie.kind ==
+                  overtone::web_ui::UrlKind::kYouTubeVideo);
+  OVT_EXPECT_EQ(yt_nocookie.canonical_url,
+                std::string("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+  const auto yt_v = overtone::web_ui::ClassifySongInput(
+      "https://www.youtube.com/v/dQw4w9WgXcQ");
+  OVT_EXPECT_TRUE(yt_v.kind == overtone::web_ui::UrlKind::kYouTubeVideo);
+  OVT_EXPECT_EQ(yt_v.canonical_url,
+                std::string("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+  const auto yt_nocookie_v = overtone::web_ui::ClassifySongInput(
+      "https://youtube-nocookie.com/v/dQw4w9WgXcQ");
+  OVT_EXPECT_TRUE(yt_nocookie_v.kind ==
+                  overtone::web_ui::UrlKind::kYouTubeVideo);
+  OVT_EXPECT_EQ(yt_nocookie_v.canonical_url,
+                std::string("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
 }
 
 OVT_TEST(MultiProviderClassificationAndSsrfGuards) {
@@ -293,7 +347,13 @@ OVT_TEST(WebServerServesStaticDistMimeCacheAndTraversalGuards) {
   OVT_EXPECT_TRUE(
       idx.find("https://i.scdn.co") != std::string::npos);
   OVT_EXPECT_TRUE(
+      idx.find("https://mosaic.scdn.co") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      idx.find("https://img.youtube.com") != std::string::npos);
+  OVT_EXPECT_TRUE(
       idx.find("https://i.ytimg.com") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      idx.find("https://yt3.ggpht.com") != std::string::npos);
   OVT_EXPECT_TRUE(
       idx.find("https://i1.sndcdn.com") != std::string::npos);
   OVT_EXPECT_TRUE(
@@ -397,6 +457,9 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(status.find("\"detected_stems\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"stem_presence\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"pipeline_info\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"album\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"separator\":\"hpss\"") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"transcriber\":\"poly\"") != std::string::npos);
 
   OVT_EXPECT_TRUE(html.find("frame-src https://open.spotify.com/embed/") !=
                   std::string::npos);
@@ -577,6 +640,8 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const std::string srch = SendPost(port, "/api/import-url",
                                     "{\"input\":\"Clair de Lune\"}");
   OVT_EXPECT_TRUE(srch.find("\"kind\":\"search_links\"") != std::string::npos);
+  OVT_EXPECT_TRUE(srch.find("\"supports_live_tab_capture\":true") !=
+                  std::string::npos);
   const std::string spot = SendPost(port, "/api/import-url",
       "{\"input\":"
       "\"https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC\"}");
@@ -594,6 +659,9 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const std::string yt = SendPost(port, "/api/import-url",
       "{\"input\":\"https://youtu.be/dQw4w9WgXcQ\",\"confirm_rights\":true}");
   OVT_EXPECT_TRUE(yt.find("ytdlp_disabled") != std::string::npos);
+  OVT_EXPECT_TRUE(yt.find("\"error\":") != std::string::npos);
+  OVT_EXPECT_TRUE(yt.find("\"supports_live_tab_capture\":true") !=
+                  std::string::npos);
   const std::string sc = SendPost(
       port, "/api/import-url",
       "{\"input\":\"https://soundcloud.com/artist-one/cool-track\","

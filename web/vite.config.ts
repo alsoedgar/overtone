@@ -20,6 +20,20 @@ export default defineConfig(({ mode }) => ({
   },
   server: {
     port: 5173,
+    // Keep image/frame allowlists aligned with kIndexCspHeader in
+    // modules/web_ui/src/http_server.cpp without restricting Vite HMR.
+    headers: {
+      'Content-Security-Policy':
+        "img-src 'self' data: blob: https://i.scdn.co https://mosaic.scdn.co " +
+        "https://image-cdn-ak.spotifycdn.com https://image-cdn-fa.spotifycdn.com " +
+        "https://lineup-images.scdn.co https://seeded-session-images.scdn.co " +
+        "https://i.ytimg.com https://img.youtube.com https://i1.ytimg.com " +
+        "https://i2.ytimg.com https://i3.ytimg.com https://i4.ytimg.com " +
+        "https://i9.ytimg.com https://yt3.ggpht.com https://lh3.googleusercontent.com " +
+        "https://i1.sndcdn.com https://i2.sndcdn.com https://i3.sndcdn.com " +
+        "https://i4.sndcdn.com https://f4.bcbits.com https://i.vimeocdn.com; " +
+        "frame-src https://open.spotify.com/embed/",
+    },
     proxy: {
       '/api': {
         target: studio,

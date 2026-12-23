@@ -62,6 +62,7 @@ struct ByteRange {
 
 struct TrackMeta {
   std::string artist;
+  std::string album;
   std::string thumbnail_url;
   std::string source_url;
   std::string spotify_url;
@@ -181,6 +182,7 @@ class WebServer {
                                  const std::string& sep,
                                  const std::string& tr,
                                  std::string* out_err) const;
+  bool ProbeYtdlpJsRuntimes();
 
   WebServerConfig config_;
   SocketRuntime runtime_;
@@ -197,6 +199,9 @@ class WebServer {
   std::thread gpu_probe_thread_;
   mutable std::mutex gpu_mutex_;
   std::string gpu_device_name_;
+  std::mutex ytdlp_probe_mutex_;
+  std::string ytdlp_probed_path_;
+  bool ytdlp_supports_js_runtimes_ = false;
   std::mutex clients_mutex_;
   std::vector<std::unique_ptr<ClientEntry>> clients_;
 

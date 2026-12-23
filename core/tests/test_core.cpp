@@ -959,6 +959,23 @@ OVT_TEST(run_process_missing_shim_capture_and_timeout) {
     OVT_EXPECT_TRUE(to_res.spawned);
     OVT_EXPECT_TRUE(to_res.timed_out);
     OVT_EXPECT_EQ(to_res.exit_code, -1);
+    ProcessOptions bulk_opts;
+    bulk_opts.timeout_ms = 15000;
+    bulk_opts.capture_stdout = true;
+    bulk_opts.capture_stderr = true;
+    const ProcessResult bulk_res =
+        RunProcess("powershell.exe",
+                   {"-NoProfile", "-NonInteractive", "-Command",
+                    "$b = New-Object byte[] 8388608; "
+                    "[Console]::OpenStandardOutput().Write($b,0,$b.Length); "
+                    "[Console]::Error.Write('done')"},
+                   bulk_opts);
+    OVT_EXPECT_TRUE(bulk_res.spawned);
+    OVT_EXPECT_TRUE(!bulk_res.timed_out);
+    OVT_EXPECT_EQ(bulk_res.exit_code, 0);
+    OVT_EXPECT_EQ(bulk_res.stdout_bytes.size(),
+                  static_cast<std::size_t>(8388608));
+    OVT_EXPECT_TRUE(bulk_res.stderr_text.find("done") != std::string::npos);
   }
 #else
   if (IsExecutableAvailable("sh")) {

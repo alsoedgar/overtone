@@ -240,6 +240,8 @@ OVT_TEST(BasicPitchDecoderParsesSyntheticTensors) {
   OVT_EXPECT_NEAR(notes[1].start_sec, 15.0 / cfg.frame_rate_hz, 1e-6);
   OVT_EXPECT_NEAR(notes[1].end_sec, 30.0 / cfg.frame_rate_hz, 1e-6);
   OVT_EXPECT_TRUE(notes[1].pitch_bends.empty());
+  const OnnxBasicPitchTranscriber unloaded("nonexistent.onnx", cfg);
+  OVT_EXPECT_TRUE(unloaded.ActiveProvider() == "none");
 
   if (!OnnxBasicPitchTranscriber::IsAvailable()) {
     bool threw = false;

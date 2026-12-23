@@ -1,12 +1,13 @@
 import { clamp, midiToHz } from './api';
 import { resolveNoteBends, tickToSec } from './score';
-import type { PitchBendPoint, ScoreData, TabNote } from './types';
+import type { PitchBendPoint, ScoreData, ScoreNoteEvent } from './types';
 
 export type PlaybackSourceMode = 'original' | 'simulated' | 'blend';
 
 export interface SynthPlaybackOptions {
   score: ScoreData;
   instrument: string;
+  instrumentFilter?: string;
   refA4: number;
   startSec: number;
   speed: number;
@@ -16,6 +17,45 @@ export interface SynthPlaybackOptions {
   loopOn: boolean;
   onTick?: (sec: number) => void;
   onEnd?: () => void;
+}
+
+interface ScheduledNoteItem {
+  midi_pitch: number;
+  velocity: number;
+  t0: number;
+  t1: number;
+  bends: PitchBendPoint[];
+  voice: string;
+}
+
+function normalizeSynthInstrument(raw?: string): string {
+  const s = (raw ?? '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'vocals' || s === 'vocal' || s === 'voice' || s === 'singing' || s === 'melody') {
+    return 'vocals';
+  }
+  if (s === 'dropd' || s === 'drop_d' || s === 'drop-d' || s === 'drop d') return 'dropd';
+  if (s.includes('guitar') || s === 'gtr' || s === 'acoustic' || s === 'electric') return 'guitar';
+  if (s.includes('piano') || s === 'keys' || s === 'keyboard' || s === 'synth' || s === 'organ') {
+    return 'piano';
+  }
+  if (s.includes('bass')) return 'bass';
+  if (s.includes('ukulele') || s === 'uke') return 'ukulele';
+  if (s === 'all' || s === 'full') return 'all';
+  return 'other';
+}
+
+function filterScoreNotes(notes: ScoreNoteEvent[], filter: string): ScoreNoteEvent[] {
+  const norm = normalizeSynthInstrument(filter);
+  if (!norm || norm === 'all') return notes;
+  const exact = notes.filter((n) => {
+    const inst = normalizeSynthInstrument(n.instrument);
+    if (norm === 'guitar' || norm === 'dropd') {
+      return inst === 'guitar' || inst === 'dropd';
+    }
+    return inst === norm;
+  });
+  return exact.length > 0 ? exact : notes;
 }
 
 const kLookaheadSec = 0.25;
@@ -81,12 +121,7 @@ export class ScoreSynthEngine {
   private startedAtCtx = 0;
   private startedAtTrack = 0;
   private scheduledUpTo = -1;
-  private sortedNotes: Array<{
-    note: TabNote;
-    t0: number;
-    t1: number;
-    bends: PitchBendPoint[];
-  }> = [];
+  private sortedNotes: ScheduledNoteItem[] = [];
 
   get isPlaying(): boolean {
     return this.active;
@@ -123,22 +158,73 @@ export class ScoreSynthEngine {
 
   start(opts: SynthPlaybackOptions): void {
     this.stop();
-    if (!opts.score.tab_notes.length) {
-      opts.onEnd?.();
-      return;
+    const filterNorm = normalizeSynthInstrument(opts.instrumentFilter);
+    const useScoreNotes =
+      Boolean(opts.instrumentFilter) && Array.isArray(opts.score.notes) && opts.score.notes.length > 0;
+
+    if (!useScoreNotes && !opts.score.tab_notes.length) {
+      if (!opts.score.notes?.length) {
+        opts.onEnd?.();
+        return;
+      }
     }
+
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') void ctx.resume();
     this.setVolume(opts.volume);
     this.opts = opts;
     this.active = true;
-    this.sortedNotes = opts.score.tab_notes
-      .map((note) => {
-        const t0 = tickToSec(opts.score, note.tick);
-        const t1 = Math.max(t0 + 0.1, tickToSec(opts.score, note.tick + note.duration_ticks));
-        return { note, t0, t1, bends: resolveNoteBends(opts.score, note) };
-      })
-      .sort((a, b) => a.t0 - b.t0);
+
+    if ((useScoreNotes || !opts.score.tab_notes.length) && opts.score.notes?.length) {
+      const chosen =
+        filterNorm && filterNorm !== 'all'
+          ? filterScoreNotes(opts.score.notes, filterNorm)
+          : opts.score.notes;
+      this.sortedNotes = chosen
+        .map((n) => {
+          const t0 = Math.max(0, Number(n.start_sec) || 0);
+          const rawEnd = Number(n.end_sec);
+          const t1 = Math.max(t0 + 0.08, Number.isFinite(rawEnd) ? rawEnd : t0 + 0.25);
+          const velRaw = Number(n.velocity);
+          const vel =
+            Number.isFinite(velRaw) && velRaw > 1
+              ? clamp(velRaw / 127, 0.15, 1.0)
+              : clamp(Number.isFinite(velRaw) ? velRaw : 0.75, 0.15, 1.0);
+          const tagInst = normalizeSynthInstrument(n.instrument);
+          const voice =
+            filterNorm && filterNorm !== 'all'
+              ? filterNorm
+              : tagInst && tagInst !== 'other' && tagInst !== 'all'
+                ? tagInst
+                : opts.instrument;
+          return {
+            midi_pitch: n.midi_pitch,
+            velocity: vel,
+            t0,
+            t1,
+            bends: Array.isArray(n.pitch_bends) ? n.pitch_bends : [],
+            voice,
+          };
+        })
+        .sort((a, b) => a.t0 - b.t0);
+    } else {
+      const voice = filterNorm && filterNorm !== 'all' ? filterNorm : opts.instrument;
+      this.sortedNotes = opts.score.tab_notes
+        .map((note) => {
+          const t0 = tickToSec(opts.score, note.tick);
+          const t1 = Math.max(t0 + 0.1, tickToSec(opts.score, note.tick + note.duration_ticks));
+          return {
+            midi_pitch: note.midi_pitch,
+            velocity: note.velocity,
+            t0,
+            t1,
+            bends: resolveNoteBends(opts.score, note),
+            voice,
+          };
+        })
+        .sort((a, b) => a.t0 - b.t0);
+    }
+
     this.startedAtCtx = ctx.currentTime + 0.03;
     this.startedAtTrack = Math.max(0, opts.startSec);
     this.scheduledUpTo = this.startedAtTrack - 0.001;
@@ -177,11 +263,11 @@ export class ScoreSynthEngine {
         const dur = Math.max(0.08, (item.t1 - item.t0) / rate);
         this.scheduleNote(
           this.ctx,
-          item.note.midi_pitch,
-          item.note.velocity,
+          item.midi_pitch,
+          item.velocity,
           when,
           dur,
-          curOpts.instrument,
+          item.voice,
           curOpts.refA4,
           item.bends,
           item.t0,

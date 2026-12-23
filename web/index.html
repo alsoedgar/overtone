@@ -296,6 +296,21 @@
         </section>
       </div>
 
+      <section id="pipelineVizPanel" class="panel pipeline-viz-panel" aria-label="FFT and model pipeline visualizer">
+        <div class="panel-head pipeline-viz-head">
+          <div class="pipeline-viz-title-wrap">
+            <h2>Under the Hood · FFT &amp; Model Pipeline</h2>
+            <span id="pipelineVizMeta" class="meta mono">STFT · Separation · Transcription</span>
+          </div>
+          <button id="btnTogglePipelineViz" type="button" class="btn-ghost" aria-expanded="true" aria-controls="pipelineVizBody">Hide</button>
+        </div>
+        <div id="pipelineVizBody" class="pipeline-viz-body">
+          <div class="pipeline-viz-frame">
+            <canvas id="pipelineVizCanvas" height="300" aria-label="Real-time FFT and model pipeline visualization"></canvas>
+          </div>
+        </div>
+      </section>
+
       <section id="livePanel" class="panel live-panel" aria-label="Live transcription">
         <div class="live-head">
           <div class="live-title-wrap">
@@ -355,6 +370,9 @@
               <button data-rollmode="vocals" type="button">Vocals</button>
             </div>
 
+            <button id="btnRollPlay" type="button" class="btn-primary btn-roll-play" aria-label="Play transcribed roll">Play Roll</button>
+            <button id="btnRollSolo" type="button" aria-pressed="false" title="Solo selected instrument during roll playback">Solo</button>
+
             <label class="inline-label" for="selRollLookahead">
               <span class="sr-only">Look-ahead window</span>
               <select id="selRollLookahead" name="rollLookahead" class="mono" title="Falling tile look-ahead window">
@@ -368,6 +386,8 @@
             <a class="btn-link" href="/api/score.mid" download="overtone_score.mid">Download MIDI</a>
           </div>
         </div>
+
+        <p id="pianoRollNote" class="piano-roll-note hidden" role="status" aria-live="polite"></p>
 
         <div class="piano-roll-frame">
           <canvas id="pianoRollCanvas" height="300" aria-label="Interactive falling-tile piano and fretboard visualizer"></canvas>

@@ -227,6 +227,8 @@ bool ProbeAudioStreamParamsViaFfmpeg(const std::string& ffmpeg_path,
       "-hide_banner",
       "-protocol_whitelist",
       "file,pipe",
+      "-threads",
+      "0",
       "-i",
       SafeCliPathArg(path),
   };
@@ -494,6 +496,8 @@ AudioBuffer FfmpegDecoder::Decode(const std::string& path,
       "error",
       "-protocol_whitelist",
       "file,pipe",
+      "-threads",
+      "0",
       "-i",
       SafeCliPathArg(path),
       "-vn",
@@ -515,6 +519,7 @@ AudioBuffer FfmpegDecoder::Decode(const std::string& path,
   args.push_back("pipe:1");
 
   ProcessOptions proc_opts;
+  proc_opts.timeout_ms = 180000;
   proc_opts.max_stdout_bytes = options.max_bytes;
   proc_opts.capture_stdout = true;
   proc_opts.capture_stderr = true;
@@ -622,6 +627,7 @@ void WriteAudio(const std::string& path, const AudioBuffer& audio,
     clean_samples[i] = std::isfinite(s) ? s : 0.0f;
   }
   ProcessOptions proc_opts;
+  proc_opts.timeout_ms = 180000;
   proc_opts.capture_stdout = false;
   proc_opts.capture_stderr = true;
   if (!clean_samples.empty()) {

@@ -229,9 +229,10 @@ bool BuildWindowsCommandLine(const std::string& executable,
 
 bool CreateChildPipe(SECURITY_ATTRIBUTES* sa, bool parent_reads,
                      UniqueHandle& read_end, UniqueHandle& write_end) {
+  constexpr DWORD kPipeBufferBytes = 1024u * 1024u;
   HANDLE r = nullptr;
   HANDLE w = nullptr;
-  if (!CreatePipe(&r, &w, sa, 0)) {
+  if (!CreatePipe(&r, &w, sa, kPipeBufferBytes)) {
     return false;
   }
   read_end.Reset(r);
@@ -243,45 +244,61 @@ bool CreateChildPipe(SECURITY_ATTRIBUTES* sa, bool parent_reads,
 
 bool DrainWindowsPipe(HANDLE pipe, bool is_stdout, std::size_t max_bytes,
                       ProcessResult& result, bool& open) {
-  DWORD avail = 0;
-  if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr)) {
-    open = false;
-    return false;
-  }
-  if (avail == 0) return false;
+  constexpr std::size_t kMaxDrainBytesPerCall = 4u * 1024u * 1024u;
+  static thread_local std::vector<std::uint8_t> buf(kPipeChunkBytes);
+  if (buf.size() < kPipeChunkBytes) buf.resize(kPipeChunkBytes);
 
-  std::array<std::uint8_t, kPipeChunkBytes> buf{};
-  const DWORD to_read =
-      static_cast<DWORD>(std::min<std::size_t>(avail, buf.size()));
-  DWORD bytes_read = 0;
-  if (!ReadFile(pipe, buf.data(), to_read, &bytes_read, nullptr) ||
-      bytes_read == 0) {
-    open = false;
-    return false;
-  }
+  bool any_read = false;
+  std::size_t drained = 0;
+  while (open && !result.stdout_limit_exceeded &&
+         drained < kMaxDrainBytesPerCall) {
+    DWORD avail = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr)) {
+      open = false;
+      break;
+    }
+    if (avail == 0) break;
 
-  const std::size_t count = static_cast<std::size_t>(bytes_read);
-  if (is_stdout) {
-    if (max_bytes > 0 &&
-        (count > max_bytes ||
-         result.stdout_bytes.size() > max_bytes - count)) {
-      result.stdout_limit_exceeded = true;
-      return true;
+    const DWORD to_read =
+        static_cast<DWORD>(std::min<std::size_t>(avail, buf.size()));
+    DWORD bytes_read = 0;
+    if (!ReadFile(pipe, buf.data(), to_read, &bytes_read, nullptr) ||
+        bytes_read == 0) {
+      open = false;
+      break;
     }
-    result.stdout_bytes.insert(result.stdout_bytes.end(), buf.data(),
-                               buf.data() + count);
-  } else {
-    if (max_bytes == 0) {
-      result.stderr_text.append(reinterpret_cast<const char*>(buf.data()),
-                                count);
-    } else if (result.stderr_text.size() < max_bytes) {
-      const std::size_t keep =
-          std::min(count, max_bytes - result.stderr_text.size());
-      result.stderr_text.append(reinterpret_cast<const char*>(buf.data()),
-                                keep);
+
+    any_read = true;
+    const std::size_t count = static_cast<std::size_t>(bytes_read);
+    drained += count;
+    if (is_stdout) {
+      if (max_bytes > 0 &&
+          (count > max_bytes ||
+           result.stdout_bytes.size() > max_bytes - count)) {
+        result.stdout_limit_exceeded = true;
+        break;
+      }
+      const std::size_t needed = result.stdout_bytes.size() + count;
+      if (needed > result.stdout_bytes.capacity()) {
+        std::size_t grow = std::max(needed, result.stdout_bytes.capacity() * 2);
+        if (max_bytes > 0) grow = std::min(grow, max_bytes);
+        result.stdout_bytes.reserve(grow);
+      }
+      result.stdout_bytes.insert(result.stdout_bytes.end(), buf.data(),
+                                 buf.data() + count);
+    } else {
+      if (max_bytes == 0) {
+        result.stderr_text.append(reinterpret_cast<const char*>(buf.data()),
+                                  count);
+      } else if (result.stderr_text.size() < max_bytes) {
+        const std::size_t keep =
+            std::min(count, max_bytes - result.stderr_text.size());
+        result.stderr_text.append(reinterpret_cast<const char*>(buf.data()),
+                                  keep);
+      }
     }
   }
-  return true;
+  return any_read;
 }
 
 #else

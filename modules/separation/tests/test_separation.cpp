@@ -591,6 +591,8 @@ OVT_TEST(sliding_window_median_matches_reference_compute_median) {
 }
 
 OVT_TEST(onnx_demucs_availability_matches_build_flag) {
+  const OnnxDemucsSeparator unloaded("unused.onnx", DemucsConfig{});
+  OVT_EXPECT_TRUE(unloaded.ActiveProvider() == "none");
 #ifdef OVT_USE_ONNXRUNTIME
   OVT_EXPECT_TRUE(OnnxDemucsSeparator::IsAvailable());
 #else

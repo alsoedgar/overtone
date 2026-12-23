@@ -19,6 +19,9 @@ target_link_libraries(ovt_web_ui
 
 if(WIN32)
     target_link_libraries(ovt_web_ui PUBLIC ws2_32)
+elseif(UNIX AND NOT APPLE)
+    find_package(Threads REQUIRED)
+    target_link_libraries(ovt_web_ui PUBLIC Threads::Threads)
 endif()
 
 if(OVERTONE_BUILD_TESTS)

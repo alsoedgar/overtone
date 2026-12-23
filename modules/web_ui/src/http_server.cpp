@@ -10,6 +10,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #endif
 
@@ -18,6 +19,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +30,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1913,7 +1916,30 @@ std::string WebServer::BuildStatusJson(
       << ",\"stems\":[\"mix\",\"vocals\",\"bass\",\"drums\",\"other\"";
   if (!analyzer.stems().guitar.empty()) out << ",\"guitar\"";
   if (!analyzer.stems().piano.empty()) out << ",\"piano\"";
-  out << "]}";
+  const int sample_rate =
+      analyzer.mix().sample_rate > 0 ? analyzer.mix().sample_rate : 16000;
+  const auto detected_stems = analyzer.detected_stems();
+  out << "],\"detected_stems\":[";
+  for (std::size_t i = 0; i < detected_stems.size(); ++i) {
+    if (i > 0) out << ',';
+    out << '"' << overtone::analysis::EscapeJsonString(detected_stems[i])
+        << '"';
+  }
+  out << "],\"stem_presence\":{";
+  bool first_pres = true;
+  for (const auto& [name, detected] : analyzer.stem_presence()) {
+    if (!first_pres) out << ',';
+    first_pres = false;
+    out << '"' << overtone::analysis::EscapeJsonString(name)
+        << "\":" << (detected ? "true" : "false");
+  }
+  out << "},\"pipeline_info\":{\"fft_size\":" << cfg.fft_size
+      << ",\"sample_rate\":" << sample_rate << ",\"separator_name\":\""
+      << overtone::analysis::EscapeJsonString(analyzer.separator_name())
+      << "\",\"transcriber_name\":\""
+      << overtone::analysis::EscapeJsonString(analyzer.transcriber_name())
+      << "\",\"note_count\":" << analyzer.target_notes().size()
+      << ",\"active_stems_count\":" << detected_stems.size() << "}}";
   return out.str();
 }
 

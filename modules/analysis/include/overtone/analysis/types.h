@@ -17,6 +17,7 @@ struct StemMetrics {
   float peak = 0.0f;
   float db_fs = -96.0f;
   float energy_ratio = 0.0f;
+  bool detected = true;
   std::vector<float> spectrum_db;
 };
 

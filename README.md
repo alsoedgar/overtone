@@ -34,6 +34,8 @@ ctest --test-dir build --output-on-failure
 .\build\cli\overtone.exe demo out\demo
 ```
 
+On Windows, use a DirectML-enabled ONNX Runtime with matching headers and library, and configure with `-DOVERTONE_USE_ONNXRUNTIME=ON`. Set `-DOVERTONE_DIRECTML_DLL=<path-to-DirectML.dll>` to copy that DLL next to `overtone.exe` after build. This option does not download or enable a GPU runtime by itself; test binaries still need the DLL directory on `PATH`. A listed provider is not proof of session use, and unsupported sessions may fall back to CPU.
+
 To build with the optional TypeScript + VexFlow 5 UI served by `overtone serve`:
 
 ```powershell

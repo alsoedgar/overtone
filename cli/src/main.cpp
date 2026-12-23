@@ -616,6 +616,9 @@ int CmdSeparate(int argc, char** argv) {
   SaveStems(stems, argv[3]);
   std::cout << "Separated stems with " << sep->Name() << " into " << argv[3]
             << "\n";
+  if (auto* onnx = dynamic_cast<OnnxDemucsSeparator*>(sep.get())) {
+    std::cout << "ONNX session provider: " << onnx->ActiveProvider() << "\n";
+  }
   return 0;
 }
 
@@ -1149,8 +1152,8 @@ int CmdServe(int argc, char** argv) {
       has_audio_arg ? ReadAudio(audio_path, dopts) : BuildDemoMix();
   std::cout << "Analyzing \"" << cfg.track_title << "\" via "
             << cfg.separator_backend << " + " << cfg.transcriber_backend
-            << " (provider=" << startup_provider
-            << ", gpu=" << (startup_gpu ? "yes" : "no") << ")...\n";
+            << " (provider_candidate=" << startup_provider
+            << ", gpu_provider_listed=" << (startup_gpu ? "yes" : "no") << ")...\n";
   auto analyzer = std::make_shared<LiveAnalyzer>(mix, cfg);
 
   overtone::web_ui::WebServerConfig wcfg;
@@ -1215,8 +1218,8 @@ int CmdServe(int argc, char** argv) {
   }
   std::cout << "Backends: separator=" << cfg.separator_backend
             << " | transcriber=" << cfg.transcriber_backend
-            << " | provider=" << startup_provider
-            << " | gpu=" << (startup_gpu ? "yes" : "no") << "\n";
+            << " | provider_listed=" << startup_provider
+            << " | gpu_provider_listed=" << (startup_gpu ? "yes" : "no") << "\n";
   std::cout << "Tools: yt-dlp=" << (ytdlp_ok ? ytdlp_path : "not found")
             << " | ffmpeg=" << (ffmpeg_ok ? ffmpeg_path : "not found")
             << " | onnx_sep="
@@ -1232,10 +1235,10 @@ int CmdServe(int argc, char** argv) {
                     : (OnnxBasicPitchTranscriber::IsAvailable() ? "no model"
                                                                 : "disabled"));
   if (OnnxDemucsSeparator::IsAvailable()) {
-    std::cout << " | onnx_provider="
+    std::cout << " | onnx_provider_listed="
               << OnnxDemucsSeparator::DetectExecutionProvider();
   } else if (OnnxBasicPitchTranscriber::IsAvailable()) {
-    std::cout << " | onnx_provider="
+    std::cout << " | onnx_provider_listed="
               << OnnxBasicPitchTranscriber::DetectExecutionProvider();
   }
   std::cout << "\n";

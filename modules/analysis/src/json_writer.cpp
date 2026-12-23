@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -213,6 +214,7 @@ std::string SnapshotToJson(const AnalysisSnapshot& s) {
     AppendNumber(out, st.db_fs, 2);
     out << ",\"energy_ratio\":";
     AppendNumber(out, st.energy_ratio, 4);
+    out << ",\"detected\":" << (st.detected ? "true" : "false");
     out << ",\"spectrum_db\":";
     AppendFloatArray(out, st.spectrum_db, 1);
     out << '}';
@@ -395,7 +397,36 @@ std::string FullScoreToJson(const LiveAnalyzer& analyzer) {
     AppendNumber(out, phrases[i].end_sec, 4);
     out << '}';
   }
-  out << "]}";
+  out << "],\"stem_presence\":{";
+  bool first_pres = true;
+  for (const auto& [name, detected] : analyzer.stem_presence()) {
+    if (!first_pres) out << ',';
+    first_pres = false;
+    AppendQuoted(out, name);
+    out << ':' << (detected ? "true" : "false");
+  }
+  out << '}';
+  const auto detected_stems = analyzer.detected_stems();
+  out << ",\"detected_stems\":[";
+  for (std::size_t i = 0; i < detected_stems.size(); ++i) {
+    if (i > 0) out << ',';
+    AppendQuoted(out, detected_stems[i]);
+  }
+  out << ']';
+  const int sample_rate =
+      analyzer.mix().sample_rate > 0 ? analyzer.mix().sample_rate : 16000;
+  const std::string provider = analyzer.active_onnx_provider().empty()
+                                   ? std::string("none")
+                                   : analyzer.active_onnx_provider();
+  out << ",\"pipeline_info\":{\"fft_size\":" << analyzer.config().fft_size
+      << ",\"hop_size\":512,\"sample_rate\":" << sample_rate
+      << ",\"separator\":";
+  AppendQuoted(out, analyzer.separator_name());
+  out << ",\"transcriber\":";
+  AppendQuoted(out, analyzer.transcriber_name());
+  out << ",\"provider\":";
+  AppendQuoted(out, provider);
+  out << ",\"note_count\":" << notes.size() << "}}";
   return out.str();
 }
 

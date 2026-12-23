@@ -1,28 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 344" aria-hidden="true" fill="none" stroke="#402e33" stroke-width="4" stroke-linejoin="round" stroke-linecap="round">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 344" aria-hidden="true" fill="none" stroke="var(--cat-line, #35272b)" stroke-width="4" stroke-linejoin="round" stroke-linecap="round">
   <defs>
     <g id="reel">
       <circle r="15" fill="#ffefd0"/>
       <path d="M0-12v5m0 14v5M-11-6l5 3m12 6 5 3M-11 6l5-3m12-6 5-3" stroke-width="5"/>
-    </g>
-    <g id="twinkle" fill="#ffe98e" stroke-width="2.8">
-      <path d="M0-14Q1-1 11 0 1 1 0 14-1 1-11 0-1-1 0-14Z"/>
     </g>
     <pattern id="grille" width="8" height="8" patternUnits="userSpaceOnUse">
       <circle cx="4" cy="4" r="1.7" fill="#533e42" stroke="none"/>
     </pattern>
   </defs>
   <ellipse cx="253" cy="308" rx="218" ry="15" fill="#623b42" opacity=".17" stroke="none"/>
-  <g class="float-notes">
+  <g class="float-notes" stroke="var(--cat-notes, #35272b)">
     <path d="M104 114V78l34-10v35M104 87l34-10" stroke-width="5"/>
-    <g fill="#402e33">
+    <g fill="var(--cat-notes, #35272b)">
       <ellipse cx="95" cy="114" rx="9" ry="6" transform="rotate(-18 95 114)"/>
       <ellipse cx="129" cy="104" rx="9" ry="6" transform="rotate(-18 129 104)"/>
       <path d="M386 77v-36q5 10 16 14l-1 7-15-6"/>
       <ellipse cx="378" cy="77" rx="8" ry="6"/>
     </g>
-    <use href="#twinkle" x="159" y="34"/>
-    <use href="#twinkle" x="423" y="102"/>
-    <use href="#twinkle" x="62" y="150"/>
   </g>
   <!-- Potted plant and curling tail behind the tape deck. -->
   <path d="M64 242Q46 176 16 179 10 219 64 242ZM71 241Q71 178 102 165 122 207 71 241Z" fill="#83ae81"/>
@@ -47,7 +41,7 @@
     </g>
     <path class="eyes" d="M204 124q9 12 18 0m54 0q9 12 18 0" stroke-width="5"/>
     <path class="happy-eyes" d="M204 126q9-15 18 0m54 0q9-15 18 0" stroke-width="5"/>
-    <path d="M244 132h10l-5 4Z" fill="#402e33"/>
+    <path d="M244 132h10l-5 4Z" fill="var(--cat-line, #35272b)"/>
     <path d="M249 135q-3 13-13 6m13-6q3 13 13 6" stroke-width="3"/>
     <g fill="#609d89">
       <rect x="137" y="103" width="39" height="63" rx="17" transform="rotate(-9 157 134)"/>

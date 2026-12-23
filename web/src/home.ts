@@ -3,39 +3,41 @@ import catMarkup from './studioCat.svg?raw';
 const tools = [
   {
     view: 'analysis', description: 'Spectrum & stems',
-    art: `<rect x="6" y="9" width="52" height="43" rx="7" fill="#fff3d9"/>
-      <rect x="12" y="15" width="40" height="24" rx="4" fill="#504049"/>
+    art: `<rect x="6" y="9" width="52" height="43" rx="7" fill="var(--surface)"/>
+      <rect x="12" y="15" width="40" height="24" rx="4" fill="#3a2f3a"/>
       <path d="M17 27h6l4-8 6 16 5-11 3 3h6" stroke="#aff0c8" fill="none"/>
       <path d="M15 45h8m19 0h.1m6 0h.1M16 53v3m32-3v3"/>`,
   },
   {
     view: 'keys', description: 'Piano & fretboard',
     art: `<g transform="rotate(-9 32 32)">
-      <rect x="5" y="11" width="54" height="43" rx="6" fill="#fff8e6"/>
+      <rect x="5" y="11" width="54" height="43" rx="6" fill="var(--surface)"/>
       <path d="M6 23h52M16 23v30m11-30v30m11-30v30m11-30v30"/>
-      <path d="M13 24h6v15h-6zm11 0h6v15h-6zm22 0h6v15h-6z" fill="#44333a"/>
+      <path d="M13 24h6v15h-6zm11 0h6v15h-6zm22 0h6v15h-6z" fill="var(--ink)"/>
       <path d="M12 17h8m25 0h.1m6 0h.1"/></g>`,
   },
   {
     view: 'score', description: 'Sheet music & tabs',
     art: `<g transform="rotate(9 32 32)">
-      <rect x="12" y="6" width="40" height="52" rx="5" fill="#fff6dd"/>
+      <rect x="12" y="6" width="40" height="52" rx="5" fill="var(--surface)"/>
       <path d="M20 17h23m-23 7h23m-23 7h23m-23 7h23m-23 7h23" stroke-width="1.6" opacity=".5"/>
       <path d="M28 40V24l14-4v17m-14-9 14-4"/>
-      <g fill="#44333a"><ellipse cx="24" cy="41" rx="4" ry="3"/><ellipse cx="38" cy="37" rx="4" ry="3"/></g></g>`,
+      <g fill="var(--ink)"><ellipse cx="24" cy="41" rx="4" ry="3"/><ellipse cx="38" cy="37" rx="4" ry="3"/></g></g>`,
   },
   {
     view: 'captions', description: 'Lyrics & timing',
-    art: `<path d="M16 12h32q9 0 9 9v17q0 9-9 9H33L19 56l1-9h-4q-9 0-9-9V21q0-9 9-9Z" fill="#fff5db"/>
+    art: `<path d="M16 12h32q9 0 9 9v17q0 9-9 9H33L19 56l1-9h-4q-9 0-9-9V21q0-9 9-9Z" fill="var(--surface)"/>
       <path d="M28 25a7 7 0 1 0 0 10m17-10a7 7 0 1 0 0 10" fill="none" stroke-width="4"/>`,
   },
   {
     view: 'pipeline', description: 'Signal flow',
     art: `<path d="M32 8v47M12 13v38m40-38v38"/>
-      <g fill="#fff4d5"><rect x="5" y="22" width="14" height="12" rx="4"/>
+      <g fill="var(--surface)"><rect x="5" y="22" width="14" height="12" rx="4"/>
       <rect x="25" y="36" width="14" height="12" rx="4"/><rect x="45" y="15" width="14" height="12" rx="4"/></g>`,
   },
 ];
+
+const TOOL_ARROW_SVG = `<svg class="tool-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>`;
 
 function setNightMode(night: boolean): void {
   document.documentElement.classList.toggle('night', night);
@@ -44,9 +46,7 @@ function setNightMode(night: boolean): void {
 }
 
 export function greet(): void {
-  const hour = new Date().getHours();
-  const part = hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening';
-  document.getElementById('greeting')!.textContent = 'Good ' + part + '!';
+  document.getElementById('greeting')!.textContent = 'Ready when you are';
 }
 
 export function setupHome(): void {
@@ -82,7 +82,7 @@ export function setupHome(): void {
     item.type = 'button';
     item.dataset.view = view;
     const name = document.getElementById('view-' + view)!.textContent!.trim();
-    item.innerHTML = `<svg aria-hidden="true" viewBox="0 0 64 64" fill="none" stroke="#423036"
+    item.innerHTML = `${TOOL_ARROW_SVG}<svg class="tool-art" aria-hidden="true" viewBox="0 0 64 64" fill="none" stroke="var(--ink)"
       stroke-width="3" stroke-linecap="round" stroke-linejoin="round">${art}</svg>
       <strong></strong><small></small>`;
     item.querySelector('strong')!.textContent = name;

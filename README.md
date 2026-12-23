@@ -2,6 +2,18 @@
 
 A modular, zero-dependency **C++20** audio analysis, recognition, separation, transcription, and live sheet-music/tablature engine built from first principles—including cached FFT/real-FFT and octave-decimated CQT transforms, pure C++20 backpropagation/Adam training, trained compact neural checkpoints, optional terminal and local loopback browser visualizers, and optional ONNX Runtime hooks for larger pretrained models.
 
+## Quick Start (Zero Manual Tool Installs)
+
+Right after cloning or downloading, launch Overtone with a single command — no admin rights or manual `PATH` edits required:
+
+- **Windows:** double-click `start-overtone.bat` (or run `.\start-overtone.bat` in a terminal)
+- **macOS / Linux:** run `./start-overtone.sh`
+
+On first run, the launcher finds the newest `overtone` binary (or builds it if CMake is available), builds `web/dist` if `npm` is installed, downloads portable `yt-dlp` and `ffmpeg` into the gitignored local `tools/` directory if missing from `tools/`, `.venv/`, `PATH`, or package managers, and opens the Studio UI.
+
+- Pass `-Offline` (Windows) / `--offline` (macOS/Linux) or `-SkipTools` / `--skip-tools` to skip downloads — offline mode still works for WAV files, browser-decoded audio uploads, and Tab Audio capture.
+- Pass `-WithCaptions` / `--with-captions` to also set up `.venv` with `faster-whisper==1.2.1` and cache `tiny.en`.
+
 ## Module Overview
 
 | Module | Library Target | What Is Built |

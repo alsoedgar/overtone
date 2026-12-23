@@ -5,6 +5,7 @@
 #include "overtone/core/dsp.h"
 #include "overtone/core/process.h"
 #include "overtone/core/synth.h"
+#include "overtone/core/tool_discovery.h"
 #include "overtone/core/types.h"
 #include "overtone/core/wav.h"
 #include "overtone/notation/ascii_tab.h"
@@ -232,172 +233,99 @@ bool IsRegularFileNoThrow(const fs::path& p) {
   return fs::is_regular_file(p, ec) && !ec;
 }
 
-#ifdef _WIN32
-std::string ToLowerAscii(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (unsigned char c : s) {
-    out.push_back(static_cast<char>(std::tolower(c)));
+bool IsDirNoThrow(const fs::path& p) {
+  std::error_code ec;
+  return fs::is_directory(p, ec) && !ec;
+}
+
+fs::path ResolveExeDir(int argc, char** argv) {
+  if (argc <= 0 || argv == nullptr || argv[0] == nullptr ||
+      argv[0][0] == '\0') {
+    return {};
   }
-  return out;
+  std::error_code ec;
+  const fs::path exe_path = fs::weakly_canonical(fs::path(argv[0]), ec);
+  return ec ? fs::path(argv[0]).parent_path() : exe_path.parent_path();
 }
 
-bool StartsWithInsensitive(std::string_view s, std::string_view prefix) {
-  if (s.size() < prefix.size()) return false;
-  return ToLowerAscii(s.substr(0, prefix.size())) == ToLowerAscii(prefix);
+std::vector<fs::path> BuildAssetRoots(const fs::path& exe_dir,
+                                      const std::string& studio_root) {
+  std::vector<fs::path> roots;
+  if (!exe_dir.empty()) {
+    fs::path cur = exe_dir;
+    for (int depth = 0; depth < 4 && !cur.empty(); ++depth) {
+      roots.push_back(cur);
+      const fs::path parent = cur.parent_path();
+      if (parent == cur) break;
+      cur = parent;
+    }
+  }
+  std::error_code ec;
+  const fs::path cwd = fs::current_path(ec);
+  if (!ec && !cwd.empty()) roots.push_back(cwd);
+  if (!studio_root.empty()) roots.push_back(fs::path(studio_root));
+#ifdef OVT_STUDIO_ROOT
+  roots.push_back(fs::path(OVT_STUDIO_ROOT));
+#endif
+  return roots;
 }
 
-bool EndsWithInsensitive(std::string_view s, std::string_view suffix) {
-  if (s.size() < suffix.size()) return false;
-  return ToLowerAscii(s.substr(s.size() - suffix.size())) ==
-         ToLowerAscii(suffix);
-}
-
-fs::path GetEnvPath(const char* name) {
-#ifdef _MSC_VER
-  char* buf = nullptr;
-  std::size_t len = 0;
-  if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return {};
-  fs::path result = (buf[0] != '\0') ? fs::path(buf) : fs::path{};
-  std::free(buf);
-  return result;
+std::string ResolveStudioRoot(const fs::path& exe_dir) {
+  const auto has_marker = [](const fs::path& dir) {
+    return IsRegularFileNoThrow(dir / "web" / "dist" / "index.html") ||
+           IsRegularFileNoThrow(dir / "ml" / "caption_audio.py") ||
+           IsDirNoThrow(dir / "models") || IsDirNoThrow(dir / ".venv");
+  };
+  if (!exe_dir.empty()) {
+    fs::path cur = exe_dir;
+    for (int depth = 0; depth < 4 && !cur.empty(); ++depth) {
+      if (has_marker(cur)) return PathToUtf8String(cur);
+      const fs::path parent = cur.parent_path();
+      if (parent == cur) break;
+      cur = parent;
+    }
+  }
+  std::error_code ec;
+  const fs::path cwd = fs::current_path(ec);
+  if (!ec && !cwd.empty() && has_marker(cwd)) {
+    return PathToUtf8String(cwd);
+  }
+#ifdef OVT_STUDIO_ROOT
+  return std::string(OVT_STUDIO_ROOT);
 #else
-  const char* val = std::getenv(name);
-  return (val != nullptr && val[0] != '\0') ? fs::path(val) : fs::path{};
+  return ec ? std::string{} : PathToUtf8String(cwd);
 #endif
 }
 
-std::vector<fs::path> ListMatchingSubdirs(const fs::path& parent,
-                                          std::string_view dir_prefix) {
-  std::vector<fs::path> matches;
-  if (parent.empty()) return matches;
-  std::error_code ec;
-  const fs::directory_iterator end;
-  fs::directory_iterator it(
-      parent, fs::directory_options::skip_permission_denied, ec);
-  for (; !ec && it != end; it.increment(ec)) {
-    std::error_code d_ec;
-    if (!it->is_directory(d_ec) || d_ec) continue;
-    const std::string name = PathToUtf8String(it->path().filename());
-    if (dir_prefix.empty() || StartsWithInsensitive(name, dir_prefix)) {
-      matches.push_back(it->path());
+std::string ResolveAssetPath(const fs::path& exe_dir,
+                             const std::string& studio_root,
+                             const fs::path& rel_path) {
+  for (const auto& root : BuildAssetRoots(exe_dir, studio_root)) {
+    const fs::path cand = root / rel_path;
+    if (IsRegularFileNoThrow(cand) || IsDirNoThrow(cand)) {
+      std::error_code ec;
+      const fs::path canon = fs::weakly_canonical(cand, ec);
+      return ec ? PathToUtf8String(cand) : PathToUtf8String(canon);
     }
-  }
-  std::sort(matches.begin(), matches.end(), std::greater<fs::path>());
-  return matches;
-}
-
-fs::path FindFileInSubdirGlob(const fs::path& parent,
-                              std::string_view dir_prefix,
-                              const fs::path& rel_file) {
-  for (const auto& dir : ListMatchingSubdirs(parent, dir_prefix)) {
-    const fs::path cand = dir / rel_file;
-    if (IsRegularFileNoThrow(cand)) return cand;
   }
   return {};
 }
 
-fs::path FindMatchingFileInDir(const fs::path& dir,
-                               std::string_view file_prefix,
-                               std::string_view file_suffix) {
-  if (dir.empty()) return {};
-  std::vector<fs::path> matches;
-  std::error_code ec;
-  const fs::directory_iterator end;
-  fs::directory_iterator it(
-      dir, fs::directory_options::skip_permission_denied, ec);
-  for (; !ec && it != end; it.increment(ec)) {
-    std::error_code f_ec;
-    if (!it->is_regular_file(f_ec) || f_ec) continue;
-    const std::string name = PathToUtf8String(it->path().filename());
-    if (StartsWithInsensitive(name, file_prefix) &&
-        EndsWithInsensitive(name, file_suffix)) {
-      matches.push_back(it->path());
-    }
-  }
-  if (matches.empty()) return {};
-  std::sort(matches.begin(), matches.end(), std::greater<fs::path>());
-  return matches.front();
-}
-#endif
-
-std::string DiscoverToolExecutable(const std::string& tool_name,
-                                   const std::string& explicit_flag_value) {
-  if (!explicit_flag_value.empty()) return explicit_flag_value;
-  if (overtone::core::IsExecutableAvailable(tool_name)) return tool_name;
-#ifdef _WIN32
-  const fs::path appdata = GetEnvPath("APPDATA");
-  const fs::path localappdata = GetEnvPath("LOCALAPPDATA");
-  const fs::path userprofile = GetEnvPath("USERPROFILE");
-  const fs::path programdata = GetEnvPath("ProgramData");
-
-  if (tool_name == "yt-dlp") {
-    if (!appdata.empty()) {
-      const fs::path hit = FindFileInSubdirGlob(
-          appdata / "Python", "Python", fs::path("Scripts") / "yt-dlp.exe");
-      if (!hit.empty()) return PathToUtf8String(hit);
-    }
-    if (!localappdata.empty()) {
-      const fs::path py_hit = FindFileInSubdirGlob(
-          localappdata / "Programs" / "Python", "Python",
-          fs::path("Scripts") / "yt-dlp.exe");
-      if (!py_hit.empty()) return PathToUtf8String(py_hit);
-      const fs::path wg_hit = FindFileInSubdirGlob(
-          localappdata / "Microsoft" / "WinGet" / "Packages", "yt-dlp.yt-dlp",
-          "yt-dlp.exe");
-      if (!wg_hit.empty()) return PathToUtf8String(wg_hit);
-    }
-    if (!userprofile.empty()) {
-      const fs::path hit = userprofile / ".local" / "bin" / "yt-dlp.exe";
-      if (IsRegularFileNoThrow(hit)) return PathToUtf8String(hit);
-    }
-  } else if (tool_name == "ffmpeg") {
-    if (!localappdata.empty()) {
-      const fs::path wg_root =
-          localappdata / "Microsoft" / "WinGet" / "Packages";
-      for (const auto& pkg : ListMatchingSubdirs(wg_root, "Gyan.FFmpeg")) {
-        const fs::path hit =
-            FindFileInSubdirGlob(pkg, "", fs::path("bin") / "ffmpeg.exe");
-        if (!hit.empty()) return PathToUtf8String(hit);
-      }
-    }
-    const fs::path fixed_ffmpeg("C:/ffmpeg/bin/ffmpeg.exe");
-    if (IsRegularFileNoThrow(fixed_ffmpeg)) {
-      return PathToUtf8String(fixed_ffmpeg);
-    }
-    if (!programdata.empty()) {
-      const fs::path choco = programdata / "chocolatey" / "bin" / "ffmpeg.exe";
-      if (IsRegularFileNoThrow(choco)) return PathToUtf8String(choco);
-    }
-    const fs::path fixed_choco("C:/ProgramData/chocolatey/bin/ffmpeg.exe");
-    if (IsRegularFileNoThrow(fixed_choco)) {
-      return PathToUtf8String(fixed_choco);
-    }
-    if (!appdata.empty()) {
-      for (const auto& py_dir :
-           ListMatchingSubdirs(appdata / "Python", "Python")) {
-        const fs::path hit = FindMatchingFileInDir(
-            py_dir / "site-packages" / "imageio_ffmpeg" / "binaries", "ffmpeg-",
-            ".exe");
-        if (!hit.empty()) return PathToUtf8String(hit);
-      }
-    }
-    if (!localappdata.empty()) {
-      for (const auto& py_dir : ListMatchingSubdirs(
-               localappdata / "Programs" / "Python", "Python")) {
-        const fs::path hit = FindMatchingFileInDir(
-            py_dir / "Lib" / "site-packages" / "imageio_ffmpeg" / "binaries",
-            "ffmpeg-", ".exe");
-        if (!hit.empty()) return PathToUtf8String(hit);
-      }
-    }
-  }
-#endif
-  return tool_name;
+overtone::core::DecodeOptions MakeDecodeOptions(
+    int argc, char** argv, const std::string& studio_root) {
+  overtone::core::DecodeOptions opts;
+  const auto ffmpeg = overtone::core::DiscoverTool(
+      "ffmpeg", GetFlagValue(argc, argv, "--ffmpeg-path"), studio_root);
+  const auto ffprobe = overtone::core::DiscoverTool("ffprobe", {}, studio_root);
+  opts.ffmpeg_path = ffmpeg.executable;
+  opts.ffprobe_path = ffprobe.executable;
+  return opts;
 }
 
 std::string DiscoverOnnxModelPath(bool is_separator,
-                                  const std::string& explicit_path) {
+                                  const std::string& explicit_path,
+                                  const fs::path& exe_dir = {},
+                                  const std::string& studio_root = {}) {
   if (!explicit_path.empty()) return explicit_path;
   const std::vector<const char*> candidates =
       is_separator
@@ -405,11 +333,7 @@ std::string DiscoverOnnxModelPath(bool is_separator,
                 "models/onnx/htdemucs_6s_fp16weights.onnx",
                 "models/onnx/htdemucs_fp16weights.onnx"}
           : std::vector<const char*>{"models/onnx/basic_pitch_nmp.onnx"};
-  std::error_code ec;
-  const fs::path cwd = fs::current_path(ec);
-  const std::vector<fs::path> roots =
-      ec ? std::vector<fs::path>{fs::path(".")}
-         : std::vector<fs::path>{cwd, cwd.parent_path()};
+  const auto roots = BuildAssetRoots(exe_dir, studio_root);
   for (const auto& root : roots) {
     if (root.empty()) continue;
     for (const char* rel : candidates) {
@@ -422,10 +346,13 @@ std::string DiscoverOnnxModelPath(bool is_separator,
 
 std::string ResolveModelPath(const std::string& backend,
                              const std::string& explicit_path,
-                             const char* default_path, bool is_separator) {
+                             const char* default_path, bool is_separator,
+                             const fs::path& exe_dir = {},
+                             const std::string& studio_root = {}) {
   if (!explicit_path.empty()) return explicit_path;
   if (backend == "onnx") {
-    return DiscoverOnnxModelPath(is_separator, explicit_path);
+    return DiscoverOnnxModelPath(is_separator, explicit_path, exe_dir,
+                                 studio_root);
   }
   if (backend != "unet" && backend != "cnn") return {};
   const std::string filename =
@@ -433,11 +360,12 @@ std::string ResolveModelPath(const std::string& backend,
   const std::string rel = (backend == "unet")
                               ? "modules/unet_separator/models/" + filename
                               : "modules/cnn_transcriber/models/" + filename;
-  std::error_code ec;
-  const fs::path cwd_cand = fs::current_path(ec) / rel;
-  if (!ec && fs::exists(cwd_cand, ec)) return cwd_cand.string();
-  const fs::path local_cand = fs::path("models") / filename;
-  if (fs::exists(local_cand, ec)) return local_cand.string();
+  for (const auto& root : BuildAssetRoots(exe_dir, studio_root)) {
+    const fs::path rel_cand = root / rel;
+    if (IsRegularFileNoThrow(rel_cand)) return PathToUtf8String(rel_cand);
+    const fs::path local_cand = root / "models" / filename;
+    if (IsRegularFileNoThrow(local_cand)) return PathToUtf8String(local_cand);
+  }
   return std::string(default_path);
 }
 
@@ -548,8 +476,9 @@ void PrintUsage() {
          "[--instrument guitar|dropd|bass|ukulele|vocals|piano|full] [--fps N] "
          "[--window-sec F]\n"
       << "  overtone demo <out_dir>\n"
-      << "\nNote: WAV is supported natively; MP3/FLAC/OGG/M4A use ffmpeg if "
-         "available on PATH.\n";
+      << "\nNote: WAV is supported natively; MP3/FLAC/OGG/M4A/WebM use ffmpeg "
+         "(auto-discovered from tools/, .venv/, PATH, and package "
+         "managers).\n";
 }
 
 #if defined(_WIN32) && defined(OVT_BUILD_WEB)
@@ -558,7 +487,7 @@ void TryOpenBrowser(const std::string& url) {
 }
 #endif
 
-int CmdIndex(int argc, char** argv) {
+int CmdIndex(int argc, char** argv, const std::string& studio_root) {
   if (argc < 5) {
     PrintUsage();
     return 1;
@@ -571,7 +500,8 @@ int CmdIndex(int argc, char** argv) {
   if (fs::exists(db_path)) {
     db.Load(db_path);
   }
-  const AudioBuffer audio = ReadAudio(audio_path);
+  const AudioBuffer audio =
+      ReadAudio(audio_path, MakeDecodeOptions(argc, argv, studio_root));
   const std::uint32_t track_id = db.AddTrack(title, audio);
   db.Save(db_path);
 
@@ -581,14 +511,15 @@ int CmdIndex(int argc, char** argv) {
   return 0;
 }
 
-int CmdRecognize(int argc, char** argv) {
+int CmdRecognize(int argc, char** argv, const std::string& studio_root) {
   if (argc < 4) {
     PrintUsage();
     return 1;
   }
   FingerprintDatabase db;
   db.Load(argv[2]);
-  const AudioBuffer query = ReadAudio(argv[3]);
+  const AudioBuffer query =
+      ReadAudio(argv[3], MakeDecodeOptions(argc, argv, studio_root));
   const auto matches = db.Match(query, 5);
   if (matches.empty()) {
     std::cout << "No matching tracks found.\n";
@@ -605,14 +536,15 @@ int CmdRecognize(int argc, char** argv) {
   return 0;
 }
 
-int CmdSeparate(int argc, char** argv) {
+int CmdSeparate(int argc, char** argv, const std::string& studio_root) {
   if (argc < 4) {
     PrintUsage();
     return 1;
   }
   const std::string backend = GetFlagValue(argc, argv, "--backend", "hpss");
   const std::string model = GetFlagValue(argc, argv, "--model");
-  const AudioBuffer mix = ReadAudio(argv[2]);
+  const AudioBuffer mix =
+      ReadAudio(argv[2], MakeDecodeOptions(argc, argv, studio_root));
   const auto sep = MakeSeparator(backend, model);
   const StemSet stems = sep->Separate(mix);
   SaveStems(stems, argv[3]);
@@ -624,14 +556,15 @@ int CmdSeparate(int argc, char** argv) {
   return 0;
 }
 
-int CmdTranscribe(int argc, char** argv) {
+int CmdTranscribe(int argc, char** argv, const std::string& studio_root) {
   if (argc < 4) {
     PrintUsage();
     return 1;
   }
   const std::string backend = GetFlagValue(argc, argv, "--backend", "poly");
   const std::string model = GetFlagValue(argc, argv, "--model");
-  const AudioBuffer audio = ReadAudio(argv[2]);
+  const AudioBuffer audio =
+      ReadAudio(argv[2], MakeDecodeOptions(argc, argv, studio_root));
   const auto transcriber = MakeTranscriber(backend, model);
   const auto grid = TrackBeats(audio);
   const auto notes = transcriber->Transcribe(audio, "other");
@@ -644,7 +577,7 @@ int CmdTranscribe(int argc, char** argv) {
   return 0;
 }
 
-int CmdScore(int argc, char** argv) {
+int CmdScore(int argc, char** argv, const std::string& studio_root) {
   if (argc < 4) {
     PrintUsage();
     return 1;
@@ -655,7 +588,8 @@ int CmdScore(int argc, char** argv) {
   const std::string model = GetFlagValue(argc, argv, "--model");
   const bool include_chords = HasFlag(argc, argv, "--chords");
   const Tuning tuning = ResolveTuning(instrument);
-  const AudioBuffer audio = ReadAudio(argv[2]);
+  const AudioBuffer audio =
+      ReadAudio(argv[2], MakeDecodeOptions(argc, argv, studio_root));
   const auto transcriber = MakeTranscriber(backend, model);
 
   const auto grid = TrackBeats(audio);
@@ -692,7 +626,7 @@ int CmdScore(int argc, char** argv) {
   return 0;
 }
 
-int CmdPipeline(int argc, char** argv) {
+int CmdPipeline(int argc, char** argv, const std::string& studio_root) {
   if (argc < 4) {
     PrintUsage();
     return 1;
@@ -708,7 +642,8 @@ int CmdPipeline(int argc, char** argv) {
   const std::string tr_model = GetFlagValue(argc, argv, "--transcribe-model");
   const bool include_chords = HasFlag(argc, argv, "--chords");
 
-  const AudioBuffer mix = ReadAudio(argv[2]);
+  const AudioBuffer mix =
+      ReadAudio(argv[2], MakeDecodeOptions(argc, argv, studio_root));
   const auto separator = MakeSeparator(sep_backend, sep_model);
   const StemSet stems = separator->Separate(mix);
   SaveStems(stems, out_dir / "stems");
@@ -829,7 +764,8 @@ int CmdPipeline(int argc, char** argv) {
   return 0;
 }
 
-int CmdLive(int argc, char** argv) {
+int CmdLive(int argc, char** argv, const fs::path& exe_dir,
+            const std::string& studio_root) {
   const std::string input_mode = GetFlagValue(argc, argv, "--input");
   if (!input_mode.empty() && input_mode != "file" && input_mode != "mic" &&
       input_mode != "loopback") {
@@ -872,11 +808,11 @@ int CmdLive(int argc, char** argv) {
   cfg.separator_backend = GetFlagValue(argc, argv, "--sep", "hpss");
   cfg.separator_model_path = ResolveModelPath(
       cfg.separator_backend, GetFlagValue(argc, argv, "--sep-model"),
-      OVT_DEFAULT_UNET_MODEL, true);
+      OVT_DEFAULT_UNET_MODEL, true, exe_dir, studio_root);
   cfg.transcriber_backend = GetFlagValue(argc, argv, "--transcribe", "poly");
   cfg.transcriber_model_path = ResolveModelPath(
       cfg.transcriber_backend, GetFlagValue(argc, argv, "--transcribe-model"),
-      OVT_DEFAULT_CNN_MODEL, false);
+      OVT_DEFAULT_CNN_MODEL, false, exe_dir, studio_root);
   cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
   cfg.window_sec = window_sec;
 
@@ -1006,7 +942,8 @@ int CmdLive(int argc, char** argv) {
 #endif
   }
 
-  const AudioBuffer mix = ReadAudio(audio_path);
+  const AudioBuffer mix =
+      ReadAudio(audio_path, MakeDecodeOptions(argc, argv, studio_root));
   LiveAnalyzer analyzer(mix, cfg);
 
   std::ofstream json_file;
@@ -1109,10 +1046,13 @@ AudioBuffer BuildDemoMix(AudioBuffer* out_vocals = nullptr,
   return mix;
 }
 
-int CmdServe(int argc, char** argv) {
+int CmdServe(int argc, char** argv, const fs::path& exe_dir,
+             const std::string& studio_root) {
 #ifndef OVT_BUILD_WEB
   (void)argc;
   (void)argv;
+  (void)exe_dir;
+  (void)studio_root;
   throw std::runtime_error(
       "Web UI is disabled in this build. Reconfigure with "
       "-DOVERTONE_BUILD_WEB=ON.");
@@ -1125,21 +1065,14 @@ int CmdServe(int argc, char** argv) {
   const bool no_open = HasFlag(argc, argv, "--no-open");
   const bool no_ytdlp = HasFlag(argc, argv, "--no-ytdlp");
   const bool allow_ytdlp = !no_ytdlp;
-  const std::string ytdlp_path = DiscoverToolExecutable(
-      "yt-dlp", GetFlagValue(argc, argv, "--ytdlp-path"));
-  const std::string ffmpeg_path = DiscoverToolExecutable(
-      "ffmpeg", GetFlagValue(argc, argv, "--ffmpeg-path"));
-  std::string curl_path = DiscoverToolExecutable("curl", {});
-#ifdef _WIN32
-  if (curl_path == "curl" &&
-      !overtone::core::IsExecutableAvailable(curl_path)) {
-    std::error_code ec;
-    const fs::path sys_curl = "C:/Windows/System32/curl.exe";
-    if (fs::exists(sys_curl, ec) && !ec) {
-      curl_path = PathToUtf8String(sys_curl);
-    }
-  }
-#endif
+  const auto ytdlp_tool = overtone::core::DiscoverTool(
+      "yt-dlp", GetFlagValue(argc, argv, "--ytdlp-path"), studio_root);
+  const auto ffmpeg_tool = overtone::core::DiscoverTool(
+      "ffmpeg", GetFlagValue(argc, argv, "--ffmpeg-path"), studio_root);
+  const auto ffprobe_tool =
+      overtone::core::DiscoverTool("ffprobe", {}, studio_root);
+  const auto curl_tool = overtone::core::DiscoverTool("curl", {}, studio_root);
+  const std::string js_runtime = overtone::core::DiscoverJsRuntime(studio_root);
   const int fps =
       ParseStrictInt(GetFlagValue(argc, argv, "--fps", "15"), "--fps", 2, 30);
   const double window_sec = ParseStrictDouble(
@@ -1154,8 +1087,10 @@ int CmdServe(int argc, char** argv) {
   LiveAnalyzerConfig cfg;
   cfg.track_title = has_audio_arg ? fs::path(audio_path).stem().string()
                                   : "Demo C Major";
-  const std::string auto_sep_model = DiscoverOnnxModelPath(true, {});
-  const std::string auto_tr_model = DiscoverOnnxModelPath(false, {});
+  const std::string auto_sep_model =
+      DiscoverOnnxModelPath(true, {}, exe_dir, studio_root);
+  const std::string auto_tr_model =
+      DiscoverOnnxModelPath(false, {}, exe_dir, studio_root);
   const std::string default_sep =
       (OnnxDemucsSeparator::IsAvailable() && !auto_sep_model.empty()) ? "onnx"
                                                                       : "hpss";
@@ -1166,14 +1101,16 @@ int CmdServe(int argc, char** argv) {
   cfg.separator_backend = HasFlag(argc, argv, "--sep")
                               ? GetFlagValue(argc, argv, "--sep", "hpss")
                               : default_sep;
-  cfg.separator_model_path = ResolveModelPath(
-      cfg.separator_backend, explicit_sep_model, OVT_DEFAULT_UNET_MODEL, true);
+  cfg.separator_model_path =
+      ResolveModelPath(cfg.separator_backend, explicit_sep_model,
+                       OVT_DEFAULT_UNET_MODEL, true, exe_dir, studio_root);
   cfg.transcriber_backend =
       HasFlag(argc, argv, "--transcribe")
           ? GetFlagValue(argc, argv, "--transcribe", "poly")
           : default_tr;
-  cfg.transcriber_model_path = ResolveModelPath(
-      cfg.transcriber_backend, explicit_tr_model, OVT_DEFAULT_CNN_MODEL, false);
+  cfg.transcriber_model_path =
+      ResolveModelPath(cfg.transcriber_backend, explicit_tr_model,
+                       OVT_DEFAULT_CNN_MODEL, false, exe_dir, studio_root);
   cfg.instrument = GetFlagValue(argc, argv, "--instrument", "guitar");
   cfg.window_sec = window_sec;
 
@@ -1195,7 +1132,8 @@ int CmdServe(int argc, char** argv) {
   }
 
   overtone::core::DecodeOptions dopts;
-  dopts.ffmpeg_path = ffmpeg_path;
+  dopts.ffmpeg_path = ffmpeg_tool.executable;
+  dopts.ffprobe_path = ffprobe_tool.executable;
   const AudioBuffer mix =
       has_audio_arg ? ReadAudio(audio_path, dopts) : BuildDemoMix();
   std::cout << "Analyzing \"" << cfg.track_title << "\" via "
@@ -1211,52 +1149,41 @@ int CmdServe(int argc, char** argv) {
   wcfg.stream_fps = fps;
   wcfg.allow_ytdlp = allow_ytdlp;
   wcfg.allow_direct_url = true;
-  wcfg.ytdlp_path = ytdlp_path;
-  wcfg.ffmpeg_path = ffmpeg_path;
-  wcfg.curl_path = curl_path;
-  const fs::path root(OVT_STUDIO_ROOT);
-#ifdef _WIN32
-  const fs::path python = root / ".venv" / "Scripts" / "python.exe";
-#else
-  const fs::path python = root / ".venv" / "bin" / "python";
-#endif
-  wcfg.caption_python =
-      GetFlagValue(argc, argv, "--caption-python", python.string());
-  wcfg.caption_script = (root / "ml" / "caption_audio.py").string();
+  wcfg.ytdlp_path = ytdlp_tool.executable;
+  wcfg.ffmpeg_path = ffmpeg_tool.executable;
+  wcfg.curl_path = curl_tool.executable;
+  // Wired to WebServerConfig after merge with fix/spotify-embed-csp.
+  const std::string caption_python = overtone::core::DiscoverCaptionPython(
+      GetFlagValue(argc, argv, "--caption-python"), studio_root);
+  wcfg.caption_python = caption_python;
+  wcfg.caption_script =
+      ResolveAssetPath(exe_dir, studio_root, fs::path("ml") /
+                                                 "caption_audio.py");
+  if (wcfg.caption_script.empty() && !studio_root.empty()) {
+    wcfg.caption_script =
+        PathToUtf8String(fs::path(studio_root) / "ml" / "caption_audio.py");
+  }
   wcfg.caption_model = GetFlagValue(argc, argv, "--caption-model", "tiny.en");
-  wcfg.default_unet_model = OVT_DEFAULT_UNET_MODEL;
-  wcfg.default_cnn_model = OVT_DEFAULT_CNN_MODEL;
+  wcfg.default_unet_model = ResolveModelPath(
+      "unet", {}, OVT_DEFAULT_UNET_MODEL, true, exe_dir, studio_root);
+  wcfg.default_cnn_model = ResolveModelPath(
+      "cnn", {}, OVT_DEFAULT_CNN_MODEL, false, exe_dir, studio_root);
   wcfg.default_onnx_sep_model = DiscoverOnnxModelPath(
       true,
-      cfg.separator_backend == "onnx" ? explicit_sep_model : std::string{});
+      cfg.separator_backend == "onnx" ? explicit_sep_model : std::string{},
+      exe_dir, studio_root);
   wcfg.default_onnx_transcribe_model = DiscoverOnnxModelPath(
       false,
-      cfg.transcriber_backend == "onnx" ? explicit_tr_model : std::string{});
-  {
-    std::vector<fs::path> candidates;
-    std::error_code dist_ec;
-    const fs::path cwd = fs::current_path(dist_ec);
-    if (!dist_ec) {
-      candidates.push_back(cwd / "web" / "dist");
-    }
-    if (argc > 0 && argv[0] != nullptr && argv[0][0] != '\0') {
-      std::error_code exe_ec;
-      const fs::path exe_path = fs::weakly_canonical(fs::path(argv[0]), exe_ec);
-      const fs::path exe_dir =
-          exe_ec ? fs::path(argv[0]).parent_path() : exe_path.parent_path();
-      if (!exe_dir.empty()) {
-        candidates.push_back(exe_dir / ".." / ".." / "web" / "dist");
-        candidates.push_back(exe_dir / ".." / "web" / "dist");
-      }
-    }
-    candidates.push_back(root / "web" / "dist");
-    for (const auto& cand : candidates) {
-      std::error_code ec;
-      if (fs::exists(cand / "index.html", ec) && !ec) {
-        const fs::path canon = fs::weakly_canonical(cand, ec);
-        wcfg.web_dist_dir = ec ? cand.string() : canon.string();
-        break;
-      }
+      cfg.transcriber_backend == "onnx" ? explicit_tr_model : std::string{},
+      exe_dir, studio_root);
+  for (const auto& root : BuildAssetRoots(exe_dir, studio_root)) {
+    const fs::path cand = root / "web" / "dist";
+    std::error_code ec;
+    if (fs::exists(cand / "index.html", ec) && !ec) {
+      const fs::path canon = fs::weakly_canonical(cand, ec);
+      wcfg.web_dist_dir =
+          ec ? PathToUtf8String(cand) : PathToUtf8String(canon);
+      break;
     }
   }
   if (wcfg.web_dist_dir.empty()) {
@@ -1269,8 +1196,22 @@ int CmdServe(int argc, char** argv) {
     throw std::runtime_error("Failed to start web UI server: " + err);
   }
 
-  const bool ytdlp_ok = overtone::core::IsExecutableAvailable(ytdlp_path);
-  const bool ffmpeg_ok = overtone::core::IsExecutableAvailable(ffmpeg_path);
+  std::string ytdlp_desc = "not found";
+  if (ytdlp_tool.found) {
+    ytdlp_desc = ytdlp_tool.executable;
+    for (const auto& arg : ytdlp_tool.prefix_args) {
+      ytdlp_desc += " " + arg;
+    }
+    if (ytdlp_tool.auto_detected) ytdlp_desc += " (auto)";
+  }
+  std::string ffmpeg_desc = "not found";
+  if (ffmpeg_tool.found) {
+    ffmpeg_desc = ffmpeg_tool.executable;
+    if (ffmpeg_tool.auto_detected) ffmpeg_desc += " (auto)";
+  }
+  const bool captions_ok =
+      !caption_python.empty() &&
+      overtone::core::IsExecutableAvailable(caption_python);
   std::cout << "Overtone Studio UI running at " << server.url()
             << " (press Enter to stop)\n";
   if (allow_ytdlp) {
@@ -1285,8 +1226,9 @@ int CmdServe(int argc, char** argv) {
             << " | provider_listed=" << startup_provider
             << " | gpu_provider_listed=" << (startup_gpu ? "yes" : "no")
             << "\n";
-  std::cout << "Tools: yt-dlp=" << (ytdlp_ok ? ytdlp_path : "not found")
-            << " | ffmpeg=" << (ffmpeg_ok ? ffmpeg_path : "not found")
+  std::cout << "Tools: yt-dlp=" << ytdlp_desc << " | ffmpeg=" << ffmpeg_desc
+            << " | js=" << (js_runtime.empty() ? "not found" : js_runtime)
+            << " | captions=" << (captions_ok ? caption_python : "not set")
             << " | onnx_sep="
             << ((OnnxDemucsSeparator::IsAvailable() &&
                  !wcfg.default_onnx_sep_model.empty())
@@ -1307,6 +1249,11 @@ int CmdServe(int argc, char** argv) {
               << OnnxBasicPitchTranscriber::DetectExecutionProvider();
   }
   std::cout << "\n";
+  if (!ytdlp_tool.found || !ffmpeg_tool.found) {
+    std::cout << "Hint: Run start-overtone.bat (Windows) or "
+                 "./start-overtone.sh (macOS/Linux) to install missing "
+                 "portable tools into tools/.\n";
+  }
   if (!analyzer->fallback_note().empty()) {
     std::cout << "Note: melody/chord source fell back to "
               << analyzer->fallback_note() << ".\n";
@@ -1443,15 +1390,17 @@ int main(int argc, char** argv) {
     std::cout << "Overtone " << kOvertoneVersion << "\n";
     return 0;
   }
+  const fs::path exe_dir = ResolveExeDir(argc, argv);
+  const std::string studio_root = ResolveStudioRoot(exe_dir);
   try {
-    if (cmd == "index") return CmdIndex(argc, argv);
-    if (cmd == "recognize") return CmdRecognize(argc, argv);
-    if (cmd == "separate") return CmdSeparate(argc, argv);
-    if (cmd == "transcribe") return CmdTranscribe(argc, argv);
-    if (cmd == "score") return CmdScore(argc, argv);
-    if (cmd == "pipeline") return CmdPipeline(argc, argv);
-    if (cmd == "live") return CmdLive(argc, argv);
-    if (cmd == "serve") return CmdServe(argc, argv);
+    if (cmd == "index") return CmdIndex(argc, argv, studio_root);
+    if (cmd == "recognize") return CmdRecognize(argc, argv, studio_root);
+    if (cmd == "separate") return CmdSeparate(argc, argv, studio_root);
+    if (cmd == "transcribe") return CmdTranscribe(argc, argv, studio_root);
+    if (cmd == "score") return CmdScore(argc, argv, studio_root);
+    if (cmd == "pipeline") return CmdPipeline(argc, argv, studio_root);
+    if (cmd == "live") return CmdLive(argc, argv, exe_dir, studio_root);
+    if (cmd == "serve") return CmdServe(argc, argv, exe_dir, studio_root);
     if (cmd == "demo") return CmdDemo(argc, argv);
     PrintUsage();
     return 1;

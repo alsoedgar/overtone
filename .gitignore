@@ -30,6 +30,9 @@ __pycache__/
 *.pyc
 .venv/
 
+# Downloaded portable CLI tools (yt-dlp, ffmpeg)
+tools/
+
 # Web UI build artifacts
 web/node_modules/
 web/dist/

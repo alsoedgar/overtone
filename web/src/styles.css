@@ -332,13 +332,56 @@ body {
 }
 .track-heading button[data-drawer]:hover { color: var(--accent); background: none; }
 .track-heading .icon { color: var(--text-muted); }
-#trackTitle, #nowPlayingCard {
+#trackTitle {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+#nowPlayingCard {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+}
+#nowPlayingCard > span:first-child:not(.provider-chip) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
 .track-byline { font-size: 13px; color: var(--text-muted); gap: 8px; flex-wrap: wrap; }
-.track-byline a, #openReference { color: var(--accent); padding: 0; height: auto; }
+.track-byline a:not(.provider-chip), #openReference { color: var(--accent); padding: 0; height: auto; }
+.engine-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.engine-badge::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+  flex: 0 0 auto;
+}
+.engine-badge.is-gpu {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--hairline-strong));
+}
+.engine-badge.is-gpu::before {
+  background: var(--ok);
+}
 #statusFoot::before { content: '·'; margin-right: 8px; }
 .readouts { margin: 0; gap: 0; }
 .readout-cell {
@@ -1344,6 +1387,29 @@ button.is-recording .rec-dot {
   gap: 8px;
 }
 
+.roll-arrange-select {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.roll-arrange-select:hover,
+.roll-arrange-select:focus-visible {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.roll-arrange-select.is-active {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+  color: var(--accent);
+}
+
 .piano-roll-frame {
   position: relative;
   width: 100%;
@@ -1374,6 +1440,17 @@ button.is-recording .rec-dot {
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.35;
+}
+
+.piano-roll-note.is-arrange {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--hairline));
+  background: var(--accent-tint);
+  color: var(--accent);
+  font-weight: 500;
 }
 
 /* Under the Hood FFT & Model Pipeline visualizer */

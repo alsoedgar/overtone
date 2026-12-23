@@ -90,6 +90,7 @@ export interface PipelineInfo {
   separator?: string;
   transcriber?: string;
   provider?: string;
+  gpu_device_name?: string;
   note_count?: number;
   active_stems_count?: number;
 }
@@ -199,9 +200,13 @@ export interface ServerStatus {
   auto_detected_ytdlp?: boolean;
   auto_detected_ffmpeg?: boolean;
   onnx_available?: boolean;
+  onnx_compiled?: boolean;
   onnx_sep_available?: boolean;
+  onnx_sep_model_found?: boolean;
   onnx_transcribe_available?: boolean;
+  onnx_transcribe_model_found?: boolean;
   onnx_provider?: string;
+  onnx_providers?: string[];
   onnx_gpu_available?: boolean;
   gpu_device_name?: string;
   supported_providers?: string[];
@@ -272,9 +277,13 @@ export interface ImportUrlResponse {
   auto_detected_ytdlp?: boolean;
   auto_detected_ffmpeg?: boolean;
   onnx_available?: boolean;
+  onnx_compiled?: boolean;
   onnx_sep_available?: boolean;
+  onnx_sep_model_found?: boolean;
   onnx_transcribe_available?: boolean;
+  onnx_transcribe_model_found?: boolean;
   onnx_provider?: string;
+  onnx_providers?: string[];
   onnx_gpu_available?: boolean;
   gpu_device_name?: string;
   supported_providers?: string[];

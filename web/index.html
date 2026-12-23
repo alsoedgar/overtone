@@ -279,6 +279,7 @@
           <div class="readout-cell readout-chord"><dt>Chord</dt><dd id="chordName">--</dd></div>
           <div class="readout-cell"><dt>Tuning</dt><dd><span id="refA4">440.0</span> <small>Hz</small></dd></div>
         </dl>
+        <span id="engineBadge" class="engine-badge mono" title="Active separation engine and compute backend. Run .\scripts\setup-onnx.ps1 for 6-stem piano &amp; GPU">HPSS · CPU</span>
         <button class="home-only" type="button" data-view="analysis">
           <span>Open track</span>
           <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -375,25 +376,29 @@
             <div class="piano-roll-title-wrap">
               <h2>Keys &amp; fretboard</h2>
               <div class="piano-roll-legend" aria-label="Instrument color legend">
-                <span class="legend-item"><i class="swatch legend-vocals" aria-hidden="true"></i>Vocals</span>
-                <span class="legend-item"><i class="swatch legend-guitar" aria-hidden="true"></i>Guitar</span>
-                <span class="legend-item"><i class="swatch legend-piano" aria-hidden="true"></i>Piano</span>
-                <span class="legend-item"><i class="swatch legend-bass" aria-hidden="true"></i>Bass</span>
-                <span class="legend-item"><i class="swatch legend-ukulele" aria-hidden="true"></i>Ukulele</span>
-                <span class="legend-item"><i class="swatch legend-other" aria-hidden="true"></i>Other</span>
+                <span class="legend-item" data-legend="vocals"><i class="swatch legend-vocals" aria-hidden="true"></i>Vocals</span>
+                <span class="legend-item" data-legend="guitar"><i class="swatch legend-guitar" aria-hidden="true"></i>Guitar</span>
+                <span class="legend-item" data-legend="piano"><i class="swatch legend-piano" aria-hidden="true"></i>Piano</span>
+                <span class="legend-item" data-legend="bass"><i class="swatch legend-bass" aria-hidden="true"></i>Bass</span>
+                <span class="legend-item" data-legend="ukulele"><i class="swatch legend-ukulele" aria-hidden="true"></i>Ukulele</span>
+                <span class="legend-item" data-legend="other"><i class="swatch legend-other" aria-hidden="true"></i>Other</span>
               </div>
             </div>
 
             <div class="piano-roll-controls">
               <div class="segmented" id="rollModeSwitcher" role="group" aria-label="Visualizer instrument mode">
                 <button data-rollmode="all" class="is-active" type="button">All</button>
-                <button data-rollmode="piano" type="button">Piano</button>
-                <button data-rollmode="guitar" type="button">Guitar</button>
-                <button data-rollmode="dropd" type="button">Drop D</button>
-                <button data-rollmode="bass" type="button">Bass</button>
-                <button data-rollmode="ukulele" type="button">Ukulele</button>
-                <button data-rollmode="vocals" type="button">Vocals</button>
+                <button data-rollmode="piano" type="button" hidden>Piano</button>
+                <button data-rollmode="guitar" type="button" hidden>Guitar</button>
+                <button data-rollmode="dropd" type="button" hidden>Drop D</button>
+                <button data-rollmode="bass" type="button" hidden>Bass</button>
+                <button data-rollmode="ukulele" type="button" hidden>Ukulele</button>
+                <button data-rollmode="vocals" type="button" hidden>Vocals</button>
               </div>
+
+              <select id="selRollArrange" class="roll-arrange-select" aria-label="Arrange for another instrument" title="Arrange detected notes for another instrument or tuning">
+                <option value="">Arrange for…</option>
+              </select>
 
               <button id="btnRollPlay" type="button" class="btn-primary btn-roll-play" aria-label="Play transcribed roll">Play Roll</button>
               <button id="btnRollSolo" type="button" aria-pressed="false" title="Solo selected instrument during roll playback">Solo</button>
@@ -462,10 +467,10 @@
             </div>
             <div class="score-actions">
               <div class="segmented" id="viewSwitcher" role="group" aria-label="Notation view">
-                <button data-view="both" class="is-active" type="button">Both</button>
-                <button data-view="sheet" type="button">Sheet</button>
-                <button data-view="tab" type="button">Tab</button>
-                <button data-view="hidden" type="button">Hide</button>
+                <button data-score-view="both" class="is-active" aria-pressed="true" type="button">Both</button>
+                <button data-score-view="sheet" aria-pressed="false" type="button">Sheet</button>
+                <button data-score-view="tab" aria-pressed="false" type="button">Tab</button>
+                <button data-score-view="hidden" aria-pressed="false" type="button">Hide</button>
               </div>
               <a class="btn-link" href="/api/score.musicxml" download="overtone_score.musicxml">MusicXML</a>
               <a class="btn-link" href="/api/score.mid" download="overtone_score.mid">MIDI</a>
@@ -597,6 +602,7 @@
                 <option value="zh-CN">Chinese (CN)</option>
               </select>
               <button type="button" id="captionTrack" class="btn-primary">Transcribe track</button>
+              <button type="button" id="btnCaptionYoutube" hidden title="Fetch captions or auto-subtitles from YouTube">YouTube captions</button>
               <button id="btnLiveCaptions" type="button" aria-pressed="false">Caption mic</button>
             </div>
           </div>

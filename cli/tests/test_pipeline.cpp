@@ -204,4 +204,49 @@ OVT_TEST(live_analyzer_and_terminal_viz_integration) {
   OVT_EXPECT_TRUE(frame.find("FREQS") != std::string::npos);
 }
 
+OVT_TEST(live_analyzer_reports_cpu_provider_for_builtin_backends) {
+  const AudioBuffer audio = SynthNotes({{0.0, 0.9, 60, 0.4f, 3},
+                                        {0.0, 0.9, 64, 0.4f, 3},
+                                        {0.0, 0.9, 67, 0.4f, 3}},
+                                       16000, 1.0);
+
+  overtone::analysis::LiveAnalyzerConfig hpss_cfg;
+  hpss_cfg.separator_backend = "hpss";
+  hpss_cfg.transcriber_backend = "poly";
+  const overtone::analysis::LiveAnalyzer hpss_analyzer(audio, hpss_cfg);
+  OVT_EXPECT_EQ(hpss_analyzer.separator_provider(), std::string("CPU"));
+  OVT_EXPECT_EQ(hpss_analyzer.transcriber_provider(), std::string("CPU"));
+  OVT_EXPECT_EQ(hpss_analyzer.active_onnx_provider(), std::string("none"));
+  OVT_EXPECT_EQ(hpss_analyzer.separator_fallback_from(), std::string("none"));
+  OVT_EXPECT_EQ(hpss_analyzer.transcriber_fallback_from(), std::string("none"));
+
+  const std::string full_json =
+      overtone::analysis::FullScoreToJson(hpss_analyzer);
+  OVT_EXPECT_TRUE(full_json.find("\"separator_provider\":\"CPU\"") !=
+                  std::string::npos);
+  OVT_EXPECT_TRUE(full_json.find("\"transcriber_provider\":\"CPU\"") !=
+                  std::string::npos);
+  OVT_EXPECT_TRUE(full_json.find("\"provider\":\"none\"") != std::string::npos);
+  OVT_EXPECT_TRUE(full_json.find("\"separator_fallback_from\":\"none\"") !=
+                  std::string::npos);
+  OVT_EXPECT_TRUE(full_json.find("\"transcriber_fallback_from\":\"none\"") !=
+                  std::string::npos);
+
+  overtone::analysis::LiveAnalyzerConfig unet_cfg;
+  unet_cfg.separator_backend = "unet";
+  unet_cfg.separator_model_path = OVT_DEFAULT_UNET_MODEL;
+  unet_cfg.transcriber_backend = "cnn";
+  unet_cfg.transcriber_model_path = OVT_DEFAULT_CNN_MODEL;
+  const overtone::analysis::LiveAnalyzer unet_analyzer(audio, unet_cfg);
+  OVT_EXPECT_EQ(unet_analyzer.separator_provider(), std::string("CPU"));
+  OVT_EXPECT_EQ(unet_analyzer.transcriber_provider(), std::string("CPU"));
+  OVT_EXPECT_EQ(unet_analyzer.active_onnx_provider(), std::string("none"));
+
+  const overtone::analysis::LiveAnalyzer empty_analyzer(AudioBuffer{},
+                                                        hpss_cfg);
+  OVT_EXPECT_EQ(empty_analyzer.separator_provider(), std::string("none"));
+  OVT_EXPECT_EQ(empty_analyzer.transcriber_provider(), std::string("none"));
+  OVT_EXPECT_EQ(empty_analyzer.active_onnx_provider(), std::string("none"));
+}
+
 OVT_MAIN()

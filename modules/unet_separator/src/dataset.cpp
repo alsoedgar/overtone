@@ -44,7 +44,7 @@ void ScaleBuffer(AudioBuffer& buf, float scale) {
 
 AudioBuffer SynthVibratoMelody(std::mt19937& rng, int sample_rate,
                                double duration_sec, int root_pc,
-                               const int* scale, float gain) {
+                               const int* scale, float gain, bool augment) {
   const std::size_t total_frames = static_cast<std::size_t>(
       std::ceil(duration_sec * static_cast<double>(sample_rate)));
   AudioBuffer out = MakeSilent(sample_rate, total_frames);
@@ -53,16 +53,32 @@ AudioBuffer SynthVibratoMelody(std::mt19937& rng, int sample_rate,
   std::uniform_int_distribution<int> oct_dist(0, 1);
   std::uniform_real_distribution<double> dur_dist(0.24, 0.48);
   std::uniform_real_distribution<double> gap_dist(0.0, 0.14);
-  std::uniform_real_distribution<double> vib_hz_dist(5.0, 6.8);
-  std::uniform_real_distribution<double> vib_cents_dist(22.0, 48.0);
+  std::uniform_real_distribution<double> vib_hz_dist(augment ? 4.2 : 5.0,
+                                                     augment ? 7.8 : 6.8);
+  std::uniform_real_distribution<double> vib_cents_dist(augment ? 10.0 : 22.0,
+                                                        augment ? 65.0 : 48.0);
   std::uniform_real_distribution<float> amp_dist(0.7f, 1.0f);
-  std::uniform_real_distribution<double> tilt_dist(0.65, 1.05);
+  std::uniform_real_distribution<double> tilt_dist(augment ? 0.55 : 0.65,
+                                                   augment ? 1.25 : 1.05);
 
   double t_cur = std::uniform_real_distribution<double>(0.0, 0.08)(rng);
   const double nyquist = 0.46 * static_cast<double>(sample_rate);
   const double vib_rate = vib_hz_dist(rng);
   const double vib_cents = vib_cents_dist(rng);
   const double tilt = tilt_dist(rng);
+
+  int formant_h1 = 2;
+  int formant_h2 = 3;
+  double formant_boost = 1.45;
+  std::uniform_real_distribution<float> sib_prob(0.0f, 1.0f);
+  std::uniform_real_distribution<float> sib_amp_dist(0.06f, 0.18f);
+  std::uniform_real_distribution<double> sib_dur_dist(0.015, 0.045);
+  std::uniform_real_distribution<float> noise_dist(-1.0f, 1.0f);
+  if (augment) {
+    formant_h1 = std::uniform_int_distribution<int>(2, 4)(rng);
+    formant_h2 = std::min(7, formant_h1 + 1);
+    formant_boost = std::uniform_real_distribution<double>(1.2, 2.0)(rng);
+  }
 
   while (t_cur + 0.12 < duration_sec) {
     const double note_len = std::min(dur_dist(rng), duration_sec - t_cur);
@@ -89,8 +105,9 @@ AudioBuffer SynthVibratoMelody(std::mt19937& rng, int sample_rate,
     double h_weights[kHarmonics] = {};
     for (int h = 1; h <= kHarmonics; ++h) {
       if (base_hz * static_cast<double>(h) >= nyquist) break;
-      // Mild mid-band formant boost differentiates vocals from flat pads.
-      const double formant = (h == 2 || h == 3) ? 1.45 : 1.0;
+      // Mid-band formant boost differentiates vocals from flat pads.
+      const double formant =
+          (h == formant_h1 || h == formant_h2) ? formant_boost : 1.0;
       const double w = formant / std::pow(static_cast<double>(h), tilt);
       h_weights[h - 1] = w;
       wsum += w;
@@ -119,6 +136,25 @@ AudioBuffer SynthVibratoMelody(std::mt19937& rng, int sample_rate,
         }
         out.samples[f0 + i] += static_cast<float>(
             (sample / wsum) * env * static_cast<double>(note_amp));
+      }
+    }
+    if (augment && len > 0 && sib_prob(rng) < 0.5f) {
+      const std::size_t sib_len = std::min(
+          len, static_cast<std::size_t>(sib_dur_dist(rng) * sample_rate));
+      const float sib_amp = note_amp * sib_amp_dist(rng);
+      const bool at_release = (sib_prob(rng) < 0.5f);
+      const std::size_t sib_start = at_release ? (f1 - sib_len) : f0;
+      float prev_n = 0.0f;
+      for (std::size_t i = 0; i < sib_len; ++i) {
+        const float n = noise_dist(rng);
+        // Simple first-difference high-pass emphasizes 4-8 kHz sibilance.
+        const float hp = 0.5f * (n - prev_n);
+        prev_n = n;
+        const float env =
+            std::sin(std::numbers::pi_v<float> *
+                     static_cast<float>(i + 1) /
+                     static_cast<float>(sib_len + 1));
+        out.samples[sib_start + i] += hp * env * sib_amp;
       }
     }
     t_cur += note_len + gap_dist(rng);
@@ -252,7 +288,7 @@ SyntheticClip GenerateSyntheticClip(std::uint32_t seed, int sample_rate,
   SyntheticClip clip;
   clip.stems.vocals =
       SynthVibratoMelody(rng, sample_rate, duration_sec, root_pc, scale,
-                         vocal_gain(rng));
+                         vocal_gain(rng), augment);
   clip.stems.bass =
       SynthBassline(rng, sample_rate, duration_sec, root_pc, scale, bpm,
                     bass_gain(rng));
@@ -263,10 +299,12 @@ SyntheticClip GenerateSyntheticClip(std::uint32_t seed, int sample_rate,
                     other_gain(rng));
 
   if (augment) {
-    // Vary instrument balance and include instrumental breaks. Drop at
+    // Vary instrument balance and include instrumental breaks (extra muted
+    // vocal examples so the model does not hallucinate absent vocals). Drop at
     // most one source, before summing, so every target stays consistent.
     std::uniform_real_distribution<float> gain_db(-6.0f, 4.0f);
-    const int mute = std::uniform_int_distribution<int>(0, 15)(rng);
+    const int draw = std::uniform_int_distribution<int>(0, 11)(rng);
+    const int mute = (draw == 4) ? 0 : draw;
     int index = 0;
     for (auto* stem : {&clip.stems.vocals, &clip.stems.bass,
                        &clip.stems.drums, &clip.stems.other}) {

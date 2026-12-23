@@ -22,12 +22,14 @@ using overtone::core::ComputeMedian;
 using overtone::core::MidiToHz;
 using overtone::core::StemSet;
 using overtone::core::SynthNotes;
+using overtone::separation::ApplyVocalSpecialistOverride;
 using overtone::separation::DemucsConfig;
 using overtone::separation::HpssConfig;
 using overtone::separation::HpssDiagnostics;
 using overtone::separation::HpssResult;
 using overtone::separation::HpssSeparator;
 using overtone::separation::OnnxDemucsSeparator;
+using overtone::separation::ReflectPadIndex;
 
 namespace {
 
@@ -613,6 +615,200 @@ OVT_TEST(sliding_window_median_matches_reference_compute_median) {
     }
     OVT_EXPECT_TRUE(max_err < 1e-6f);
   }
+}
+
+OVT_TEST(reflect_pad_index_handles_edges_short_and_single_frame) {
+  OVT_EXPECT_EQ(ReflectPadIndex(0, 0), std::size_t{0});
+  OVT_EXPECT_EQ(ReflectPadIndex(-5, 0), std::size_t{0});
+  OVT_EXPECT_EQ(ReflectPadIndex(0, 1), std::size_t{0});
+  OVT_EXPECT_EQ(ReflectPadIndex(-7, 1), std::size_t{0});
+  OVT_EXPECT_EQ(ReflectPadIndex(42, 1), std::size_t{0});
+
+  OVT_EXPECT_EQ(ReflectPadIndex(-1, 2), std::size_t{1});
+  OVT_EXPECT_EQ(ReflectPadIndex(0, 2), std::size_t{0});
+  OVT_EXPECT_EQ(ReflectPadIndex(1, 2), std::size_t{1});
+  OVT_EXPECT_EQ(ReflectPadIndex(2, 2), std::size_t{0});
+  OVT_EXPECT_EQ(ReflectPadIndex(3, 2), std::size_t{1});
+
+  // len = 4 -> mirrored period 0,1,2,3,2,1,0,...
+  OVT_EXPECT_EQ(ReflectPadIndex(-4, 4), std::size_t{2});
+  OVT_EXPECT_EQ(ReflectPadIndex(-3, 4), std::size_t{3});
+  OVT_EXPECT_EQ(ReflectPadIndex(-2, 4), std::size_t{2});
+  OVT_EXPECT_EQ(ReflectPadIndex(-1, 4), std::size_t{1});
+  OVT_EXPECT_EQ(ReflectPadIndex(0, 4), std::size_t{0});
+  OVT_EXPECT_EQ(ReflectPadIndex(3, 4), std::size_t{3});
+  OVT_EXPECT_EQ(ReflectPadIndex(4, 4), std::size_t{2});
+  OVT_EXPECT_EQ(ReflectPadIndex(5, 4), std::size_t{1});
+  OVT_EXPECT_EQ(ReflectPadIndex(6, 4), std::size_t{0});
+  OVT_EXPECT_EQ(ReflectPadIndex(10, 4), std::size_t{2});
+}
+
+OVT_TEST(vocal_specialist_override_enforces_consistency_and_zero_leakage) {
+  auto make_buf = [](const std::vector<float>& vals) {
+    AudioBuffer buf;
+    buf.sample_rate = 44100;
+    buf.channels = 2;
+    buf.samples = vals;
+    return buf;
+  };
+
+  // True decomposition: mix = vocal + bass + drums + guitar + piano.
+  // Base separator leaked half the vocal into |other|.
+  const AudioBuffer vocal_true = make_buf({0.4f, -0.4f, 0.2f, 0.6f});
+  const AudioBuffer bass_true = make_buf({0.1f, 0.2f, -0.1f, 0.05f});
+  const AudioBuffer drums_true = make_buf({-0.2f, 0.1f, 0.3f, -0.1f});
+  const AudioBuffer guitar_true = make_buf({0.05f, -0.05f, 0.1f, 0.15f});
+  const AudioBuffer piano_true = make_buf({0.15f, 0.05f, -0.2f, -0.05f});
+  std::vector<float> mix_vals(4, 0.0f);
+  std::vector<float> leaked_other(4, 0.0f);
+  std::vector<float> base_vocal(4, 0.0f);
+  for (std::size_t i = 0; i < 4; ++i) {
+    mix_vals[i] = vocal_true.samples[i] + bass_true.samples[i] +
+                  drums_true.samples[i] + guitar_true.samples[i] +
+                  piano_true.samples[i];
+    base_vocal[i] = 0.5f * vocal_true.samples[i];
+    leaked_other[i] = 0.5f * vocal_true.samples[i];
+  }
+  const AudioBuffer mix = make_buf(mix_vals);
+
+  // Mode 1: residual_to_other = true -> exact consistency and zero leakage.
+  StemSet stems_res;
+  stems_res.vocals = make_buf(base_vocal);
+  stems_res.other = make_buf(leaked_other);
+  stems_res.bass = bass_true;
+  stems_res.drums = drums_true;
+  stems_res.guitar = guitar_true;
+  stems_res.piano = piano_true;
+  ApplyVocalSpecialistOverride(mix, vocal_true, true, &stems_res);
+  for (std::size_t i = 0; i < 4; ++i) {
+    OVT_EXPECT_NEAR(stems_res.vocals.samples[i], vocal_true.samples[i], 1e-6);
+    OVT_EXPECT_NEAR(stems_res.other.samples[i], 0.0, 1e-6);
+    const float sum = stems_res.vocals.samples[i] + stems_res.bass.samples[i] +
+                      stems_res.drums.samples[i] + stems_res.other.samples[i] +
+                      stems_res.guitar.samples[i] + stems_res.piano.samples[i];
+    OVT_EXPECT_NEAR(sum, mix.samples[i], 1e-6);
+  }
+
+  // Mode 2: residual_to_other = false -> proportional backing energy scaling.
+  StemSet stems_scaled;
+  stems_scaled.vocals = make_buf({0.0f, 0.0f, 0.0f, 0.0f});
+  stems_scaled.drums = make_buf({0.4f, -0.4f, 0.4f, -0.4f});
+  stems_scaled.bass = make_buf({0.2f, -0.2f, 0.2f, -0.2f});
+  stems_scaled.other = make_buf({0.2f, -0.2f, 0.2f, -0.2f});
+  const AudioBuffer half_acc_mix = make_buf({0.4f, -0.4f, 0.4f, -0.4f});
+  const AudioBuffer zero_vocal = make_buf({0.0f, 0.0f, 0.0f, 0.0f});
+  ApplyVocalSpecialistOverride(half_acc_mix, zero_vocal, false, &stems_scaled);
+  for (std::size_t i = 0; i < 4; ++i) {
+    OVT_EXPECT_NEAR(stems_scaled.drums.samples[i],
+                    (i % 2 == 0) ? 0.2f : -0.2f, 1e-6);
+    OVT_EXPECT_NEAR(stems_scaled.bass.samples[i],
+                    (i % 2 == 0) ? 0.1f : -0.1f, 1e-6);
+    OVT_EXPECT_NEAR(stems_scaled.other.samples[i],
+                    (i % 2 == 0) ? 0.1f : -0.1f, 1e-6);
+  }
+
+  // Acapella override zeroes all backing stems when residual_to_other = false.
+  ApplyVocalSpecialistOverride(half_acc_mix, half_acc_mix, false,
+                               &stems_scaled);
+  OVT_EXPECT_NEAR(stems_scaled.drums.PeakAbs(), 0.0, 1e-6);
+  OVT_EXPECT_NEAR(stems_scaled.bass.PeakAbs(), 0.0, 1e-6);
+  OVT_EXPECT_NEAR(stems_scaled.other.PeakAbs(), 0.0, 1e-6);
+
+  // Format mismatch throws invalid_argument.
+  bool threw = false;
+  try {
+    ApplyVocalSpecialistOverride(mix, make_buf({0.1f, 0.2f}), true, &stems_res);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  OVT_EXPECT_TRUE(threw);
+}
+
+OVT_TEST(hpss_parallel_parity_and_sibilance_option) {
+  constexpr int kSampleRate = 44100;
+  // ~174 frames x 513 bins (~89k cells) exercises parallel median filtering.
+  AudioBuffer mix =
+      SynthNotes({{0.05, 0.95, 69, 0.5f, 3}, {0.1, 0.9, 40, 0.4f, 2}},
+                 kSampleRate, 1.0);
+  AddDrumHit(mix, 0.3, "snare", 0.7f);
+  AddDrumHit(mix, 0.6, "hihat", 0.6f);
+
+  HpssConfig cfg;
+  cfg.fft_size = 1024;
+  cfg.hop_size = 256;
+  cfg.harmonic_kernel = 9;
+  cfg.percussive_kernel = 9;
+  const HpssDiagnostics diag =
+      HpssSeparator(cfg).SeparateWithDiagnostics(mix, true);
+  OVT_EXPECT_TRUE(diag.num_frames * diag.num_bins >= 32768);
+  OVT_EXPECT_TRUE(RelativeResidualRms(mix, SumStems(diag.stems)) < 1e-6);
+
+  const int half = 4;
+  const std::size_t bins_sz = static_cast<std::size_t>(diag.num_bins);
+  std::vector<float> scratch;
+  float max_err = 0.0f;
+  for (int f = 0; f < diag.num_frames; f += 17) {
+    const int f0 = std::max(0, f - half);
+    const int f1 = std::min(diag.num_frames - 1, f + half);
+    const std::size_t row = static_cast<std::size_t>(f) * bins_sz;
+    for (int b = 0; b < diag.num_bins; b += 29) {
+      scratch.clear();
+      for (int fk = f0; fk <= f1; ++fk) {
+        scratch.push_back(
+            diag.joint_mag[static_cast<std::size_t>(fk) * bins_sz +
+                           static_cast<std::size_t>(b)]);
+      }
+      const float h_med = ComputeMedian(scratch);
+      const int b0 = std::max(0, b - half);
+      const int b1 = std::min(diag.num_bins - 1, b + half);
+      scratch.clear();
+      for (int bk = b0; bk <= b1; ++bk) {
+        scratch.push_back(diag.joint_mag[row + static_cast<std::size_t>(bk)]);
+      }
+      const float p_med = ComputeMedian(scratch);
+      const double hp = static_cast<double>(h_med) * h_med;
+      const double pp = static_cast<double>(p_med) * p_med;
+      const float ref_mask =
+          (hp + pp > 1e-30) ? static_cast<float>(hp / (hp + pp)) : 0.5f;
+      max_err = std::max(
+          max_err,
+          std::abs(diag.mask_h[row + static_cast<std::size_t>(b)] - ref_mask));
+    }
+  }
+  OVT_EXPECT_TRUE(max_err < 1e-6f);
+
+  // Centered 6 kHz tone routes into vocals when include_vocal_sibilance = true
+  // and stays out of vocals when false (default).
+  const AudioBuffer sib =
+      MakeStereoTone(6000.0, 0.5, kSampleRate, 0.4f, 0.4f);
+  HpssConfig sib_off;
+  HpssConfig sib_on;
+  sib_on.include_vocal_sibilance = true;
+  OVT_EXPECT_TRUE(!sib_off.include_vocal_sibilance);
+  const StemSet out_off = HpssSeparator(sib_off).Separate(sib);
+  const StemSet out_on = HpssSeparator(sib_on).Separate(sib);
+  OVT_EXPECT_TRUE(Energy(out_on.vocals) > Energy(out_off.vocals) * 4.0);
+  OVT_EXPECT_TRUE(RelativeResidualRms(sib, SumStems(out_on)) < 1e-6);
+}
+
+OVT_TEST(demucs_config_defaults_and_shift_validation) {
+  const DemucsConfig cfg;
+  OVT_EXPECT_EQ(cfg.shifts, 0);
+  OVT_EXPECT_TRUE(!cfg.stereo_swap_tta);
+  OVT_EXPECT_TRUE(cfg.reflect_pad);
+  OVT_EXPECT_TRUE(cfg.residual_to_other);
+  OVT_EXPECT_TRUE(cfg.vocal_specialist_model_path.empty());
+
+  DemucsConfig bad;
+  bad.shifts = -1;
+  bool threw = false;
+  try {
+    const OnnxDemucsSeparator sep("unused.onnx", bad);
+    (void)sep;
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  OVT_EXPECT_TRUE(threw);
 }
 
 OVT_TEST(onnx_demucs_availability_matches_build_flag) {

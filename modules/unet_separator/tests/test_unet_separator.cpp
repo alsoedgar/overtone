@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -148,6 +150,25 @@ OVT_TEST(unet_shapes_and_finite_nonzero_gradients) {
     const double tol = std::max(5e-4, 5e-2 * std::max(std::abs(analytical),
                                                       std::abs(numerical)));
     OVT_EXPECT_NEAR(analytical, numerical, tol);
+  }
+}
+
+OVT_TEST(unet_forward_inference_matches_forward_exactly) {
+  SpectralUNet model(77, 0.1f);
+  const SpectralUNet& const_model = model;
+  for (const auto [n, h, w] : std::vector<std::tuple<int, int, int>>{
+           {1, 64, 16}, {2, 16, 8}, {1, 12, 20}}) {
+    Tensor input(n, 1, h, w);
+    std::mt19937 rng(static_cast<std::uint32_t>(n * 100 + h * 10 + w));
+    std::uniform_real_distribution<float> dist(-0.2f, 1.2f);
+    for (float& v : input.data) v = dist(rng);
+
+    const Tensor expected = model.Forward(input);
+    const Tensor actual = const_model.ForwardInference(input);
+    OVT_EXPECT_TRUE(actual.HasSameShape(expected));
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      OVT_EXPECT_NEAR(actual.data[i], expected.data[i], 0.0);
+    }
   }
 }
 

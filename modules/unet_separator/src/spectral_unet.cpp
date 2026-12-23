@@ -418,6 +418,50 @@ Tensor SpectralUNet::Forward(const Tensor& input) {
   return head_act_.Forward(head_conv_.Forward(dec1));
 }
 
+Tensor SpectralUNet::ForwardInference(const Tensor& input) const {
+  if (input.n <= 0 || input.c != 1 || input.h < 4 || input.w < 4 ||
+      (input.h % 4) != 0 || (input.w % 4) != 0) {
+    throw std::invalid_argument(
+        "SpectralUNet::ForwardInference: expects [N, 1, H, W] with H, W >= 4 "
+        "and divisible by 4.");
+  }
+
+  Tensor skip1;
+  enc1_conv_.ForwardInference(input, skip1);
+  enc1_act_.ForwardInPlace(skip1);
+  Tensor pool1;
+  enc1_pool_.ForwardInference(skip1, pool1);
+
+  Tensor skip2;
+  enc2_conv_.ForwardInference(pool1, skip2);
+  enc2_act_.ForwardInPlace(skip2);
+  Tensor pool2;
+  enc2_pool_.ForwardInference(skip2, pool2);
+
+  Tensor bottleneck;
+  bottleneck_conv_.ForwardInference(pool2, bottleneck);
+  bottleneck_act_.ForwardInPlace(bottleneck);
+
+  Tensor up2;
+  dec2_up_.ForwardInference(bottleneck, skip2.h, skip2.w, up2);
+  const Tensor cat2 = ConcatChannels(up2, skip2);
+  Tensor dec2;
+  dec2_conv_.ForwardInference(cat2, dec2);
+  dec2_act_.ForwardInPlace(dec2);
+
+  Tensor up1;
+  dec1_up_.ForwardInference(dec2, skip1.h, skip1.w, up1);
+  const Tensor cat1 = ConcatChannels(up1, skip1);
+  Tensor dec1;
+  dec1_conv_.ForwardInference(cat1, dec1);
+  dec1_act_.ForwardInPlace(dec1);
+
+  Tensor out;
+  head_conv_.ForwardInference(dec1, out);
+  head_act_.ForwardInPlace(out);
+  return out;
+}
+
 Tensor SpectralUNet::Backward(const Tensor& d_out) {
   const Tensor d_head = head_conv_.Backward(head_act_.Backward(d_out));
   const Tensor d_cat1 = dec1_conv_.Backward(dec1_act_.Backward(d_head));
@@ -582,11 +626,6 @@ StemSet UNetSeparator::Separate(const AudioBuffer& mix) const {
   const int patch_frames = config_.patch_frames;
   const std::vector<float> band_mag = ComputeJointBandMag(specs, mapping_);
 
-  // Copy weights into a local instance so Separate remains const and
-  // thread-safe.
-  SpectralUNet local_net(42, model_.leaky_alpha());
-  model_.CopyWeightsTo(local_net);
-
   const std::size_t band_plane = static_cast<std::size_t>(num_frames) *
                                  static_cast<std::size_t>(freq_bins);
   std::vector<float> mask_accum(
@@ -609,7 +648,7 @@ StemSet UNetSeparator::Separate(const AudioBuffer& mix) const {
     const Tensor patch_in =
         BuildNormalizedPatchInput(band_mag, num_frames, start, patch_frames,
                                   freq_bins, config_.log_scale);
-    const Tensor patch_out = local_net.Forward(patch_in);
+    const Tensor patch_out = model_.ForwardInference(patch_in);
 
     const int valid_t = std::min(patch_frames, num_frames - start);
     for (int t = 0; t < valid_t; ++t) {

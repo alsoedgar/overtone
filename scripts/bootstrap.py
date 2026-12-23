@@ -15,7 +15,7 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Mapping, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
@@ -465,13 +465,36 @@ def ensure_onnx(with_onnx: bool, offline: bool, skip_build: bool = False) -> boo
     return installed_sdk
 
 
-def main() -> int:
+def resolve_inference_device(
+    cli_device: Optional[str],
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Return the effective inference device from CLI flag or environment."""
+    if cli_device is not None:
+        normalized = cli_device.strip().lower()
+        if normalized not in ("auto", "cpu"):
+            raise ValueError(
+                f"Invalid inference device {cli_device!r}; expected 'auto' or 'cpu'."
+            )
+        return normalized
+    source = os.environ if env is None else env
+    existing = source.get("OVERTONE_ONNX_DEVICE")
+    if existing is not None and existing.strip():
+        return existing.strip().lower()
+    return None
+
+
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Bootstrap portable tools and launch Overtone Studio UI."
     )
     parser.add_argument("--port", type=int, default=0, help="Port for overtone serve")
-    parser.add_argument("--inference-device", choices=("auto", "cpu"),
-                        help="Try available accelerators or force CPU inference")
+    parser.add_argument(
+        "--inference-device",
+        type=lambda value: value.strip().lower(),
+        choices=("auto", "cpu"),
+        help="Try available accelerators or force CPU inference",
+    )
     parser.add_argument("--no-open", action="store_true", help="Do not open a browser")
     parser.add_argument("--skip-tools", action="store_true", help="Skip downloading yt-dlp/ffmpeg")
     parser.add_argument("--offline", action="store_true", help="Do not perform network downloads")
@@ -482,7 +505,7 @@ def main() -> int:
         help="Download ONNX Runtime SDK into tools/onnxruntime/ and pretrained 6-stem/Basic Pitch models",
     )
     parser.add_argument("--build-from-source", action="store_true", help="Force CMake rebuild")
-    args, extra = parser.parse_known_args()
+    args, extra = parser.parse_known_args(argv)
     if extra and extra[0] == "--":
         extra = extra[1:]
 
@@ -521,8 +544,23 @@ def main() -> int:
         cmd.extend(["--ffmpeg-path", ffmpeg])
     cmd.extend(extra)
 
-    if args.inference_device:
-        os.environ["OVERTONE_ONNX_DEVICE"] = args.inference_device
+    if args.inference_device is not None:
+        device = resolve_inference_device(args.inference_device, os.environ)
+        os.environ["OVERTONE_ONNX_DEVICE"] = device
+        if device == "cpu":
+            log("Inference device: CPU (forced via --inference-device)")
+        else:
+            log("Inference device: auto (GPU/CPU detection via --inference-device)")
+    else:
+        device = resolve_inference_device(None, os.environ)
+        if device == "cpu":
+            log("Inference device: CPU (forced via OVERTONE_ONNX_DEVICE)")
+        elif device == "auto":
+            log("Inference device: auto (GPU/CPU detection via OVERTONE_ONNX_DEVICE)")
+        elif device is not None:
+            log(f"Inference device: {device} (from OVERTONE_ONNX_DEVICE)")
+        else:
+            log("Inference device: auto (default GPU/CPU detection)")
     log("Launching " + " ".join(cmd))
     if not is_windows():
         os.execv(str(exe), cmd)

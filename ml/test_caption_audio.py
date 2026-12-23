@@ -66,6 +66,85 @@ class CaptionDeviceTest(unittest.TestCase):
             run_caption_model(factory, "bad", io.BytesIO(), "en", True)
         self.assertEqual(factory.call_count, 2)
 
+    def test_explicit_cpu_skips_cuda_attempt(self):
+        calls = []
+
+        def factory(name, *, device, compute_type, local_files_only):
+            calls.append((device, compute_type, local_files_only))
+            return SimpleNamespace(
+                model=SimpleNamespace(is_multilingual=False),
+                transcribe=lambda audio, **opts: (
+                    [SimpleNamespace(words=[word("ok", 0, 0.5)])],
+                    None,
+                ),
+            )
+
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            cues = run_caption_model(factory, "tiny.en", io.BytesIO(b"wav"), "en", False)
+        self.assertEqual(calls, [("cpu", "int8", True)])
+        self.assertEqual([cue["text"] for cue in cues], ["ok"])
+        self.assertIn("caption_device=cpu", err_buf.getvalue())
+
+    def test_cuda_without_float16_returns_false(self):
+        runtime = Mock()
+        runtime.get_cuda_device_count.return_value = 1
+        runtime.get_supported_compute_types.return_value = {"float32", "int8"}
+        loader = Mock()
+        self.assertFalse(cuda_ready(runtime, loader))
+        loader.assert_not_called()
+
+    def test_cuda_init_oom_falls_back_to_cpu_int8(self):
+        calls = []
+
+        def factory(name, *, device, compute_type, local_files_only):
+            calls.append((device, compute_type))
+            if device == "cuda":
+                raise MemoryError("CUDA out of memory")
+            return SimpleNamespace(
+                model=SimpleNamespace(is_multilingual=False),
+                transcribe=lambda audio, **opts: (
+                    [SimpleNamespace(words=[word("recovered", 0, 0.8)])],
+                    None,
+                ),
+            )
+
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            cues = run_caption_model(factory, "tiny.en", io.BytesIO(b"wav"), "en", True)
+        self.assertEqual(calls, [("cuda", "float16"), ("cpu", "int8")])
+        self.assertEqual([cue["text"] for cue in cues], ["recovered"])
+        self.assertIn("Retrying on CPU", err_buf.getvalue())
+        self.assertIn("caption_device=cpu", err_buf.getvalue())
+
+    def test_partial_cuda_dll_failure_returns_false(self):
+        runtime = Mock()
+        runtime.get_cuda_device_count.return_value = 1
+        runtime.get_supported_compute_types.return_value = {"float16"}
+        loader = Mock(side_effect=[object(), OSError("missing cudnn")])
+        self.assertFalse(cuda_ready(runtime, loader))
+        self.assertEqual(loader.call_count, 2)
+
+    def test_unset_env_still_probes_cuda(self):
+        with patch.dict(os.environ, {}, clear=True):
+            runtime = Mock()
+            runtime.get_cuda_device_count.return_value = 1
+            runtime.get_supported_compute_types.return_value = {"float16"}
+            self.assertTrue(cuda_ready(runtime, Mock()))
+            runtime.get_cuda_device_count.assert_called_once()
+
+    def test_non_multilingual_model_exits_without_cpu_retry(self):
+        factory = Mock(
+            return_value=SimpleNamespace(
+                model=SimpleNamespace(is_multilingual=False),
+                transcribe=Mock(),
+            )
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            run_caption_model(factory, "tiny.en", io.BytesIO(b"wav"), "es", True)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(factory.call_count, 1)
+
 
 class CaptionTimingTest(unittest.TestCase):
 

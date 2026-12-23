@@ -356,7 +356,24 @@ Push-Location $RepoRoot
 $previousDevice = $env:OVERTONE_ONNX_DEVICE
 try {
     if ($Device) {
-        $env:OVERTONE_ONNX_DEVICE = $Device.ToLowerInvariant()
+        $normalizedDevice = $Device.ToLowerInvariant()
+        $env:OVERTONE_ONNX_DEVICE = $normalizedDevice
+        if ($normalizedDevice -eq 'cpu') {
+            Write-Step "Inference device: CPU (forced via -Device)"
+        } else {
+            Write-Step "Inference device: auto (GPU/CPU detection via -Device)"
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:OVERTONE_ONNX_DEVICE)) {
+        $existingDevice = $env:OVERTONE_ONNX_DEVICE.Trim().ToLowerInvariant()
+        if ($existingDevice -eq 'cpu') {
+            Write-Step "Inference device: CPU (forced via OVERTONE_ONNX_DEVICE)"
+        } elseif ($existingDevice -eq 'auto') {
+            Write-Step "Inference device: auto (GPU/CPU detection via OVERTONE_ONNX_DEVICE)"
+        } else {
+            Write-Step "Inference device: $($env:OVERTONE_ONNX_DEVICE) (from OVERTONE_ONNX_DEVICE)"
+        }
+    } else {
+        Write-Step "Inference device: auto (default GPU/CPU detection)"
     }
     Ensure-OnnxEnv
     $exe = $null
@@ -407,6 +424,10 @@ try {
     & $exe @serveArgs
     exit $LASTEXITCODE
 } finally {
-    $env:OVERTONE_ONNX_DEVICE = $previousDevice
+    if ([string]::IsNullOrEmpty($previousDevice)) {
+        $env:OVERTONE_ONNX_DEVICE = $null
+    } else {
+        $env:OVERTONE_ONNX_DEVICE = $previousDevice
+    }
     Pop-Location
 }

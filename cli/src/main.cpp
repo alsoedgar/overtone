@@ -1150,9 +1150,11 @@ int CmdServe(int argc, char** argv, const fs::path& exe_dir,
   wcfg.allow_ytdlp = allow_ytdlp;
   wcfg.allow_direct_url = true;
   wcfg.ytdlp_path = ytdlp_tool.executable;
+  wcfg.ytdlp_prefix_args = ytdlp_tool.prefix_args;
+  wcfg.ytdlp_auto_detected = ytdlp_tool.auto_detected;
   wcfg.ffmpeg_path = ffmpeg_tool.executable;
+  wcfg.ffmpeg_auto_detected = ffmpeg_tool.auto_detected;
   wcfg.curl_path = curl_tool.executable;
-  // Wired to WebServerConfig after merge with fix/spotify-embed-csp.
   const std::string caption_python = overtone::core::DiscoverCaptionPython(
       GetFlagValue(argc, argv, "--caption-python"), studio_root);
   wcfg.caption_python = caption_python;

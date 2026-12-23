@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import math
 import pathlib
 import random
 from contextlib import ExitStack
@@ -114,18 +115,22 @@ def multi_res_stft_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
     fft_sizes: Sequence[int] = (512, 1024, 2048),
+    log_mag_weight: float = 1.0,
+    sc_weight: float = 1.0,
 ) -> torch.Tensor:
-    """Multi-resolution normalized STFT magnitude L1 loss (training only)."""
-    b, s, c, t = pred.shape
-    pred_flat = pred.reshape(b * s * c, t)
-    tgt_flat = target.reshape(b * s * c, t)
+    """Multi-resolution STFT loss: linear mag L1 + log-mag L1 + spectral convergence."""
+    pred_f = pred.float()
+    target_f = target.float()
+    b, s, c, t = pred_f.shape
+    pred_flat = pred_f.reshape(b * s * c, t)
+    tgt_flat = target_f.reshape(b * s * c, t)
     losses: List[torch.Tensor] = []
     for n_fft in fft_sizes:
         if n_fft <= 0 or n_fft > t:
             continue
         hop = max(1, n_fft // 4)
         win = torch.hann_window(
-            n_fft, periodic=True, device=pred.device, dtype=pred.dtype
+            n_fft, periodic=True, device=pred_f.device, dtype=torch.float32
         )
         sp = torch.stft(
             pred_flat,
@@ -149,10 +154,69 @@ def multi_res_stft_loss(
         )
         p_mag = torch.sqrt(sp.real.square() + sp.imag.square() + 1e-8)
         t_mag = torch.sqrt(st.real.square() + st.imag.square() + 1e-8)
-        losses.append(F.l1_loss(p_mag, t_mag))
+        lin_loss = F.l1_loss(p_mag, t_mag)
+        loss_i = lin_loss
+        if log_mag_weight > 0.0:
+            log_loss = F.l1_loss(
+                torch.log(p_mag + 1e-5),
+                torch.log(t_mag + 1e-5),
+            )
+            loss_i = loss_i + log_mag_weight * log_loss
+        if sc_weight > 0.0:
+            # Branchless per-item spectral convergence ignoring silent targets.
+            diff_norm = torch.linalg.vector_norm((t_mag - p_mag).flatten(1), dim=1)
+            tgt_norm = torch.linalg.vector_norm(t_mag.flatten(1), dim=1)
+            active = tgt_norm > 1e-3
+            sc_per_item = torch.where(
+                active,
+                diff_norm / tgt_norm.clamp_min(1e-3),
+                torch.zeros_like(tgt_norm),
+            )
+            sc_loss = sc_per_item.sum() / active.to(p_mag.dtype).sum().clamp_min(1.0)
+            loss_i = loss_i + sc_weight * sc_loss
+        losses.append(loss_i)
     if not losses:
-        return pred.new_zeros(())
+        return pred_f.new_zeros(())
     return torch.stack(losses).mean()
+
+
+def si_sdr_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Negative zero-mean scale-invariant SDR averaged over active stereo stems."""
+    b, s, c, t = pred.shape
+    p = pred.float().reshape(b * s, c * t)
+    r = target.float().reshape(b * s, c * t)
+    p = p - p.mean(dim=-1, keepdim=True)
+    r = r - r.mean(dim=-1, keepdim=True)
+    r_pow = (r * r).sum(dim=-1)
+    active = r_pow > 1e-6
+    alpha = (p * r).sum(dim=-1, keepdim=True) / (r_pow.unsqueeze(-1) + eps)
+    s_target = alpha * r
+    e_noise = p - s_target
+    target_pow = (s_target * s_target).sum(dim=-1)
+    noise_pow = (e_noise * e_noise).sum(dim=-1)
+    si_sdr = 10.0 * torch.log10((target_pow + eps) / (noise_pow + eps))
+    neg_si_sdr = torch.where(active, -si_sdr, torch.zeros_like(si_sdr))
+    return neg_si_sdr.sum() / active.to(p.dtype).sum().clamp_min(1.0)
+
+
+def silent_stem_leakage_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    silence_rms_thresh: float = 1e-4,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Penalize predicted RMS energy on stems whose ground-truth target is silent."""
+    p = pred.float()
+    t = target.float()
+    tgt_ms = t.square().mean(dim=(-2, -1))
+    silent = tgt_ms <= (silence_rms_thresh * silence_rms_thresh)
+    pred_rms = torch.sqrt(p.square().mean(dim=(-2, -1)) + eps)
+    leaked = torch.where(silent, pred_rms, torch.zeros_like(pred_rms))
+    return leaked.sum() / silent.to(p.dtype).sum().clamp_min(1.0)
 
 
 def list_track_dirs(root: pathlib.Path) -> List[pathlib.Path]:
@@ -378,12 +442,38 @@ class SpectralMaskEncoder(nn.Module):
         return F.silu(self.band_norm(self.band_proj(feat_flat)))
 
 
+def build_sinusoidal_pos_encoding(dim: int, max_len: int = 8192) -> torch.Tensor:
+    """Precompute opset-17-safe sinusoidal positional encoding [1, dim, max_len]."""
+    pos = torch.arange(max_len, dtype=torch.float32).unsqueeze(1)
+    half = dim // 2
+    div = torch.exp(
+        torch.arange(half, dtype=torch.float32) * (-math.log(10000.0) / max(1, half))
+    )
+    pe = torch.zeros(max_len, dim, dtype=torch.float32)
+    pe[:, 0 : 2 * half : 2] = torch.sin(pos * div)
+    pe[:, 1 : 2 * half : 2] = torch.cos(pos * div)
+    return pe.transpose(0, 1).unsqueeze(0).contiguous()
+
+
 class DualBranchSeparator(nn.Module):
     """Externalized-STFT dual-branch separator for ONNX opset 17 export."""
 
-    def __init__(self, num_stems: int = 4, base_channels: int = 24) -> None:
+    def __init__(
+        self,
+        num_stems: int = 4,
+        base_channels: int = 24,
+        residual_mode: str = "other",
+        use_pos_encoding: bool = False,
+        max_pos_len: int = 8192,
+    ) -> None:
         super().__init__()
+        if residual_mode not in ("other", "uniform"):
+            raise ValueError(
+                f"Unsupported residual_mode={residual_mode!r}; expected 'other' or 'uniform'"
+            )
         self.num_stems = num_stems
+        self.residual_mode = residual_mode
+        self.use_pos_encoding = bool(use_pos_encoding)
         c1 = base_channels
         c2 = base_channels * 2
         c3 = base_channels * 3
@@ -398,6 +488,12 @@ class DualBranchSeparator(nn.Module):
 
         self.spec_enc = SpectralMaskEncoder(cm)
         self.attn_dim = cm
+        if self.use_pos_encoding:
+            self.register_buffer(
+                "pos_pe",
+                build_sinusoidal_pos_encoding(cm, max_len=max_pos_len),
+                persistent=False,
+            )
         self.q_proj = nn.Conv1d(cm, cm, kernel_size=1)
         self.k_proj = nn.Conv1d(cm, cm, kernel_size=1)
         self.v_proj = nn.Conv1d(cm, cm, kernel_size=1)
@@ -422,6 +518,17 @@ class DualBranchSeparator(nn.Module):
         self.residual_head = nn.Conv1d(c1, num_stems * 2, kernel_size=1)
         self.residual_scale = nn.Parameter(torch.tensor(0.1, dtype=torch.float32))
 
+        if residual_mode == "other":
+            # Assign mix - sum(stems) solely to "other" (index 2) so silent/absent
+            # stems do not inherit residual noise, matching C++ OnnxDemucsSeparator.
+            res_w = torch.zeros(1, num_stems, 1, 1, dtype=torch.float32)
+            res_w[0, 2, 0, 0] = 1.0
+        else:
+            res_w = torch.full(
+                (1, num_stems, 1, 1), 1.0 / float(num_stems), dtype=torch.float32
+            )
+        self.register_buffer("residual_weights", res_w, persistent=False)
+
     def forward(self, time: torch.Tensor, freq: torch.Tensor) -> torch.Tensor:
         e1 = self.enc1(time)
         e2 = self.enc2(e1)
@@ -430,9 +537,14 @@ class DualBranchSeparator(nn.Module):
         m = self.mid(e4)  # [B, cm, L_m]
 
         spec_ctx = self.spec_enc(freq)  # [B, cm, F]
-        q = self.q_proj(m).transpose(1, 2)  # [B, L_m, cm]
-        k = self.k_proj(spec_ctx)  # [B, cm, F]
-        v = self.v_proj(spec_ctx).transpose(1, 2)  # [B, F, cm]
+        m_attn = m
+        s_attn = spec_ctx
+        if self.use_pos_encoding:
+            m_attn = m_attn + self.pos_pe[:, :, : m_attn.shape[-1]].to(dtype=m_attn.dtype)
+            s_attn = s_attn + self.pos_pe[:, :, : s_attn.shape[-1]].to(dtype=s_attn.dtype)
+        q = self.q_proj(m_attn).transpose(1, 2)  # [B, L_m, cm]
+        k = self.k_proj(s_attn)  # [B, cm, F]
+        v = self.v_proj(s_attn).transpose(1, 2)  # [B, F, cm]
         scale = float(self.attn_dim) ** -0.5
         attn = torch.softmax(torch.matmul(q, k) * scale, dim=-1)
         cross = torch.matmul(attn, v).transpose(1, 2)  # [B, cm, L_m]
@@ -454,9 +566,9 @@ class DualBranchSeparator(nn.Module):
             b, self.num_stems, 2, -1
         )
         estimate = masks * time.unsqueeze(1) + self.residual_scale * residual
-        # Differentiable least-squares projection onto sum(stems) == mix.
+        # Mixture consistency projection onto sum(stems) == mix.
         error = time.unsqueeze(1) - estimate.sum(dim=1, keepdim=True)
-        return estimate + error / self.num_stems
+        return estimate + error * self.residual_weights.to(dtype=estimate.dtype)
 
 
 def export_and_verify(
@@ -553,12 +665,47 @@ def main() -> None:
     parser.add_argument("--segment-samples", type=int, default=DEFAULT_SEGMENT_SAMPLES)
     parser.add_argument("--chunk-sec", type=float, default=None)
     parser.add_argument("--base-channels", type=int, default=24)
+    parser.add_argument(
+        "--residual-mode",
+        choices=("other", "uniform"),
+        default="other",
+        help="Assign mixture residual solely to 'other' (default) or uniformly.",
+    )
+    parser.add_argument(
+        "--use-pos-encoding",
+        action="store_true",
+        help="Add sinusoidal positional encoding before time-frequency cross-attention.",
+    )
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument(
         "--lambda-spec",
         type=float,
         default=0.5,
-        help="Weight on multi-resolution STFT magnitude L1 loss (0 disables).",
+        help="Weight on multi-resolution STFT loss (0 disables).",
+    )
+    parser.add_argument(
+        "--stft-log-weight",
+        type=float,
+        default=1.0,
+        help="Weight on log-magnitude L1 inside multi_res_stft_loss.",
+    )
+    parser.add_argument(
+        "--stft-sc-weight",
+        type=float,
+        default=1.0,
+        help="Weight on spectral convergence inside multi_res_stft_loss.",
+    )
+    parser.add_argument(
+        "--lambda-sisdr",
+        type=float,
+        default=0.0,
+        help="Weight on negative SI-SDR loss over active stems (0 disables).",
+    )
+    parser.add_argument(
+        "--lambda-silence",
+        type=float,
+        default=0.0,
+        help="Weight on silent-stem RMS leakage penalty (0 disables).",
     )
     parser.add_argument(
         "--spec-ffts",
@@ -566,6 +713,29 @@ def main() -> None:
         nargs="+",
         default=[512, 1024, 2048],
         help="FFT sizes for training-only multi-resolution STFT loss.",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=0,
+        help="DataLoader worker count (0 is safest on Windows).",
+    )
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help="Enable CUDA mixed precision (bf16 if supported, else fp16 + GradScaler).",
+    )
+    parser.add_argument(
+        "--grad-accum",
+        type=int,
+        default=1,
+        help="Gradient accumulation micro-batches per optimizer step.",
+    )
+    parser.add_argument(
+        "--save-every",
+        type=int,
+        default=0,
+        help="Save an extra epoch snapshot every N epochs (0 disables; .last.pt always updates).",
     )
     parser.add_argument(
         "--val-split",
@@ -591,10 +761,18 @@ def main() -> None:
         parser.error("--data-root is required unless --synthetic-smoke is set")
     if min(args.crops_per_track, args.val_crops, args.epochs, args.batch_size, args.sample_rate) < 1:
         parser.error("Epochs, batch size, sample rate and crop counts must be positive")
+    if args.num_workers < 0 or args.grad_accum < 1 or args.save_every < 0:
+        parser.error("--num-workers >= 0, --grad-accum >= 1, and --save-every >= 0 required")
     if not 0 <= args.remix_probability <= 1:
         parser.error("--remix-probability must be between 0 and 1")
-    if args.lambda_spec < 0.0:
-        parser.error("--lambda-spec must be non-negative")
+    if (
+        args.lambda_spec < 0.0
+        or args.stft_log_weight < 0.0
+        or args.stft_sc_weight < 0.0
+        or args.lambda_sisdr < 0.0
+        or args.lambda_silence < 0.0
+    ):
+        parser.error("Loss weights must be non-negative")
     if not (0.0 <= args.val_split < 1.0):
         parser.error("--val-split must be in [0.0, 1.0)")
 
@@ -680,16 +858,45 @@ def main() -> None:
         epochs = args.epochs
         export_samples = chunk_samples
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = bool(args.amp and device.type == "cuda")
+    amp_dtype = (
+        torch.bfloat16
+        if (use_amp and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    use_scaler = use_amp and amp_dtype == torch.float16
+    scaler = (
+        torch.amp.GradScaler("cuda", enabled=use_scaler)
+        if device.type == "cuda"
+        else None
+    )
+    pin_mem = device.type == "cuda"
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=pin_mem,
+        persistent_workers=(args.num_workers > 0),
+    )
     val_loader = (
-        DataLoader(val_ds, batch_size=1, shuffle=False)
+        DataLoader(
+            val_ds,
+            batch_size=1,
+            shuffle=False,
+            num_workers=args.num_workers,
+            pin_memory=pin_mem,
+        )
         if val_ds is not None and len(val_ds) > 0
         else None
     )
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = DualBranchSeparator(
-        num_stems=args.stems, base_channels=args.base_channels
+        num_stems=args.stems,
+        base_channels=args.base_channels,
+        residual_mode=args.residual_mode,
+        use_pos_encoding=args.use_pos_encoding,
     ).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
@@ -704,6 +911,8 @@ def main() -> None:
         if isinstance(payload, dict) and "model" in payload:
             ckpt_stems = payload.get("num_stems")
             ckpt_ch = payload.get("base_channels")
+            ckpt_mode = payload.get("residual_mode")
+            ckpt_pe = payload.get("use_pos_encoding")
             if ckpt_stems is not None and int(ckpt_stems) != args.stems:
                 raise SystemExit(
                     f"Checkpoint stems mismatch: got {ckpt_stems}, expected {args.stems}"
@@ -712,11 +921,21 @@ def main() -> None:
                 raise SystemExit(
                     f"Checkpoint base_channels mismatch: got {ckpt_ch}, expected {args.base_channels}"
                 )
+            if ckpt_mode is not None and str(ckpt_mode) != args.residual_mode:
+                raise SystemExit(
+                    f"Checkpoint residual_mode mismatch: got {ckpt_mode}, expected {args.residual_mode}"
+                )
+            if ckpt_pe is not None and bool(ckpt_pe) != bool(args.use_pos_encoding):
+                raise SystemExit(
+                    f"Checkpoint use_pos_encoding mismatch: got {ckpt_pe}, expected {args.use_pos_encoding}"
+                )
             model.load_state_dict(payload["model"])
             if "optimizer" in payload:
                 opt.load_state_dict(payload["optimizer"])
             if "scheduler" in payload:
                 sched.load_state_dict(payload["scheduler"])
+            if scaler is not None and "scaler" in payload and payload["scaler"] is not None:
+                scaler.load_state_dict(payload["scaler"])
             start_epoch = int(payload.get("epoch", 0))
             # Older checkpoints used a different split and SDR average. Never
             # select unrelated weights left at the new output path.
@@ -744,37 +963,88 @@ def main() -> None:
         total_loss = 0.0
         total_l1 = 0.0
         total_spec = 0.0
-        for mix, stems in train_loader:
+        total_sisdr = 0.0
+        total_sil = 0.0
+        opt.zero_grad(set_to_none=True)
+        num_batches = len(train_loader)
+        for batch_idx, (mix, stems) in enumerate(train_loader):
             if remix_rng.random() < args.remix_probability:
                 mixed, targets = remix_batch(stems.numpy(), remix_rng)
                 mix, stems = torch.from_numpy(mixed), torch.from_numpy(targets)
-            mix = mix.to(device)
-            stems = stems.to(device)
+            mix = mix.to(device, non_blocking=pin_mem)
+            stems = stems.to(device, non_blocking=pin_mem)
             freq = compute_external_stft(mix, N_FFT, HOP_LENGTH)
-            pred = model(mix, freq)
-            l1_loss = F.l1_loss(pred, stems)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                pred = model(mix, freq)
+            pred_f = pred.float()
+            stems_f = stems.float()
+            l1_loss = F.l1_loss(pred_f, stems_f)
+            loss = l1_loss
             if args.lambda_spec > 0.0:
-                spec_loss = multi_res_stft_loss(pred, stems, args.spec_ffts)
-                loss = l1_loss + args.lambda_spec * spec_loss
+                spec_loss = multi_res_stft_loss(
+                    pred_f,
+                    stems_f,
+                    args.spec_ffts,
+                    log_mag_weight=args.stft_log_weight,
+                    sc_weight=args.stft_sc_weight,
+                )
+                loss = loss + args.lambda_spec * spec_loss
             else:
-                spec_loss = pred.new_zeros(())
-                loss = l1_loss
-            opt.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            opt.step()
-            total_loss += float(loss.item())
-            total_l1 += float(l1_loss.item())
-            total_spec += float(spec_loss.item())
-        sched.step()
-        steps = max(1, len(train_loader))
-        avg_loss = total_loss / steps
-        avg_l1 = total_l1 / steps
-        avg_spec = total_spec / steps
+                spec_loss = pred_f.new_zeros(())
+            if args.lambda_sisdr > 0.0:
+                s_loss = si_sdr_loss(pred_f, stems_f)
+                loss = loss + args.lambda_sisdr * s_loss
+            else:
+                s_loss = pred_f.new_zeros(())
+            if args.lambda_silence > 0.0:
+                sil_loss = silent_stem_leakage_loss(pred_f, stems_f)
+                loss = loss + args.lambda_silence * sil_loss
+            else:
+                sil_loss = pred_f.new_zeros(())
 
+            loss_scaled = loss / float(args.grad_accum)
+            if use_scaler and scaler is not None:
+                scaler.scale(loss_scaled).backward()
+            else:
+                loss_scaled.backward()
+
+            should_step = (
+                (batch_idx + 1) % args.grad_accum == 0
+                or (batch_idx + 1) == num_batches
+            )
+            if should_step:
+                if use_scaler and scaler is not None:
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), 1.0, error_if_nonfinite=False
+                    )
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), 1.0, error_if_nonfinite=True
+                    )
+                    opt.step()
+                opt.zero_grad(set_to_none=True)
+
+            total_loss += float(loss.detach().item())
+            total_l1 += float(l1_loss.detach().item())
+            total_spec += float(spec_loss.detach().item())
+            total_sisdr += float(s_loss.detach().item())
+            total_sil += float(sil_loss.detach().item())
+        sched.step()
+        steps = max(1, num_batches)
+        avg_loss = total_loss / steps
+        parts = [f"l1={total_l1 / steps:.4f}"]
+        if args.lambda_spec > 0.0:
+            parts.append(f"spec={total_spec / steps:.4f}")
+        if args.lambda_sisdr > 0.0:
+            parts.append(f"sisdr={total_sisdr / steps:.3f}")
+        if args.lambda_silence > 0.0:
+            parts.append(f"sil={total_sil / steps:.4f}")
         loss_msg = (
-            f"epoch {epoch:03d} loss={avg_loss:.4f} (l1={avg_l1:.4f} spec={avg_spec:.4f})"
-            if args.lambda_spec > 0.0
+            f"epoch {epoch:03d} loss={avg_loss:.4f} ({' '.join(parts)})"
+            if len(parts) > 1
             else f"epoch {epoch:03d} loss={avg_loss:.4f}"
         )
         if val_loader is not None:
@@ -784,9 +1054,11 @@ def main() -> None:
             silent_samples = 0
             with torch.no_grad():
                 for mix, stems in val_loader:
-                    mix_d = mix.to(device)
+                    mix_d = mix.to(device, non_blocking=pin_mem)
                     freq_d = compute_external_stft(mix_d, N_FFT, HOP_LENGTH)
-                    pred = model(mix_d, freq_d).cpu()
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        pred = model(mix_d, freq_d)
+                    pred = pred.float().cpu()
                     for s in range(args.stems):
                         sdr = compute_sdr_db(stems[0, s], pred[0, s])
                         if sdr is not None:
@@ -821,19 +1093,25 @@ def main() -> None:
             torch.save(model.state_dict(), ckpt)
             best_weights = ckpt
 
-        torch.save(
-            {
-                "model": model.state_dict(),
-                "optimizer": opt.state_dict(),
-                "scheduler": sched.state_dict(),
-                "epoch": epoch,
-                "best_sdr": best_sdr,
-                "selection": "macro_stem_v1",
-                "num_stems": args.stems,
-                "base_channels": args.base_channels,
-            },
-            last_ckpt,
-        )
+        state_payload = {
+            "model": model.state_dict(),
+            "optimizer": opt.state_dict(),
+            "scheduler": sched.state_dict(),
+            "scaler": scaler.state_dict() if (use_scaler and scaler is not None) else None,
+            "epoch": epoch,
+            "best_sdr": best_sdr,
+            "selection": "macro_stem_v1",
+            "num_stems": args.stems,
+            "base_channels": args.base_channels,
+            "residual_mode": args.residual_mode,
+            "use_pos_encoding": args.use_pos_encoding,
+        }
+        torch.save(state_payload, last_ckpt)
+        if args.save_every > 0 and epoch % args.save_every == 0:
+            snap_ckpt = args.out_onnx.with_name(
+                f"{args.out_onnx.stem}.epoch{epoch:03d}.pt"
+            )
+            torch.save(state_payload, snap_ckpt)
 
     if best_weights is not None:
         model.load_state_dict(torch.load(best_weights, map_location="cpu", weights_only=True))

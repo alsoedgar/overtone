@@ -325,6 +325,8 @@ class FetchPretrainedModelsTest(unittest.TestCase):
             "htdemucs_6s_fp32",
             "htdemucs_6s_fp16",
             "htdemucs_4s_fp16",
+            "htdemucs_ft_conv",
+            "melband_roformer_vocals",
             "basic_pitch",
         )
         for key in expected:
@@ -337,6 +339,17 @@ class FetchPretrainedModelsTest(unittest.TestCase):
             self.assertTrue(
                 spec["filename"].endswith(".onnx"),
                 f"{key} filename must end with .onnx: {spec['filename']!r}",
+            )
+            self.assertIn(
+                spec["license"],
+                ("MIT", "Apache-2.0"),
+                f"{key} must have a verified permissive license: {spec['license']!r}",
+            )
+        for key, spec in fetch_pretrained_onnx.MODELS.items():
+            self.assertNotIn(
+                "bs-roformer-sw-onnx",
+                spec["url"].lower(),
+                f"{key} must not reference unlicensed bs-roformer-sw-onnx",
             )
 
 

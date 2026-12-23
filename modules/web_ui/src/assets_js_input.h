@@ -354,16 +354,42 @@ async function submitUrlOrSearch(ev){
       setNotice(d.message,'info',links,[{
         label:'Choose audio file',onClick:()=>$('fileInput').click()
       }]);
-      const frame=document.createElement('iframe');
-      frame.src=d.official_url.replace('.com/','.com/embed/');
-      frame.title='Spotify player';
-      frame.allow='encrypted-media; fullscreen; picture-in-picture';
-      frame.style.cssText='width:100%;height:152px;border:0';
-      $('noticeLinks').appendChild(frame);
+      const metaParts=[d.title,d.artist].filter(Boolean);
+      if(metaParts.length||(typeof d.thumbnail_url==='string'&&d.thumbnail_url.startsWith('https://'))){
+        const metaRow=document.createElement('div');
+        metaRow.style.cssText='display:flex;align-items:center;gap:8px;margin-bottom:6px';
+        if(typeof d.thumbnail_url==='string'&&d.thumbnail_url.startsWith('https://')){
+          const img=document.createElement('img');
+          img.src=d.thumbnail_url;
+          img.alt='';
+          img.referrerPolicy='no-referrer';
+          img.style.cssText='width:40px;height:40px;object-fit:cover;border-radius:4px';
+          metaRow.appendChild(img);
+        }
+        if(metaParts.length){
+          const txt=document.createElement('span');
+          txt.textContent=metaParts.join(' \u2014 ');
+          metaRow.appendChild(txt);
+        }
+        $('noticeLinks').appendChild(metaRow);
+      }
+      const m=/^https:\/\/open\.spotify\.com\/(track|episode|album|playlist)\/([A-Za-z0-9]{15,32})$/.exec(d.official_url||'');
+      if(m){
+        const frame=document.createElement('iframe');
+        frame.src='https://open.spotify.com/embed/'+m[1]+'/'+m[2];
+        frame.title='Spotify player';
+        frame.allow='encrypted-media; fullscreen; picture-in-picture';
+        frame.style.cssText='width:100%;height:152px;border:0';
+        $('noticeLinks').appendChild(frame);
+      }
     }else if(d.code==='ytdlp_disabled'||d.code==='ytdlp_required'){
-      setNotice(d.message||'Direct URL import requires starting Overtone with --allow-ytdlp.','warn',links);
+      const metaParts=[d.title,d.artist].filter(Boolean);
+      const extra=metaParts.length?(' ('+metaParts.join(' \u2014 ')+')'):'';
+      setNotice((d.message||'Direct URL import is disabled (--no-ytdlp is active). Restart without --no-ytdlp, upload a local file, or use Capture Tab Audio.')+extra,'warn',links);
     }else if(!res.ok){
-      setNotice(d.error||d.message||('Request failed (HTTP '+res.status+').'),'err',links);
+      const metaParts=[d.title,d.artist].filter(Boolean);
+      const extra=metaParts.length?(' ('+metaParts.join(' \u2014 ')+')'):'';
+      setNotice((d.error||d.message||('Request failed (HTTP '+res.status+').'))+extra,'err',links);
     }else if(d.session_rev!=null||d.imported===true||d.status==='imported'){
       S.snapCache.clear();
       S.stem='mix';

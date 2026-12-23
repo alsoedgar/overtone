@@ -52,6 +52,10 @@ std::string UrlDecode(std::string_view encoded);
 std::string PercentEncode(std::string_view raw);
 std::string SanitizeDisplayTitle(std::string_view raw_name,
                                  std::string_view fallback = "Uploaded Track");
+// Sanitizes metadata text (title, artist, album) without stripping path
+// separators like '/' or '\\', preserving names such as "AC/DC - Back in Black".
+std::string SanitizeMetadataField(std::string_view raw,
+                                  std::size_t max_bytes = 160u);
 std::string SanitizeAudioExtension(std::string_view raw_name);
 
 }  // namespace overtone::web_ui

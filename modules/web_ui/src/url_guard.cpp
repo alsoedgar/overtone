@@ -397,7 +397,8 @@ bool IsValidDigits(std::string_view s, std::size_t min_len,
 bool IsYouTubeHost(std::string_view host) {
   return host == "youtube.com" || host == "www.youtube.com" ||
          host == "m.youtube.com" || host == "music.youtube.com" ||
-         host == "youtu.be";
+         host == "youtu.be" || host == "youtube-nocookie.com" ||
+         host == "www.youtube-nocookie.com";
 }
 
 bool IsSoundCloudHost(std::string_view host) {
@@ -460,6 +461,22 @@ bool ExtractYouTubeIdFromQuery(std::string_view query,
 bool ExtractYouTubeVideoId(std::string_view host, std::string_view path,
                            std::string_view query, std::string_view* out_id) {
   const std::string_view clean_path = StripSingleTrailingSlash(path);
+  if (host == "youtube-nocookie.com" || host == "www.youtube-nocookie.com") {
+    constexpr std::array<std::string_view, 2> kNocookiePrefixes = {
+        "/embed/",
+        "/v/",
+    };
+    for (std::string_view prefix : kNocookiePrefixes) {
+      if (clean_path.size() > prefix.size() &&
+          clean_path.substr(0, prefix.size()) == prefix) {
+        const std::string_view id = clean_path.substr(prefix.size());
+        if (!IsValidYouTubeVideoId(id)) return false;
+        *out_id = id;
+        return true;
+      }
+    }
+    return false;
+  }
   if (host == "youtu.be") {
     if (clean_path.size() < 2 || clean_path.front() != '/') return false;
     const std::string_view id = clean_path.substr(1);
@@ -470,10 +487,11 @@ bool ExtractYouTubeVideoId(std::string_view host, std::string_view path,
   if (clean_path == "/watch") {
     return ExtractYouTubeIdFromQuery(query, out_id);
   }
-  constexpr std::array<std::string_view, 3> kPrefixes = {
+  constexpr std::array<std::string_view, 4> kPrefixes = {
       "/shorts/",
       "/live/",
       "/embed/",
+      "/v/",
   };
   for (std::string_view prefix : kPrefixes) {
     if (clean_path.size() > prefix.size() &&
@@ -508,17 +526,19 @@ bool ExtractSpotifyResource(std::string_view path, std::string* out_type,
     }
   }
 
-  if (clean.starts_with("embed/")) clean.remove_prefix(6);
+  if (clean.size() >= 6 && StartsWithAsciiInsensitive(clean, "embed/")) {
+    clean.remove_prefix(6);
+  }
   const std::size_t slash = clean.find('/');
   if (slash == std::string_view::npos) return false;
-  const std::string_view type = clean.substr(0, slash);
+  const std::string type = AsciiLower(clean.substr(0, slash));
   const std::string_view id = clean.substr(slash + 1);
   if (type != "track" && type != "album" && type != "playlist" &&
       type != "episode") {
     return false;
   }
   if (!IsValidSpotifyId(id)) return false;
-  *out_type = std::string(type);
+  *out_type = type;
   *out_id = std::string(id);
   return true;
 }
@@ -817,20 +837,20 @@ ClassifiedInput ClassifySongInput(std::string_view raw_input) {
     return Unsupported("Protocol-relative URLs are not allowed");
   }
 
-  if (trimmed.starts_with("spotify:")) {
+  if (StartsWithAsciiInsensitive(trimmed, "spotify:")) {
     const std::string_view resource = trimmed.substr(8);
     const auto sep = resource.find(':');
     if (sep == std::string_view::npos ||
         !IsValidSpotifyId(resource.substr(sep + 1))) {
       return Unsupported("Invalid Spotify URI");
     }
-    const auto type = resource.substr(0, sep);
+    const std::string type = AsciiLower(resource.substr(0, sep));
     if (type != "track" && type != "album" && type != "playlist" &&
         type != "episode") {
       return Unsupported("Unsupported Spotify resource");
     }
-    return ClassifySongInput("https://open.spotify.com/" + std::string(type) +
-                             "/" + std::string(resource.substr(sep + 1)));
+    return ClassifySongInput("https://open.spotify.com/" + type + "/" +
+                             std::string(resource.substr(sep + 1)));
   }
 
   const bool has_scheme_sep = trimmed.find("://") != std::string_view::npos;
@@ -842,6 +862,20 @@ ClassifiedInput ClassifySongInput(std::string_view raw_input) {
         if (after.empty() || after.front() != ' ') {
           return Unsupported("Unsupported URL scheme");
         }
+      }
+    }
+    // Normalize scheme-less links for supported media hosts.
+    const std::size_t delim = trimmed.find_first_of("/?#");
+    if (delim != std::string_view::npos &&
+        trimmed.find(' ') == std::string_view::npos) {
+      const std::string maybe_host = AsciiLower(trimmed.substr(0, delim));
+      if (maybe_host == "open.spotify.com" || maybe_host == "youtu.be" ||
+          maybe_host == "www.youtube.com" || maybe_host == "youtube.com" ||
+          maybe_host == "m.youtube.com" ||
+          maybe_host == "music.youtube.com" ||
+          maybe_host == "youtube-nocookie.com" ||
+          maybe_host == "www.youtube-nocookie.com") {
+        return ClassifySongInput("https://" + std::string(trimmed));
       }
     }
     ClassifiedInput result;
@@ -862,11 +896,12 @@ ClassifiedInput ClassifySongInput(std::string_view raw_input) {
   }
 
   std::string_view bandcamp_sub;
+  const bool is_spotify = (parsed.host == "open.spotify.com");
   const bool is_provider =
-      IsYouTubeHost(parsed.host) || parsed.host == "open.spotify.com" ||
+      IsYouTubeHost(parsed.host) || is_spotify ||
       IsSoundCloudHost(parsed.host) ||
       IsBandcampHost(parsed.host, &bandcamp_sub) || IsVimeoHost(parsed.host);
-  if (is_provider && !parsed.is_https) {
+  if (is_provider && !is_spotify && !parsed.is_https) {
     return Unsupported("Only https:// URLs are allowed for media providers");
   }
 
@@ -1030,6 +1065,24 @@ std::string SanitizeDisplayTitle(std::string_view raw_name,
     trimmed = TrimSpaces(trimmed.substr(0, len));
   }
   if (trimmed.empty()) return std::string(fallback);
+  return std::string(trimmed);
+}
+
+std::string SanitizeMetadataField(std::string_view raw, std::size_t max_bytes) {
+  std::string clean;
+  clean.reserve(raw.size() < max_bytes ? raw.size() : max_bytes);
+  for (char c : raw) {
+    if (!IsAsciiControl(c)) clean.push_back(c);
+  }
+  std::string_view trimmed = TrimSpaces(clean);
+  if (trimmed.size() > max_bytes) {
+    std::size_t len = max_bytes;
+    while (len > 0 &&
+           (static_cast<unsigned char>(trimmed[len]) & 0xC0u) == 0x80u) {
+      --len;
+    }
+    trimmed = TrimSpaces(trimmed.substr(0, len));
+  }
   return std::string(trimmed);
 }
 

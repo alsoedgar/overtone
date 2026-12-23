@@ -209,8 +209,12 @@ overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
     return grid;
   }
 
+  const int fft_size =
+      (audio.sample_rate >= 44100 && config.fft_size == 1024)
+          ? 2048
+          : config.fft_size;
   const overtone::core::Spectrogram spec =
-      overtone::core::Stft(audio, config.fft_size, config.hop_size,
+      overtone::core::Stft(audio, fft_size, config.hop_size,
                       overtone::core::WindowType::kHann);
   if (spec.num_frames < 4) return grid;
 
@@ -242,10 +246,14 @@ overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
       std::max(tau_min, static_cast<int>(std::llround(2.0 * tau_0)));
 
   // Ellis (2007) DP recurrence penalizing log-tempo deviation from tau_0.
+  // Initialize from -inf whenever predecessors exist so mid-song dips do not
+  // artificially reset the chain back to a fresh start.
   std::vector<double> dp(static_cast<std::size_t>(num_frames), 0.0);
   std::vector<int> prev(static_cast<std::size_t>(num_frames), -1);
   for (int t = 0; t < num_frames; ++t) {
-    double best_prev = 0.0;
+    const bool has_pred = (t >= tau_min);
+    double best_prev =
+        has_pred ? -std::numeric_limits<double>::infinity() : 0.0;
     int best_p = -1;
     for (int tau = tau_min; tau <= tau_max; ++tau) {
       const int p = t - tau;
@@ -258,6 +266,7 @@ overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
         best_p = p;
       }
     }
+    if (!std::isfinite(best_prev)) best_prev = 0.0;
     dp[static_cast<std::size_t>(t)] =
         onset_norm[static_cast<std::size_t>(t)] + best_prev;
     prev[static_cast<std::size_t>(t)] = best_p;
@@ -283,7 +292,7 @@ overtone::core::BeatGrid TrackBeats(const overtone::core::AudioBuffer& audio,
 
   // Shift STFT frame timestamps to the Hann window center to align with
   // transients.
-  const double center_offset_sec = 0.5 * static_cast<double>(config.fft_size) /
+  const double center_offset_sec = 0.5 * static_cast<double>(fft_size) /
                                    static_cast<double>(audio.sample_rate);
   const double duration_sec = audio.duration_sec();
   grid.beats_sec.reserve(beat_frames.size());

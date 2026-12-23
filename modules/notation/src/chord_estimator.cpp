@@ -245,6 +245,10 @@ std::vector<Segment> BuildSegments(const overtone::core::BeatGrid& grid,
       beats.push_back(t);
     }
   } else {
+    // Cover leading audio before the first detected beat when it is significant.
+    if (beats.front() > 0.05) {
+      beats.insert(beats.begin(), 0.0);
+    }
     double step = fallback_beat_sec;
     if (beats.size() >= 2) {
       std::vector<double> diffs;
@@ -445,7 +449,10 @@ std::vector<ChordEvent> EstimateChords(
   for (std::size_t t = 0; t < segments.size(); ++t) {
     const double seg_start = segments[t].start_sec;
     const double seg_end = segments[t].end_sec;
+    const double seg_dur = std::max(0.0, seg_end - seg_start);
+    const double min_bass_overlap = 0.25 * seg_dur;
     int lowest_midi = std::numeric_limits<int>::max();
+    int lowest_any_midi = std::numeric_limits<int>::max();
 
     for (const auto& note : notes) {
       const double overlap_start = std::max(seg_start, note.start_sec);
@@ -460,12 +467,21 @@ std::vector<ChordEvent> EstimateChords(
 
       const int pc = overtone::core::MidiToPitchClass(note.midi_pitch);
       chromas[t][static_cast<std::size_t>(pc)] += weight;
-      if (note.midi_pitch < lowest_midi) {
+      if (note.midi_pitch < lowest_any_midi) {
+        lowest_any_midi = note.midi_pitch;
+      }
+      // Require sufficient segment overlap before letting a low sustain tail
+      // dictate a slash-chord bass pitch class.
+      if (overlap >= min_bass_overlap && note.midi_pitch < lowest_midi) {
         lowest_midi = note.midi_pitch;
       }
     }
     if (lowest_midi != std::numeric_limits<int>::max()) {
       bass_pcs[t] = overtone::core::MidiToPitchClass(lowest_midi);
+    } else if (lowest_any_midi != std::numeric_limits<int>::max()) {
+      // No note met the slash-bass overlap threshold; avoid forcing a stray
+      // tail into the bass by leaving bass unspecified unless sustained.
+      bass_pcs[t] = -1;
     }
   }
 
@@ -570,31 +586,62 @@ std::vector<ChordEvent> EstimateChordsFromAudio(
       if (midi < kMinMidi || midi > kMaxMidi) continue;
       const double detune = midi_f - static_cast<double>(midi);
       const double tuning_w =
-          std::exp(-0.5 * (detune / 0.25) * (detune / 0.25));
-      midi_energy[static_cast<std::size_t>(midi - kMinMidi)] += cur * tuning_w;
+          std::exp(-0.5 * (detune / 0.35) * (detune / 0.35));
+      // Mild sqrt compression keeps loud fundamentals from masking chord
+      // thirds/sevenths while avoiding amplification of low-level noise.
+      const double compressed = std::sqrt(std::max(0.0, cur));
+      midi_energy[static_cast<std::size_t>(midi - kMinMidi)] +=
+          compressed * tuning_w;
     }
 
+    // Lightly attenuate 2nd (+12) and 3rd (+19) harmonic overtone bleed from
+    // stronger lower notes before folding into pitch-class chroma.
+    std::array<double, kNumMidi> clean_energy = midi_energy;
+    for (int i = 0; i < kNumMidi; ++i) {
+      const auto ui = static_cast<std::size_t>(i);
+      double bleed = 0.0;
+      if (i >= 12) bleed += 0.15 * midi_energy[ui - 12];
+      if (i >= 19) bleed += 0.10 * midi_energy[ui - 19];
+      clean_energy[ui] = std::max(0.0, midi_energy[ui] - bleed);
+    }
+
+    // Weight low bass region separately for clearer root/bass estimation.
+    std::array<double, 12> bass_chroma{};
+    double total_bass_energy = 0.0;
     double max_low_energy = 0.0;
     for (int i = 0; i < kNumMidi; ++i) {
       const auto ui = static_cast<std::size_t>(i);
-      const double e = midi_energy[ui];
+      const double e = clean_energy[ui];
       if (e <= 0.0) continue;
       const int midi = kMinMidi + i;
       const int pc = overtone::core::MidiToPitchClass(midi);
       chromas[t][static_cast<std::size_t>(pc)] += e;
       if (midi <= kBassMaxMidi) {
-        max_low_energy = std::max(max_low_energy, e);
+        const double bass_w = (midi < 55) ? 1.25 : 1.0;
+        const double be = e * bass_w;
+        bass_chroma[static_cast<std::size_t>(pc)] += be;
+        total_bass_energy += be;
+        max_low_energy = std::max(max_low_energy, midi_energy[ui]);
       }
     }
 
-    if (max_low_energy > 1e-12) {
+    if (max_low_energy > 1e-12 && total_bass_energy > 1e-12) {
       const double bass_floor = 0.55 * max_low_energy;
+      int candidate_pc = -1;
       for (int midi = kMinMidi; midi <= kBassMaxMidi; ++midi) {
         if (midi_energy[static_cast<std::size_t>(midi - kMinMidi)] >=
             bass_floor) {
-          bass_pcs[t] = overtone::core::MidiToPitchClass(midi);
+          candidate_pc = overtone::core::MidiToPitchClass(midi);
           break;
         }
+      }
+      if (candidate_pc >= 0 &&
+          bass_chroma[static_cast<std::size_t>(candidate_pc)] > 0.0) {
+        bass_pcs[t] = candidate_pc;
+      } else {
+        const auto best_it =
+            std::max_element(bass_chroma.begin(), bass_chroma.end());
+        bass_pcs[t] = static_cast<int>(best_it - bass_chroma.begin());
       }
     }
   }

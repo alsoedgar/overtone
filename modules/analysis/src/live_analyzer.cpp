@@ -36,8 +36,10 @@ namespace overtone::analysis {
 namespace {
 
 constexpr float kDbFloor = -96.0f;
-constexpr float kStemPresenceRmsRatio = 0.04f;
-constexpr float kStemPresenceMinDbFs = -44.0f;
+constexpr float kStemPresenceRmsRatio = 0.07f;
+constexpr float kStemPresenceMinDbFs = -40.0f;
+constexpr float kStemPresenceFrameRatio = 0.08f;
+constexpr double kStemPresenceMinCoverage = 0.08;
 constexpr float kMinFlatnessFloor = 1e-12f;
 constexpr double kMinTranscribedNoteSec = 0.035;
 constexpr float kMinTranscribedConfidence = 0.18f;
@@ -331,6 +333,73 @@ overtone::core::AudioBuffer EnsureMono(const overtone::core::AudioBuffer& buf) {
   return buf.ToMono();
 }
 
+double ComputeActiveFrameCoverage(const overtone::core::AudioBuffer& stem,
+                                  const overtone::core::AudioBuffer& mix_mono,
+                                  float mix_rms) {
+  if (stem.empty() || mix_mono.empty() || mix_mono.sample_rate <= 0 ||
+      mix_rms <= 1e-6f) {
+    return 0.0;
+  }
+  const std::size_t total = std::min(stem.samples.size(), mix_mono.samples.size());
+  if (total == 0) return 0.0;
+  const std::size_t frame_len = std::clamp<std::size_t>(
+      static_cast<std::size_t>(
+          std::llround(0.05 * static_cast<double>(mix_mono.sample_rate))),
+      1, total);
+  const float frame_thresh = kStemPresenceFrameRatio * mix_rms;
+  std::size_t active_mix_frames = 0;
+  std::size_t active_stem_frames = 0;
+  for (std::size_t lo = 0; lo < total; lo += frame_len) {
+    const std::size_t hi = std::min(total, lo + frame_len);
+    double mix_sq = 0.0;
+    double stem_sq = 0.0;
+    for (std::size_t i = lo; i < hi; ++i) {
+      const double ms = static_cast<double>(mix_mono.samples[i]);
+      const double ss = static_cast<double>(stem.samples[i]);
+      mix_sq += ms * ms;
+      stem_sq += ss * ss;
+    }
+    const double inv_n = 1.0 / static_cast<double>(std::max<std::size_t>(1, hi - lo));
+    const float mr = static_cast<float>(std::sqrt(mix_sq * inv_n));
+    if (mr < frame_thresh || LinearToDbFs(mr) <= kStemPresenceMinDbFs) continue;
+    ++active_mix_frames;
+    const float sr_rms = static_cast<float>(std::sqrt(stem_sq * inv_n));
+    if (sr_rms >= frame_thresh && LinearToDbFs(sr_rms) > kStemPresenceMinDbFs) {
+      ++active_stem_frames;
+    }
+  }
+  if (active_mix_frames == 0) return 0.0;
+  return static_cast<double>(active_stem_frames) /
+         static_cast<double>(active_mix_frames);
+}
+
+overtone::core::AudioBuffer BuildHarmonicAudio(
+    const overtone::core::StemSet& stems_mono,
+    const overtone::core::AudioBuffer& mix_mono) {
+  std::vector<const overtone::core::AudioBuffer*> harm_stems;
+  if (!stems_mono.vocals.empty()) harm_stems.push_back(&stems_mono.vocals);
+  if (!stems_mono.bass.empty()) harm_stems.push_back(&stems_mono.bass);
+  if (!stems_mono.other.empty()) harm_stems.push_back(&stems_mono.other);
+  if (!stems_mono.guitar.empty()) harm_stems.push_back(&stems_mono.guitar);
+  if (!stems_mono.piano.empty()) harm_stems.push_back(&stems_mono.piano);
+  if (harm_stems.empty()) return mix_mono;
+
+  overtone::core::AudioBuffer out;
+  out.sample_rate = mix_mono.sample_rate;
+  out.channels = 1;
+  out.samples.assign(mix_mono.samples.size(), 0.0f);
+  if (out.samples.empty()) return mix_mono;
+
+  for (const auto* stem : harm_stems) {
+    const std::size_t n = std::min(out.samples.size(), stem->samples.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      out.samples[i] += stem->samples[i];
+    }
+  }
+  if (out.Rms() <= 1e-6f) return mix_mono;
+  return out;
+}
+
 void SliceWindow(const overtone::core::AudioBuffer& mono, double center_sec,
                  std::size_t win_frames, std::vector<float>& out) {
   out.assign(win_frames, 0.0f);
@@ -578,6 +647,7 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
           static_cast<std::size_t>(config_.fft_size))) {
     config_.fft_size = 2048;
   }
+  if (config_.hop_size <= 0) config_.hop_size = 512;
   if (config_.display_bands < 8) config_.display_bands = 8;
   if (config_.stem_bands < 4) config_.stem_bands = 4;
   if (config_.waveform_points < 16) config_.waveform_points = 16;
@@ -666,12 +736,19 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     if (!stems_.guitar.empty()) stems_mono_.guitar = EnsureMono(stems_.guitar);
     if (!stems_.piano.empty()) stems_mono_.piano = EnsureMono(stems_.piano);
 
+    harmonic_mono_ = BuildHarmonicAudio(stems_mono_, mix_mono_);
+
     const float mix_rms = mix_mono_.Rms();
-    auto is_stem_present = [mix_rms](const overtone::core::AudioBuffer& buf) {
+    auto is_stem_present = [this, mix_rms](
+                               const overtone::core::AudioBuffer& buf) {
       if (buf.empty() || mix_rms <= 1e-6f) return false;
       const float stem_rms = buf.Rms();
-      return stem_rms >= kStemPresenceRmsRatio * mix_rms &&
-             LinearToDbFs(stem_rms) > kStemPresenceMinDbFs;
+      if (stem_rms < kStemPresenceRmsRatio * mix_rms ||
+          LinearToDbFs(stem_rms) <= kStemPresenceMinDbFs) {
+        return false;
+      }
+      return ComputeActiveFrameCoverage(buf, mix_mono_, mix_rms) >=
+             kStemPresenceMinCoverage;
     };
     stem_presence_.clear();
     stem_presence_["vocals"] = is_stem_present(stems_mono_.vocals);
@@ -683,6 +760,23 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     }
     if (!stems_mono_.piano.empty()) {
       stem_presence_["piano"] = is_stem_present(stems_mono_.piano);
+    }
+
+    // Refine beat grid with drum-weighted audio when drums are strongly present.
+    if (stem_presence_["drums"] && !stems_mono_.drums.empty() &&
+        mix_rms > 1e-6f && stems_mono_.drums.Rms() >= 0.25f * mix_rms) {
+      overtone::core::AudioBuffer beat_mix;
+      beat_mix.sample_rate = mix_mono_.sample_rate;
+      beat_mix.channels = 1;
+      const std::size_t n =
+          std::min(stems_mono_.drums.samples.size(),
+                   harmonic_mono_.samples.size());
+      beat_mix.samples.resize(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        beat_mix.samples[i] =
+            stems_mono_.drums.samples[i] + 0.5f * harmonic_mono_.samples[i];
+      }
+      beat_grid_ = overtone::notation::TrackBeats(beat_mix);
     }
 
     sorted_beats_ = SortedFiniteBeats(beat_grid_.beats_sec);
@@ -761,12 +855,26 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
       for (auto& n : *notes) {
         bool dup = false;
         for (auto it = out.rbegin(); it != out.rend(); ++it) {
-          if (n.start_sec - it->start_sec > 0.05) break;
-          if (it->midi_pitch == n.midi_pitch &&
-              it->instrument == n.instrument) {
+          const double dt = n.start_sec - it->start_sec;
+          if (dt > 0.05) break;
+          const int pitch_diff = std::abs(it->midi_pitch - n.midi_pitch);
+          const bool same_inst = (it->instrument == n.instrument);
+          if (pitch_diff == 0) {
             if (n.velocity > it->velocity) *it = std::move(n);
             dup = true;
             break;
+          }
+          // Deduplicate weak adjacent-semitone bleed across different stems.
+          if (!same_inst && pitch_diff == 1 && dt <= 0.03) {
+            if (n.velocity < 0.55f * it->velocity) {
+              dup = true;
+              break;
+            }
+            if (it->velocity < 0.55f * n.velocity) {
+              *it = std::move(n);
+              dup = true;
+              break;
+            }
           }
         }
         if (!dup) out.push_back(std::move(n));
@@ -774,12 +882,14 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
       *notes = std::move(out);
     };
 
+    const auto bass_yin_cfg = overtone::transcription::MakeBassYinConfig();
+
     // Transcribe isolated target stem(s) first, falling back lazily.
     if (config_.instrument == "full" || config_.instrument == "all") {
       int step_count = 0;
       if (guitar_usable) ++step_count;
       if (piano_usable) ++step_count;
-      if (!guitar_usable && !piano_usable && other_usable) ++step_count;
+      if (other_usable) ++step_count;
       if (vocals_usable) ++step_count;
       if (bass_usable && config_.transcriber_backend == "onnx") ++step_count;
       int step_idx = 0;
@@ -800,7 +910,7 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
         merge_notes(&target_notes_,
                     run_transcribe(stems_.piano, "piano", lo, hi), "piano");
       }
-      if (!guitar_usable && !piano_usable && other_usable) {
+      if (other_usable) {
         const auto [lo, hi] = next_range();
         merge_notes(&target_notes_,
                     run_transcribe(stems_.other, "other", lo, hi), "other");
@@ -816,10 +926,11 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
           merge_notes(&target_notes_,
                       run_transcribe(stems_.bass, "bass", lo, hi), "bass");
         } else {
-          merge_notes(&target_notes_,
-                      overtone::transcription::YinTranscriber().Transcribe(
-                          stems_.bass, "bass"),
-                      "bass");
+          merge_notes(
+              &target_notes_,
+              overtone::transcription::YinTranscriber(bass_yin_cfg)
+                  .Transcribe(stems_.bass, "bass"),
+              "bass");
         }
       }
       dedup_notes(&target_notes_);
@@ -827,14 +938,15 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
       target_notes_ =
           (config_.transcriber_backend == "onnx")
               ? run_transcribe(stems_.bass, "bass", 72, 90)
-              : overtone::transcription::YinTranscriber().Transcribe(
-                    stems_.bass, "bass");
+              : overtone::transcription::YinTranscriber(bass_yin_cfg)
+                    .Transcribe(stems_.bass, "bass");
     } else if (config_.instrument == "vocals") {
       target_notes_ = run_transcribe(stems_.vocals, "vocals", 72, 90);
     } else if (config_.instrument == "piano" && piano_usable) {
       target_notes_ = run_transcribe(stems_.piano, "piano", 72, 90);
     } else if ((config_.instrument == "guitar" ||
-                config_.instrument == "dropd") &&
+                config_.instrument == "dropd" ||
+                config_.instrument == "ukulele") &&
                guitar_usable) {
       target_notes_ =
           run_transcribe(stems_.guitar, config_.instrument, 72, 90);
@@ -842,6 +954,11 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
     if (target_notes_.empty() && other_usable) {
       target_notes_ =
           run_transcribe(stems_.other, config_.instrument, 72, 90);
+      if (!target_notes_.empty() &&
+          (config_.instrument == "piano" || config_.instrument == "guitar" ||
+           config_.instrument == "dropd" || config_.instrument == "ukulele")) {
+        fallback_note_ = "other";
+      }
     }
     if (target_notes_.empty()) {
       const bool allow_vocal_fallback =
@@ -904,9 +1021,15 @@ void LiveAnalyzer::RebuildNotation(
   target_notes_ = SanitizeNotes(std::move(target_notes_), config_.instrument,
                                 audio_fallback, filter_conf, filter_vocals);
 
+  const overtone::core::AudioBuffer& harm_audio =
+      (!harmonic_mono_.empty() && harmonic_mono_.sample_rate > 0)
+          ? harmonic_mono_
+          : mix_mono_;
+
   if (target_notes_.empty()) {
-    key_ = (audio_fallback && !mix_mono_.empty() && mix_mono_.sample_rate > 0)
-               ? overtone::notation::EstimateKeyFromAudio(mix_mono_)
+    key_ = (audio_fallback && !harm_audio.empty() && harm_audio.sample_rate > 0)
+               ? overtone::notation::EstimateKeyFromAudio(harm_audio,
+                                                          reference_a4_hz_)
                : overtone::core::KeySignature{};
   } else {
     key_ = overtone::notation::EstimateKey(target_notes_);
@@ -914,16 +1037,23 @@ void LiveAnalyzer::RebuildNotation(
 
   overtone::notation::ChordEstimatorConfig chord_cfg;
   chord_cfg.reference_a4_hz = reference_a4_hz_;
-  if (target_notes_.size() >= 3) {
+  const bool prefer_harmonic_chords =
+      audio_fallback && fallback_note_ == "other" &&
+      !harm_audio.empty() && harm_audio.sample_rate > 0;
+  if (prefer_harmonic_chords) {
+    chords_ = overtone::notation::EstimateChordsFromAudio(
+        harm_audio, beat_grid_, chord_cfg);
+  }
+  if (chords_.empty() && target_notes_.size() >= 3) {
     chords_ = overtone::notation::EstimateChords(
         target_notes_, beat_grid_, chord_cfg);
-  } else {
+  } else if (!prefer_harmonic_chords && target_notes_.size() < 3) {
     chords_.clear();
   }
-  if (chords_.empty() && audio_fallback && !mix_mono_.empty() &&
-      mix_mono_.sample_rate > 0) {
+  if (chords_.empty() && audio_fallback && !harm_audio.empty() &&
+      harm_audio.sample_rate > 0) {
     chords_ = overtone::notation::EstimateChordsFromAudio(
-        mix_mono_, beat_grid_, chord_cfg);
+        harm_audio, beat_grid_, chord_cfg);
   }
 
   score_ = overtone::notation::QuantizeNotes(target_notes_, beat_grid_, key_);
@@ -960,6 +1090,7 @@ void LiveAnalyzer::RebuildNotation(
   xml_opts.tuning = tuning_;
   xml_opts.include_chords = !chords_.empty();
   xml_opts.chords = chords_;
+  xml_opts.beats_sec = sorted_beats_;
   EmitProgress(on_progress, nullptr, 97, "Rendering MusicXML...");
   musicxml_ =
       overtone::notation::RenderMusicXml(score_, tab_notes_, xml_opts);
@@ -1207,12 +1338,17 @@ AnalysisSnapshot LiveAnalyzer::AnalyzeFrame(double cursor_sec,
   }
 
   // Stage 3a: dominant individual frequencies in Hz with cents offset.
-  if (!mix_mono_.empty() && mix_mono_.sample_rate > 0) {
+  // Prefer harmonic audio when available so drum hits don't pollute pitch peaks.
+  const overtone::core::AudioBuffer& peak_src =
+      (!harmonic_mono_.empty() && harmonic_mono_.sample_rate > 0)
+          ? harmonic_mono_
+          : mix_mono_;
+  if (!peak_src.empty() && peak_src.sample_rate > 0) {
     overtone::core::AudioBuffer peak_buf;
-    peak_buf.sample_rate = mix_mono_.sample_rate;
+    peak_buf.sample_rate = peak_src.sample_rate;
     peak_buf.channels = 1;
     const std::size_t peak_len = fft_n + 256;
-    SliceWindow(mix_mono_, snap.time_sec, peak_len, peak_buf.samples);
+    SliceWindow(peak_src, snap.time_sec, peak_len, peak_buf.samples);
     const auto spec = overtone::core::Stft(
         peak_buf, config_.fft_size, 256, overtone::core::WindowType::kHann);
     if (spec.num_frames > 0) {
@@ -1318,120 +1454,6 @@ AnalysisSnapshot LiveAnalyzer::AnalyzeFrame(double cursor_sec,
       snap.notation.beats_per_measure, tab_opts);
 
   return snap;
-}
-
-void EmitProgress(const LiveAnalyzer::ProgressCallback& cb, std::mutex* mu,
-                  int percent, const std::string& stage) {
-  if (!cb) return;
-  const int clamped = std::clamp(percent, 0, 100);
-  if (mu != nullptr) {
-    std::lock_guard<std::mutex> lock(*mu);
-    cb(clamped, stage);
-  } else {
-    cb(clamped, stage);
-  }
-}
-
-double ComputeTuningOffsetCents(const overtone::core::AudioBuffer& mix_mono) {
-  if (mix_mono.empty() || mix_mono.sample_rate <= 0) return 0.0;
-  constexpr double kMaxTuningWindowSec = 30.0;
-  overtone::core::AudioBuffer slice = mix_mono;
-  const double dur = mix_mono.duration_sec();
-  if (dur > kMaxTuningWindowSec) {
-    const double start = std::max(0.0, 0.5 * (dur - kMaxTuningWindowSec));
-    slice = mix_mono.Slice(start, start + kMaxTuningWindowSec);
-  }
-  if (slice.empty()) return 0.0;
-  const int fft_sz = std::min(
-      4096, static_cast<int>(overtone::core::NextPowerOfTwo(
-                std::max<std::size_t>(512, slice.num_frames()))));
-  const auto spec = overtone::core::Stft(
-      slice, fft_sz, 512, overtone::core::WindowType::kHann);
-  if (spec.fft_size < 512) return 0.0;
-  return overtone::spectral::EstimateTuningCentsOffset(spec);
-}
-
-std::vector<VocalPhrase> DetectVocalPhrases(
-    const overtone::core::AudioBuffer& vocals) {
-  if (vocals.empty() || vocals.sample_rate <= 0) return {};
-  constexpr double kFrameSec = 0.05;
-  constexpr double kMinPhraseSec = 0.35;
-  constexpr double kMergeGapSec = 0.35;
-
-  const std::size_t frame_len = std::max<std::size_t>(
-      1, static_cast<std::size_t>(std::llround(
-             kFrameSec * static_cast<double>(vocals.sample_rate))));
-  const std::size_t total_samples = vocals.samples.size();
-  const std::size_t num_frames = (total_samples + frame_len - 1) / frame_len;
-  if (num_frames == 0) return {};
-
-  std::vector<float> rms(num_frames, 0.0f);
-  float peak_rms = 0.0f;
-  for (std::size_t f = 0; f < num_frames; ++f) {
-    const std::size_t lo = f * frame_len;
-    const std::size_t hi = std::min(total_samples, lo + frame_len);
-    double sq = 0.0;
-    for (std::size_t i = lo; i < hi; ++i) {
-      const double s = static_cast<double>(vocals.samples[i]);
-      sq += s * s;
-    }
-    const float r = static_cast<float>(
-        std::sqrt(sq / static_cast<double>(std::max<std::size_t>(1, hi - lo))));
-    rms[f] = r;
-    if (r > peak_rms) peak_rms = r;
-  }
-  if (!std::isfinite(peak_rms) || peak_rms < 1e-4f) return {};
-
-  std::vector<float> sorted_rms = rms;
-  const std::size_t mid = sorted_rms.size() / 2;
-  std::nth_element(sorted_rms.begin(),
-                   sorted_rms.begin() + static_cast<std::ptrdiff_t>(mid),
-                   sorted_rms.end());
-  const float median_rms = sorted_rms[mid];
-
-  float threshold =
-      std::max(0.008f, std::max(median_rms * 1.8f, peak_rms * 0.14f));
-  if (threshold > peak_rms * 0.85f) {
-    threshold = peak_rms * 0.5f;
-  }
-
-  const double frame_dur =
-      static_cast<double>(frame_len) / static_cast<double>(vocals.sample_rate);
-  std::vector<VocalPhrase> raw;
-  bool in_phrase = false;
-  double start_sec = 0.0;
-  for (std::size_t f = 0; f < num_frames; ++f) {
-    const bool active = rms[f] >= threshold;
-    if (active && !in_phrase) {
-      in_phrase = true;
-      start_sec = static_cast<double>(f) * frame_dur;
-    } else if (!active && in_phrase) {
-      in_phrase = false;
-      raw.push_back(VocalPhrase{start_sec, static_cast<double>(f) * frame_dur});
-    }
-  }
-  if (in_phrase) {
-    raw.push_back(VocalPhrase{start_sec, vocals.duration_sec()});
-  }
-  if (raw.empty()) return {};
-
-  std::vector<VocalPhrase> merged;
-  merged.push_back(raw.front());
-  for (std::size_t i = 1; i < raw.size(); ++i) {
-    if (raw[i].start_sec - merged.back().end_sec < kMergeGapSec) {
-      merged.back().end_sec = std::max(merged.back().end_sec, raw[i].end_sec);
-    } else {
-      merged.push_back(raw[i]);
-    }
-  }
-
-  std::vector<VocalPhrase> out;
-  for (const auto& p : merged) {
-    if (p.end_sec - p.start_sec >= kMinPhraseSec) {
-      out.push_back(p);
-    }
-  }
-  return out;
 }
 
 }  // namespace overtone::analysis

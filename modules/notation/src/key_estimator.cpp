@@ -184,8 +184,8 @@ std::array<double, 12> ComputeChromaProfile(
 }
 
 overtone::core::KeySignature EstimateKeyFromAudio(
-    const overtone::core::AudioBuffer& audio) {
-  return ScoreChromaProfile(ComputeChromaProfile(audio, 440.0));
+    const overtone::core::AudioBuffer& audio, double reference_a4_hz) {
+  return ScoreChromaProfile(ComputeChromaProfile(audio, reference_a4_hz));
 }
 
 }  // namespace overtone::notation

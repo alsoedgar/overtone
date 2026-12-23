@@ -457,8 +457,30 @@ std::string RenderMusicXml(
   const bool emit_chords = options.include_chords && !options.chords.empty();
   const double safe_bpm =
       (std::isfinite(score.bpm) && score.bpm > 0.0) ? score.bpm : 120.0;
-  const double ticks_per_sec =
-      (safe_bpm / 60.0) * static_cast<double>(divisions);
+  const double beat_dur_sec = 60.0 / safe_bpm;
+  std::vector<double> sorted_beats;
+  sorted_beats.reserve(options.beats_sec.size());
+  for (double t : options.beats_sec) {
+    if (std::isfinite(t)) sorted_beats.push_back(t);
+  }
+  std::sort(sorted_beats.begin(), sorted_beats.end());
+  auto sec_to_beat = [&](double time_sec) -> double {
+    if (sorted_beats.empty()) return time_sec / beat_dur_sec;
+    if (sorted_beats.size() == 1 || time_sec <= sorted_beats.front()) {
+      return (time_sec - sorted_beats.front()) / beat_dur_sec;
+    }
+    if (time_sec >= sorted_beats.back()) {
+      return static_cast<double>(sorted_beats.size() - 1) +
+             (time_sec - sorted_beats.back()) / beat_dur_sec;
+    }
+    const auto it =
+        std::upper_bound(sorted_beats.begin(), sorted_beats.end(), time_sec);
+    const std::size_t idx =
+        static_cast<std::size_t>(std::distance(sorted_beats.begin(), it) - 1);
+    const double seg = sorted_beats[idx + 1] - sorted_beats[idx];
+    if (seg <= 1e-9) return static_cast<double>(idx);
+    return static_cast<double>(idx) + (time_sec - sorted_beats[idx]) / seg;
+  };
   std::map<int, std::vector<MeasureChord>> chords_by_measure;
   if (emit_chords) {
     for (const auto& ch : options.chords) {
@@ -466,8 +488,9 @@ std::string RenderMusicXml(
           !std::isfinite(ch.start_sec)) {
         continue;
       }
+      const double beat = sec_to_beat(ch.start_sec);
       const int tick = std::max(
-          0, static_cast<int>(std::llround(ch.start_sec * ticks_per_sec)));
+          0, static_cast<int>(std::llround(beat * static_cast<double>(divisions))));
       const int m_num = tick / ticks_per_measure + 1;
       const int local = tick % ticks_per_measure;
       chords_by_measure[m_num].push_back(MeasureChord{local, &ch});

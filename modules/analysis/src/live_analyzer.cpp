@@ -859,7 +859,8 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
         fallback_note_ = "mix";
       }
     }
-    if (onnx_tr != nullptr && (active_onnx_provider_.empty() || active_onnx_provider_ == "none")) {
+    if (onnx_tr != nullptr &&
+      (active_onnx_provider_.empty() || active_onnx_provider_ == "none")) {
       active_onnx_provider_ = onnx_tr->ActiveProvider();
     }
 

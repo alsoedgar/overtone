@@ -1153,7 +1153,8 @@ int CmdServe(int argc, char** argv) {
   std::cout << "Analyzing \"" << cfg.track_title << "\" via "
             << cfg.separator_backend << " + " << cfg.transcriber_backend
             << " (provider_candidate=" << startup_provider
-            << ", gpu_provider_listed=" << (startup_gpu ? "yes" : "no") << ")...\n";
+            << ", gpu_provider_listed=" << (startup_gpu ? "yes" : "no")
+            << ")...\n";
   auto analyzer = std::make_shared<LiveAnalyzer>(mix, cfg);
 
   overtone::web_ui::WebServerConfig wcfg;
@@ -1219,7 +1220,8 @@ int CmdServe(int argc, char** argv) {
   std::cout << "Backends: separator=" << cfg.separator_backend
             << " | transcriber=" << cfg.transcriber_backend
             << " | provider_listed=" << startup_provider
-            << " | gpu_provider_listed=" << (startup_gpu ? "yes" : "no") << "\n";
+            << " | gpu_provider_listed=" << (startup_gpu ? "yes" : "no")
+            << "\n";
   std::cout << "Tools: yt-dlp=" << (ytdlp_ok ? ytdlp_path : "not found")
             << " | ffmpeg=" << (ffmpeg_ok ? ffmpeg_path : "not found")
             << " | onnx_sep="

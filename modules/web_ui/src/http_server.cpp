@@ -2903,7 +2903,7 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
   const std::string dur_filter =
       "duration <= " + std::to_string(static_cast<int>(
                            std::ceil(config_.max_audio_duration_sec)));
-  const std::vector<std::string> args = {
+  std::vector<std::string> args = {
       "--ignore-config",
       "--no-playlist",
       "--no-exec",
@@ -2932,6 +2932,20 @@ void WebServer::HandleImportUrl(SocketHandle client, const HttpRequest& req) {
       "--",
       info.canonical_url,
   };
+  // Enable Node only when yt-dlp supports external JS runtimes.
+  overtone::core::ProcessOptions probe_opts;
+  probe_opts.timeout_ms = 5000;
+  probe_opts.max_stdout_bytes = 131072;
+  probe_opts.max_stderr_bytes = 8192;
+  const auto help = overtone::core::RunProcess(
+    config_.ytdlp_path, {"--ignore-config", "--help"}, probe_opts);
+  const std::string help_text(help.stdout_bytes.begin(),
+    help.stdout_bytes.end());
+  if (help.spawned && !help.timed_out && help.exit_code == 0 &&
+    help_text.find("--js-runtimes") != std::string::npos) {
+    args.insert(args.begin(), {"--js-runtimes", "node"});
+  }
+
   overtone::core::ProcessOptions popts;
   popts.timeout_ms = kYtdlpTimeoutMs;
   popts.max_stdout_bytes = 65536;

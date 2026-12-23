@@ -13,6 +13,7 @@ On first run, the launcher finds the newest `overtone` binary (or builds it if C
 
 - Pass `-Offline` (Windows) / `--offline` (macOS/Linux) or `-SkipTools` / `--skip-tools` to skip downloads — offline mode still works for WAV files, browser-decoded audio uploads, and Tab Audio capture.
 - Pass `-WithCaptions` / `--with-captions` to also set up `.venv` with `faster-whisper==1.2.1` and cache `tiny.en`.
+- Pass `-WithOnnx` / `--with-onnx` to also download ONNX Runtime (DirectML GPU on Windows), pretrained 6-stem `htdemucs_6s_fp16weights.onnx`, and `basic_pitch_nmp.onnx`.
 
 ## Module Overview
 
@@ -46,7 +47,21 @@ ctest --test-dir build --output-on-failure
 .\build\cli\overtone.exe demo out\demo
 ```
 
-On Windows, use a DirectML-enabled ONNX Runtime with matching headers and library, and configure with `-DOVERTONE_USE_ONNXRUNTIME=ON`. Set `-DOVERTONE_DIRECTML_DLL=<path-to-DirectML.dll>` to copy that DLL next to `overtone.exe` after build. This option does not download or enable a GPU runtime by itself; test binaries still need the DLL directory on `PATH`. A listed provider is not proof of session use, and unsupported sessions may fall back to CPU.
+### ONNX Runtime + GPU (6-Stem Piano Detection)
+
+CMake defaults to `-DOVERTONE_USE_ONNXRUNTIME=AUTO`, automatically enabling ONNX Runtime (and copying `onnxruntime.dll`, `DirectML.dll`, `onnxruntime_providers_shared.dll`, and optional `onnxruntime_providers_cuda.dll` next to executables on Windows) whenever `tools/onnxruntime/`, `third_party/onnxruntime/`, or `ONNXRUNTIME_ROOT` contains matching headers and libraries. If absent in `AUTO` mode, Overtone builds cleanly without ONNX Runtime. Pass `ON` to require it or `OFF` to disable it.
+
+Set up DirectML GPU acceleration and pretrained 6-stem (`htdemucs_6s_fp16weights.onnx`, keeping `guitar` and `piano` as separate stems) + Basic Pitch (`basic_pitch_nmp.onnx`) models in one command:
+
+```powershell
+# Standalone setup + rebuild
+.\scripts\setup-onnx.ps1
+
+# Or set up ONNX + models and launch Studio UI
+.\start-overtone.bat -WithOnnx
+```
+
+`setup-onnx.ps1` supports `-SkipModels`, `-SkipBuild`, `-Force`, and `-Version <ver>`. On Linux/macOS, run `python3 scripts/bootstrap.py --with-onnx --build-from-source`. At runtime, failing DirectML/CUDA kernels automatically fall back to CPU during both HTDemucs separation and Basic Pitch transcription.
 
 To build with the optional TypeScript + VexFlow 5 UI served by `overtone serve`:
 

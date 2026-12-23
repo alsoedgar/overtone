@@ -5,6 +5,7 @@ param(
     [switch]$SkipTools,
     [switch]$Offline,
     [switch]$WithCaptions,
+    [switch]$WithOnnx,
     [switch]$BuildFromSource,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
@@ -327,8 +328,31 @@ function Ensure-CaptionsEnv {
     & $VenvPython -c "from faster_whisper import WhisperModel; WhisperModel('tiny.en', device='cpu', compute_type='int8')"
 }
 
+function Ensure-OnnxEnv {
+    if (-not $WithOnnx) { return }
+    if ($Offline) {
+        Write-WarnMsg "-WithOnnx skipped in -Offline mode."
+        return
+    }
+    $setupScript = Join-Path $ScriptDir 'setup-onnx.ps1'
+    if (-not (Test-Path -LiteralPath $setupScript -PathType Leaf)) {
+        Write-WarnMsg "scripts\setup-onnx.ps1 not found; skipping ONNX setup."
+        return
+    }
+    $onnxArgs = @()
+    if ($BuildFromSource) {
+        $onnxArgs += '-SkipBuild'
+    }
+    Write-Step "Running scripts\setup-onnx.ps1..."
+    & $setupScript @onnxArgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-WarnMsg "ONNX Runtime setup failed (exit code $LASTEXITCODE). Continuing without failing launch."
+    }
+}
+
 Push-Location $RepoRoot
 try {
+    Ensure-OnnxEnv
     $exe = $null
     if ($BuildFromSource) {
         $exe = Build-OvertoneFromSource

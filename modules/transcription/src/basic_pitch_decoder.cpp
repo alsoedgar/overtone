@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -450,7 +451,10 @@ std::string OnnxBasicPitchTranscriber::ActiveProvider() const {
 #ifdef OVT_USE_ONNXRUNTIME
   {
     std::lock_guard<std::mutex> lock(impl_mutex_);
-    if (impl_) return impl_->active_provider;
+    if (impl_) {
+      std::lock_guard<std::mutex> run_lock(impl_->run_mutex);
+      return impl_->active_provider;
+    }
   }
   return "none";
 #else
@@ -557,9 +561,32 @@ OnnxBasicPitchTranscriber::TranscribeWithProgress(
     std::vector<Ort::Value> outputs;
     {
       std::lock_guard<std::mutex> run_lock(impl->run_mutex);
-      outputs = impl->session.Run(
-          Ort::RunOptions{nullptr}, input_names.data(), &input_tensor,
-          input_names.size(), output_names.data(), output_names.size());
+      try {
+        outputs = impl->session.Run(
+            Ort::RunOptions{nullptr}, input_names.data(), &input_tensor,
+            input_names.size(), output_names.data(), output_names.size());
+      } catch (const Ort::Exception& error) {
+        if (impl->active_provider == "CPU") throw;
+        std::cerr << "ONNX " << impl->active_provider
+                  << " inference failed; retrying on CPU: " << error.what()
+                  << '\n';
+        Ort::SessionOptions cpu_opts;
+        std::string cpu_provider;
+        overtone::core::ConfigureOnnxSessionOptions(&cpu_opts, true,
+                                                    &cpu_provider);
+#ifdef _WIN32
+        const std::wstring wide_path =
+            std::filesystem::path(model_path_).wstring();
+        Ort::Session cpu_session(impl->env, wide_path.c_str(), cpu_opts);
+#else
+        Ort::Session cpu_session(impl->env, model_path_.c_str(), cpu_opts);
+#endif
+        impl->session = std::move(cpu_session);
+        impl->active_provider = cpu_provider;
+        outputs = impl->session.Run(
+            Ort::RunOptions{nullptr}, input_names.data(), &input_tensor,
+            input_names.size(), output_names.data(), output_names.size());
+      }
     }
     if (outputs.size() <= max_output_idx) {
       throw std::runtime_error(

@@ -97,7 +97,7 @@ exact externalized-STFT I/O signature:
 > Note: `OnnxDemucsSeparator` supports both 1-input waveform models
 > (`[1, 2, T]`, e.g., `htdemucs_6s_fp16weights.onnx`) and 2-input
 > external-STFT models (`time` + `freq`), with 4-stem or 6-stem output
-> (6-stem folds `guitar` + `piano` + `other` into `stems.other`).
+> (6-stem keeps `guitar` and `piano` as separate stems on `StemSet`).
 
 Every export automatically runs `onnx.checker.check_model` and an `onnxruntime`
 CPU inference check at both nominal and alternate non-multiple lengths to

@@ -1,5 +1,7 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
+    [ValidateSet('auto', 'cuda', 'dml')]
+    [string]$Provider = 'auto',
     [string]$Version = '1.24.4',
     [string]$DirectMLVersion = '',
     [string]$BuildDir = '',
@@ -20,6 +22,11 @@ $RepoRoot = (Resolve-Path (Join-Path $ScriptDir '..')).Path
 $OrtRoot = Join-Path $RepoRoot 'tools\onnxruntime'
 $OrtInclude = Join-Path $OrtRoot 'include'
 $OrtLib = Join-Path $OrtRoot 'lib'
+$OrtCudaRoot = Join-Path $RepoRoot 'tools\onnxruntime-cuda'
+$OrtCudaInclude = Join-Path $OrtCudaRoot 'include'
+$OrtCudaLib = Join-Path $OrtCudaRoot 'lib'
+$CudaOrtVersion = '1.32.0'
+$CudaOrtUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$CudaOrtVersion/onnxruntime-win-x64-gpu_cuda13-$CudaOrtVersion.zip"
 $ModelsDir = Join-Path $RepoRoot 'models\onnx'
 $VenvPython = Join-Path $RepoRoot '.venv\Scripts\python.exe'
 $FetchScript = Join-Path $RepoRoot 'ml\training\fetch_pretrained_onnx.py'
@@ -38,6 +45,184 @@ function Test-CommandExists {
     param([string]$Name)
     $cmd = Get-Command $Name -ErrorAction SilentlyContinue
     return ($null -ne $cmd)
+}
+
+function Test-NvidiaCudaReady {
+    try {
+        $nvidiaSmi = $null
+        if ($env:SystemRoot) {
+            $sys32Path = Join-Path $env:SystemRoot 'System32\nvidia-smi.exe'
+            if (Test-Path -LiteralPath $sys32Path -PathType Leaf) {
+                $nvidiaSmi = $sys32Path
+            }
+        }
+        if (-not $nvidiaSmi) {
+            $cmd = Get-Command 'nvidia-smi' -ErrorAction SilentlyContinue
+            if ($cmd) { $nvidiaSmi = $cmd.Source }
+        }
+        if (-not $nvidiaSmi) {
+            return $false
+        }
+
+        $output = & $nvidiaSmi 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $output) {
+            return $false
+        }
+        $header = ($output | Select-Object -First 6) -join "`n"
+        # Newer drivers (e.g. 610.x) report "CUDA UMD Version: 13.3", older ones report "CUDA Version: 13.0".
+        if ($header -match 'CUDA(?:\s+UMD)?\s+Version:\s*(\d+)\.(\d+)') {
+            $major = [int]$Matches[1]
+            return ($major -ge 13)
+        }
+        return $false
+    } catch {
+        return $false
+    }
+}
+
+function Expand-OrtCudaZipSkipPdb {
+    param(
+        [string]$ZipPath,
+        [string]$DestinationDir
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $destFull = [System.IO.Path]::GetFullPath($DestinationDir)
+    if (-not $destFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+        $destFull += [System.IO.Path]::DirectorySeparatorChar
+    }
+    New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+            if ($entry.FullName.EndsWith('.pdb', [StringComparison]::OrdinalIgnoreCase)) { continue }
+
+            $normalized = $entry.FullName -replace '\\', '/'
+            $slashIdx = $normalized.IndexOf('/')
+            if ($slashIdx -lt 0) {
+                $relPath = $normalized
+            } else {
+                $relPath = $normalized.Substring($slashIdx + 1)
+            }
+            if ([string]::IsNullOrEmpty($relPath)) { continue }
+
+            $targetPath = [System.IO.Path]::GetFullPath((Join-Path $DestinationDir ($relPath -replace '/', '\')))
+            if (-not $targetPath.StartsWith($destFull, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing to extract zip entry outside destination directory: $($entry.FullName)"
+            }
+            $parentDir = Split-Path -Parent $targetPath
+            if ($parentDir -and -not (Test-Path -LiteralPath $parentDir -PathType Container)) {
+                New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+        }
+    } finally {
+        if ($archive) { $archive.Dispose() }
+    }
+}
+
+function Expand-WheelDlls {
+    param(
+        [string]$WheelPath,
+        [string]$DestinationLibDir
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    New-Item -ItemType Directory -Path $DestinationLibDir -Force | Out-Null
+    $extracted = 0
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($WheelPath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+            if (-not $entry.Name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $targetPath = Join-Path $DestinationLibDir $entry.Name
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+            $extracted++
+        }
+    } finally {
+        if ($archive) { $archive.Dispose() }
+    }
+    return $extracted
+}
+
+function Install-OnnxRuntimeCuda13 {
+    $required = @(
+        (Join-Path $OrtCudaInclude 'onnxruntime_cxx_api.h'),
+        (Join-Path $OrtCudaLib 'onnxruntime.lib'),
+        (Join-Path $OrtCudaLib 'onnxruntime.dll'),
+        (Join-Path $OrtCudaLib 'onnxruntime_providers_cuda.dll'),
+        (Join-Path $OrtCudaLib 'cublas64_13.dll'),
+        (Join-Path $OrtCudaLib 'cudnn64_9.dll')
+    )
+    $allPresent = $true
+    foreach ($p in $required) {
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            $allPresent = $false
+            break
+        }
+    }
+    if ($allPresent -and -not $Force) {
+        Write-Step "ONNX Runtime CUDA 13 SDK already present at tools\onnxruntime-cuda\ (use -Force to reinstall)."
+        return
+    }
+
+    # CRITICAL: nvidia-cudnn-cu13 MUST be pinned to 9.24.0.43; 9.29.0.40 hangs indefinitely
+    # inside cudnnBackendExecuteInternal (engine_id: 1) on HTDemucs's 4098x1x4096x1 ConvTranspose.
+    $cudaWheelSpecs = @(
+        'nvidia-cuda-runtime',
+        'nvidia-cublas',
+        'nvidia-cudnn-cu13==9.24.0.43',
+        'nvidia-cufft',
+        'nvidia-cuda-nvrtc',
+        'nvidia-nvjitlink'
+    )
+
+    $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("overtone_ort_cuda_" + [Guid]::NewGuid().ToString('N'))
+    $ortZip = Join-Path $tmpRoot "onnxruntime-win-x64-gpu_cuda13-$CudaOrtVersion.zip"
+
+    try {
+        New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+        Write-Step "Downloading ONNX Runtime CUDA 13 $CudaOrtVersion..."
+        Invoke-WebRequest -Uri $CudaOrtUrl -OutFile $ortZip -UseBasicParsing -TimeoutSec 600
+
+        Write-Step "Extracting ONNX Runtime CUDA 13 SDK (skipping .pdb symbols)..."
+        Expand-OrtCudaZipSkipPdb -ZipPath $ortZip -DestinationDir $OrtCudaRoot
+
+        foreach ($spec in $cudaWheelSpecs) {
+            $parts = $spec -split '=='
+            $pkgName = $parts[0]
+            $pkgVer = if ($parts.Count -ge 2) { $parts[1] } else { '' }
+            $metaUrl = if ($pkgVer) {
+                "https://pypi.org/pypi/$pkgName/$pkgVer/json"
+            } else {
+                "https://pypi.org/pypi/$pkgName/json"
+            }
+            Write-Step "Resolving PyPI Windows wheel for $spec..."
+            $meta = Invoke-RestMethod -Uri $metaUrl -UseBasicParsing -TimeoutSec 60
+            $wheel = $meta.urls |
+                Where-Object { $_.packagetype -eq 'bdist_wheel' -and $_.filename -match 'win_amd64\.whl$' } |
+                Select-Object -First 1
+            if (-not $wheel) {
+                throw "No win_amd64 wheel found on PyPI for $spec"
+            }
+            $whlPath = Join-Path $tmpRoot $wheel.filename
+            Write-Step "Downloading $($wheel.filename)..."
+            Invoke-WebRequest -Uri $wheel.url -OutFile $whlPath -UseBasicParsing -TimeoutSec 600
+            $count = Expand-WheelDlls -WheelPath $whlPath -DestinationLibDir $OrtCudaLib
+            Write-Step "Extracted $count DLL(s) from $($wheel.filename) into tools\onnxruntime-cuda\lib\"
+        }
+
+        foreach ($p in $required) {
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+                throw "Missing expected ONNX Runtime CUDA 13 file after extraction: $p"
+            }
+        }
+        Write-Step "Installed ONNX Runtime CUDA 13 SDK into tools\onnxruntime-cuda\"
+    } finally {
+        if (Test-Path -LiteralPath $tmpRoot) {
+            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Get-NuGetDirectMLVersion {
@@ -203,12 +388,15 @@ function Install-PretrainedModels {
     }
 
     New-Item -ItemType Directory -Path $ModelsDir -Force | Out-Null
-    Invoke-FetchModel -PythonExe $pyExe -PrefixArgs $pyPrefix -ModelName 'htdemucs_6s_fp16'
+    Invoke-FetchModel -PythonExe $pyExe -PrefixArgs $pyPrefix -ModelName 'htdemucs_6s_conv'
     Invoke-FetchModel -PythonExe $pyExe -PrefixArgs $pyPrefix -ModelName 'basic_pitch'
     Write-Step "Pretrained ONNX models ready in models\onnx\"
 }
 
 function Invoke-OnnxRebuild {
+    param(
+        [string]$ProviderLabel = 'AUTO'
+    )
     if ($SkipBuild) {
         Write-Step "Skipping CMake rebuild (-SkipBuild)."
         return
@@ -250,14 +438,36 @@ function Invoke-OnnxRebuild {
     if ($LASTEXITCODE -ne 0) {
         throw "CMake build failed."
     }
-    Write-Step "Build complete with ONNX Runtime + DirectML DLLs copied alongside overtone.exe."
+    Write-Step "Build complete with ONNX Runtime [$ProviderLabel] DLLs copied alongside overtone.exe."
 }
 
 Push-Location $RepoRoot
 try {
-    Install-OnnxRuntimeDirectML
+    $providerLabel = ''
+    if ($Provider -eq 'cuda') {
+        Install-OnnxRuntimeCuda13
+        $providerLabel = 'CUDA 13 (tools\onnxruntime-cuda\)'
+    } elseif ($Provider -eq 'dml') {
+        Install-OnnxRuntimeDirectML
+        $providerLabel = 'DirectML (tools\onnxruntime\)'
+    } else {
+        if (Test-NvidiaCudaReady) {
+            try {
+                Install-OnnxRuntimeCuda13
+                $providerLabel = 'CUDA 13 (tools\onnxruntime-cuda\)'
+            } catch {
+                Write-WarnMsg "CUDA 13 ONNX Runtime installation failed ($($_.Exception.Message)); falling back to DirectML."
+                Install-OnnxRuntimeDirectML
+                $providerLabel = 'DirectML (tools\onnxruntime\)'
+            }
+        } else {
+            Install-OnnxRuntimeDirectML
+            $providerLabel = 'DirectML (tools\onnxruntime\)'
+        }
+    }
+    Write-Step "Active ONNX Runtime SDK: $providerLabel"
     Install-PretrainedModels
-    Invoke-OnnxRebuild
+    Invoke-OnnxRebuild -ProviderLabel $providerLabel
 } finally {
     Pop-Location
 }

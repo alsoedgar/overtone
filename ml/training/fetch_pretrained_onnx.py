@@ -3,6 +3,8 @@
 Fetches permissively licensed checkpoints for optional ONNX Runtime execution
 (-DOVERTONE_USE_ONNXRUNTIME=ON):
   - basic_pitch: Spotify Basic Pitch nmp.onnx (Apache-2.0, ~230 KB).
+  - htdemucs_6s_conv: HTDemucs 6-stem conv-STFT/iSTFT ONNX (MIT, ~235 MB).
+  - htdemucs_6s_fp32: HTDemucs 6-stem fp32 ONNX (MIT, ~258 MB).
   - htdemucs_6s_fp16: HTDemucs 6-stem fp16-weights ONNX (MIT, ~136 MB).
   - htdemucs_4s_fp16: HTDemucs 4-stem fp16-weights ONNX (MIT, ~166 MB).
 """
@@ -21,6 +23,24 @@ MODELS = {
         "filename": "basic_pitch_nmp.onnx",
         "license": "Apache-2.0",
         "approx_size": "~230 KB",
+    },
+    "htdemucs_6s_conv": {
+        "url": (
+            "https://huggingface.co/smank/htdemucs-onnx/resolve/main/"
+            "htdemucs_6s.onnx"
+        ),
+        "filename": "htdemucs_6s_conv.onnx",
+        "license": "MIT",
+        "approx_size": "~235 MB",
+    },
+    "htdemucs_6s_fp32": {
+        "url": (
+            "https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/"
+            "htdemucs_6s.onnx"
+        ),
+        "filename": "htdemucs_6s.onnx",
+        "license": "MIT",
+        "approx_size": "~258 MB",
     },
     "htdemucs_6s_fp16": {
         "url": (

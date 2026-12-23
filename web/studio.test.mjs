@@ -17,7 +17,7 @@ const [
   synth,
   pianoRoll,
   pcm,
-  { StemMixer },
+  { StemMixer, decodePcm16 },
   { describeDevices },
 ] = await Promise.all([
   server.ssrLoadModule('/src/api.ts'),
@@ -281,16 +281,33 @@ test('browser WAV upload keeps opposing stereo channels and fits ten minutes', a
   }
 });
 
-function mixerFixture() {
+function mixerFixture(withLimiter = false) {
   const sources = [];
   const gains = [];
+  const limiters = [];
   const ctx = {
     currentTime: 10,
+    ...(withLimiter ? {
+      createDynamicsCompressor() {
+        const node = {
+          threshold: { value: 0 }, knee: { value: 0 }, ratio: { value: 1 },
+          attack: { value: 0 }, release: { value: 0 },
+          connect(dest) { this.dest = dest; }, disconnect() { this.disconnected = true; },
+        };
+        limiters.push(node);
+        return node;
+      },
+    } : {}),
+    destination: { id: 'dest' },
     createGain() {
-      const gain = { value: 0, setValueAtTime() {}, cancelScheduledValues() {},
-        linearRampToValueAtTime(value, end) { this.value = value; this.end = end; } };
+      const gain = { value: 0, ramps: [],
+        setValueAtTime(v, t) { this.value = v; this.ramps.push(['set', v, t]); },
+        cancelScheduledValues() {},
+        linearRampToValueAtTime(value, end) {
+          this.value = value; this.end = end; this.ramps.push(['ramp', value, end]);
+        } };
       gains.push(gain);
-      return { gain, connect() {}, disconnect() {} };
+      return { gain, connect(dest) { this.dest = dest; }, disconnect() { this.disconnected = true; } };
     },
     createBuffer(channels, frames, rate) {
       const pcm = Array.from({ length: channels }, () => new Float32Array(frames));
@@ -298,7 +315,9 @@ function mixerFixture() {
     },
     createBufferSource() {
       const source = {
-        playbackRate: {}, connect() {}, disconnect() {},
+        playbackRate: {},
+        connect(dest) { this.dest = dest; },
+        disconnect() { this.disconnected = true; },
         start(when, skip) { this.when = when; this.skip = skip; },
         stop() { this.stopped = true; },
       };
@@ -310,11 +329,11 @@ function mixerFixture() {
   const audio = { currentTime: 2, duration: 21, playbackRate: 1.25, paused: false, readyState: 4 };
   const errors = [];
   const mixer = new StemMixer(ctx, audio, 7, () => {}, () => errors.push('failed'));
-  return { ctx, audio, errors, gains, mixer, sources };
+  return { ctx, audio, errors, gains, limiters, mixer, sources };
 }
 
 test('mixer streams only audible ranges with a shared clock, exact mute and seek cancellation', async t => {
-  const { ctx, audio, errors, gains, mixer, sources } = mixerFixture();
+  const { ctx, audio, errors, gains, limiters, mixer, sources } = mixerFixture(true);
   const frames = 8000 * audio.duration;
   const left = new Float32Array(frames).fill(0.5);
   const right = new Float32Array(frames).fill(-0.5);
@@ -322,8 +341,9 @@ test('mixer streams only audible ranges with a shared clock, exact mute and seek
   const requests = [];
   t.mock.method(globalThis, 'fetch', async (url, opts) => {
     const stem = new URL(url, 'http://localhost').searchParams.get('stem');
-    const [a, b] = opts.headers.Range.slice(6).split('-').map(Number);
-    requests.push({ stem, signal: opts.signal });
+    const [a, reqEnd] = opts.headers.Range.slice(6).split('-').map(Number);
+    const b = Math.min(reqEnd, file.byteLength - 1);
+    requests.push({ stem, start: a, end: b, signal: opts.signal });
     return new Response(file.slice(a, b + 1), { status: 206, headers: {
       'content-range': 'bytes ' + a + '-' + b + '/' + file.byteLength,
       etag: '"7-' + stem + '"',
@@ -336,14 +356,27 @@ test('mixer streams only audible ranges with a shared clock, exact mute and seek
   ctx.currentTime += 0.2;
   audio.currentTime += 0.25;
   await new Promise(setImmediate);
-  assert.equal(requests.length, 6); // Two headers, two windows per part.
+  assert.equal(requests.length, 4); // Single round-trip header+PCM, two windows per part.
+  assert.equal(requests[0].start, 0);
+  assert.equal(requests[1].start, 0);
   assert.ok(requests.every(r => r.stem !== 'vocals'));
+  assert.equal(limiters.length, 1);
+  assert.equal(limiters[0].threshold.value, -0.5);
+  assert.equal(limiters[0].ratio.value, 20);
+  assert.equal(limiters[0].knee.value, 0);
+  assert.equal(limiters[0].attack.value, 0.002);
   assert.equal(sources.length, 4);
   assert.equal(sources[0].when, sources[1].when);
   assert.equal(sources[0].skip, sources[1].skip);
   assert.ok(Math.abs(sources[0].skip - (2 + (sources[0].when - 10) * 1.25)) < 1e-8);
   assert.equal(sources[2].when, 10 + (8 - 2) / 1.25);
   assert.equal(sources[2].skip, 0);
+  // Per-source click-free fade-in applies only when skip > 0.
+  assert.ok(gains.length >= 5);
+  assert.deepEqual(gains[3].ramps[0], ['set', 0, sources[0].when]);
+  assert.equal(gains[3].ramps[1][0], 'ramp');
+  assert.equal(gains[3].ramps[1][1], 1);
+  assert.ok(Math.abs(gains[3].ramps[1][2] - (sources[0].when + 0.01)) < 1e-9);
   assert.equal(sources[0].buffer.getChannelData(1)[0], -0.5);
   mixer.setVolume('bass', 0);
   assert.equal(gains[1].value, 0);
@@ -368,6 +401,58 @@ test('mixer streams only audible ranges with a shared clock, exact mute and seek
   assert.equal(sources[5].buffer, sources[4].buffer);
   assert.equal(sources[5].playbackRate.value, 0.75);
   assert.deepEqual(errors, []);
+  mixer.close();
+});
+
+test('decodePcm16 fast Int16Array path matches DataView fallback bit-for-bit', () => {
+  const channels = 2;
+  const frames = 17;
+  const raw = new ArrayBuffer(1 + frames * channels * 2);
+  const view = new DataView(raw, 1);
+  for (let i = 0; i < frames * channels; ++i) {
+    view.setInt16(i * 2, (i * 1973 - 32768) % 65536 - 32768, true);
+  }
+  const aligned = new ArrayBuffer(frames * channels * 2);
+  new Uint8Array(aligned).set(new Uint8Array(raw, 1));
+  const makeBuf = () => {
+    const ch = Array.from({ length: channels }, () => new Float32Array(frames));
+    return { getChannelData: i => ch[i], ch };
+  };
+  const fastBuf = makeBuf();
+  const slowBuf = makeBuf();
+  decodePcm16(aligned, 0, channels, frames, fastBuf, false);
+  decodePcm16(raw, 1, channels, frames, slowBuf, true);
+  assert.deepEqual(fastBuf.ch[0], slowBuf.ch[0]);
+  assert.deepEqual(fastBuf.ch[1], slowBuf.ch[1]);
+});
+
+test('mixer drift tolerance uses 40 ms hysteresis without stuttering on one slow tick', async t => {
+  const { ctx, audio, mixer, sources } = mixerFixture();
+  const frames = 8000 * audio.duration;
+  const mono = new Float32Array(frames).fill(0.25);
+  const file = await pcm.encodeWavPcm16([[mono]], frames, 8000).arrayBuffer();
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    const stem = new URL(url, 'http://localhost').searchParams.get('stem');
+    const [a, reqEnd] = opts.headers.Range.slice(6).split('-').map(Number);
+    const b = Math.min(reqEnd, file.byteLength - 1);
+    return new Response(file.slice(a, b + 1), { status: 206, headers: {
+      'content-range': 'bytes ' + a + '-' + b + '/' + file.byteLength,
+      etag: '"7-' + stem + '"',
+    } });
+  });
+  audio.playbackRate = 1;
+  mixer.setVolume('bass', 1);
+  mixer.sync();
+  await new Promise(setImmediate);
+  assert.ok(sources.length >= 1);
+  const first = sources[0];
+  // Single 60 ms drift strike must NOT stop playback.
+  ctx.currentTime += 0.06;
+  mixer.sync();
+  assert.ok(!first.stopped);
+  // Second consecutive 60 ms drift strike MUST resync (stop + restart).
+  mixer.sync();
+  assert.ok(first.stopped);
   mixer.close();
 });
 

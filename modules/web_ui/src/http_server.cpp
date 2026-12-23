@@ -26,12 +26,15 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <list>
 #include <locale>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -58,6 +61,8 @@ constexpr int kHeaderTimeoutMs = 5000;
 constexpr int kBodyIdleTimeoutMs = 5000;
 constexpr int kAudioSendTimeoutMs = 15000;
 constexpr std::size_t kIoChunkBytes = 65536;
+constexpr std::size_t kLruPcmChunkBytes = 256u * 1024u;
+constexpr std::size_t kLruPcmMaxChunks = 64u;  // 16 MB cap across all stems.
 constexpr int kYtdlpTimeoutMs = 90000;
 constexpr int kSpotifyOembedTimeoutMs = 5500;
 constexpr std::size_t kSpotifyOembedMaxBytes = 262144u;
@@ -504,6 +509,119 @@ bool ReadExactBodyToString(SocketHandle sock, std::uint64_t content_len,
     const int n = RecvSomeEx(sock, buf, want, timeout_ms, &timed_out);
     if (n <= 0) return false;
     body->append(buf, static_cast<std::size_t>(n));
+  }
+  return true;
+}
+
+struct PcmChunkKey {
+  const WebServer* server = nullptr;
+  std::uint64_t rev = 0;
+  std::string stem;
+  std::size_t chunk_idx = 0;
+
+  bool operator==(const PcmChunkKey& o) const {
+    return server == o.server && rev == o.rev && chunk_idx == o.chunk_idx &&
+           stem == o.stem;
+  }
+};
+
+struct PcmChunkKeyHash {
+  std::size_t operator()(const PcmChunkKey& k) const {
+    std::size_t h = std::hash<const WebServer*>{}(k.server);
+    h ^= std::hash<std::uint64_t>{}(k.rev) + 0x9e3779b9u + (h << 6) + (h >> 2);
+    h ^= std::hash<std::string>{}(k.stem) + 0x9e3779b9u + (h << 6) + (h >> 2);
+    h ^= std::hash<std::size_t>{}(k.chunk_idx) + 0x9e3779b9u + (h << 6) +
+         (h >> 2);
+    return h;
+  }
+};
+
+class PcmChunkLruCache {
+ public:
+  using ChunkPtr = std::shared_ptr<const std::vector<std::uint8_t>>;
+
+  ChunkPtr Get(const PcmChunkKey& key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = index_.find(key);
+    if (it == index_.end()) return {};
+    items_.splice(items_.begin(), items_, it->second);
+    return it->second->second;
+  }
+
+  ChunkPtr Put(PcmChunkKey key, ChunkPtr data) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = index_.find(key);
+    if (it != index_.end()) {
+      items_.splice(items_.begin(), items_, it->second);
+      return it->second->second;
+    }
+    items_.emplace_front(std::move(key), std::move(data));
+    index_[items_.front().first] = items_.begin();
+    while (items_.size() > kLruPcmMaxChunks) {
+      index_.erase(items_.back().first);
+      items_.pop_back();
+    }
+    return items_.front().second;
+  }
+
+  void EraseServer(const WebServer* server) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto it = items_.begin(); it != items_.end();) {
+      if (it->first.server == server) {
+        index_.erase(it->first);
+        it = items_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+ private:
+  using List = std::list<std::pair<PcmChunkKey, ChunkPtr>>;
+  std::mutex mu_;
+  List items_;
+  std::unordered_map<PcmChunkKey, List::iterator, PcmChunkKeyHash> index_;
+};
+
+PcmChunkLruCache& GlobalPcmChunkCache() {
+  static PcmChunkLruCache cache;
+  return cache;
+}
+
+PcmChunkLruCache::ChunkPtr GetOrEncodePcmChunk(
+    const WebServer* server, std::uint64_t rev, const std::string& stem,
+    const overtone::core::AudioBuffer& audio, std::size_t chunk_idx,
+    std::size_t chunk_start, std::size_t chunk_len) {
+  PcmChunkKey key{server, rev, stem, chunk_idx};
+  if (auto cached = GlobalPcmChunkCache().Get(key)) return cached;
+  // Encode without holding the cache mutex so concurrent stems stay parallel.
+  auto encoded = std::make_shared<const std::vector<std::uint8_t>>(
+      overtone::core::EncodeWavPcm16Range(audio, chunk_start, chunk_len));
+  return GlobalPcmChunkCache().Put(std::move(key), std::move(encoded));
+}
+
+bool SendWavRangeViaLru(SocketHandle client, const WebServer* server,
+                        std::uint64_t rev, const std::string& stem,
+                        const overtone::core::AudioBuffer& audio,
+                        std::size_t total, std::size_t start, std::size_t len) {
+  std::size_t offset = start;
+  std::size_t remaining = len;
+  while (remaining > 0) {
+    const std::size_t chunk_idx = offset / kLruPcmChunkBytes;
+    const std::size_t chunk_start = chunk_idx * kLruPcmChunkBytes;
+    const std::size_t chunk_off = offset - chunk_start;
+    const std::size_t chunk_len =
+        std::min(kLruPcmChunkBytes, total - chunk_start);
+    const std::size_t copy_len = std::min(remaining, chunk_len - chunk_off);
+    auto chunk = GetOrEncodePcmChunk(server, rev, stem, audio, chunk_idx,
+                                     chunk_start, chunk_len);
+    if (!SendAll(client,
+                 reinterpret_cast<const char*>(chunk->data() + chunk_off),
+                 copy_len)) {
+      return false;
+    }
+    offset += copy_len;
+    remaining -= copy_len;
   }
   return true;
 }
@@ -1533,7 +1651,10 @@ WebServer::WebServer(std::shared_ptr<overtone::analysis::LiveAnalyzer> analyzer,
   }
 }
 
-WebServer::~WebServer() { Stop(); }
+WebServer::~WebServer() {
+  Stop();
+  GlobalPcmChunkCache().EraseServer(this);
+}
 
 bool WebServer::Start(std::string* out_error) {
   if (running_.load()) return true;
@@ -3020,18 +3141,14 @@ void WebServer::HandleAudioRequest(SocketHandle client, const HttpRequest& req,
     return;
   }
 
-  // Pin the analyzer, ETag revision and optional full-file cache together.
-  // Track changes swap analyzers, leaving the old audio immutable and alive
-  // through the last byte of any in-flight response.
+  // Pin the analyzer and ETag revision together. Track changes swap analyzers,
+  // leaving the old audio immutable and alive through the last response byte.
   std::uint64_t rev = 0;
   std::shared_ptr<const overtone::analysis::LiveAnalyzer> analyzer;
-  WavBytesPtr wav;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     rev = session_rev_;
     analyzer = active_analyzer_;
-    const auto it = stem_wav_cache_.find(stem);
-    if (it != stem_wav_cache_.end()) wav = it->second;
   }
   const std::string requested = req.QueryParam("g");
   if (!requested.empty() && requested != std::to_string(rev)) {
@@ -3066,7 +3183,7 @@ void WebServer::HandleAudioRequest(SocketHandle client, const HttpRequest& req,
   const std::string if_range = req.Header("if-range");
   std::string range_hdr = req.Header("range");
   if (!if_range.empty() && if_range != etag) range_hdr.clear();
-  const auto total = wav ? wav->size() : overtone::core::WavPcm16Size(*audio);
+  const auto total = overtone::core::WavPcm16Size(*audio);
   const ByteRange br = ParseHttpByteRange(range_hdr, total);
   if (br.has_range && !br.satisfiable) {
     SendHttpRaw(client, 416, "Range Not Satisfiable", "audio/wav", nullptr, 0,
@@ -3084,36 +3201,16 @@ void WebServer::HandleAudioRequest(SocketHandle client, const HttpRequest& req,
         head_only) {
       return;
     }
-    auto offset = static_cast<std::size_t>(br.start);
-    if (wav) {
-      SendAll(client, reinterpret_cast<const char*>(wav->data() + offset),
-              len);
-      return;
-    }
-    // Even an open-ended range uses bounded scratch space. No lock is held
-    // while writing a large response to a slow playback client.
-    constexpr std::size_t kChunkBytes = 1024 * 1024;
-    for (std::size_t remaining = len; remaining > 0;) {
-      const auto count = std::min(remaining, kChunkBytes);
-      const auto bytes =
-          overtone::core::EncodeWavPcm16Range(*audio, offset, count);
-      if (!SendAll(client, reinterpret_cast<const char*>(bytes.data()),
-                   count)) {
-        return;
-      }
-      remaining -= count;
-      offset += count;
-    }
+    SendWavRangeViaLru(client, this, rev, stem, *audio, total,
+                       static_cast<std::size_t>(br.start), len);
     return;
   }
-  if (!head_only && !wav) {
-    wav = std::make_shared<const std::vector<std::uint8_t>>(
-        overtone::core::EncodeWavPcm16(*audio));
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (session_rev_ == rev) stem_wav_cache_[stem] = wav;
+  if (!SendHttpRaw(client, 200, "OK", "audio/wav", nullptr, total, headers,
+                   false, kAudioCacheControl) ||
+      head_only) {
+    return;
   }
-  SendHttpRaw(client, 200, "OK", "audio/wav", wav ? wav->data() : nullptr,
-              total, headers, !head_only, kAudioCacheControl);
+  SendWavRangeViaLru(client, this, rev, stem, *audio, total, 0, total);
 }
 
 void WebServer::HandleUpload(SocketHandle client, const HttpRequest& req,

@@ -331,6 +331,8 @@ std::string DiscoverOnnxModelPath(bool is_separator,
   const std::vector<const char*> candidates =
       is_separator
           ? std::vector<const char*>{
+                "models/onnx/htdemucs_6s_conv.onnx",
+                "models/onnx/htdemucs_6s.onnx",
                 "models/onnx/htdemucs_6s_fp16weights.onnx",
                 "models/onnx/htdemucs_fp16weights.onnx"}
           : std::vector<const char*>{"models/onnx/basic_pitch_nmp.onnx"};

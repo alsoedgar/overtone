@@ -9,6 +9,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef OVT_USE_ONNXRUNTIME
@@ -38,6 +39,27 @@ inline std::string ToLowerAscii(std::string s) {
   });
   return s;
 }
+
+inline bool IsCpuDeviceOverride(std::string_view value) {
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.front()))) {
+    value.remove_prefix(1);
+  }
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.back()))) {
+    value.remove_suffix(1);
+  }
+  return ToLowerAscii(std::string(value)) == "cpu";
+}
+
+// Raised when a GPU provider returns degenerate all-zero output for a
+// non-silent input. Falls back this session to CPU without disabling the
+// accelerator globally for healthy peer models.
+class SilentGpuOutputError : public std::runtime_error {
+ public:
+  explicit SilentGpuOutputError(const std::string& message)
+      : std::runtime_error(message) {}
+};
 
 struct Provider {
   const char* runtime_name;
@@ -129,9 +151,16 @@ class ProviderSelection {
   template <class Open, class Run>
   auto Execute(Open open, Run run) {
     if (active_ == "CPU") return run();
+    bool record_global_failure = true;
     if (!failures_.Contains(active_)) {
       try {
         return run();
+      } catch (const SilentGpuOutputError& error) {
+        record_global_failure = false;
+        std::cerr << "ONNX " << active_
+                  << " returned silent output, retrying on CPU for this "
+                     "model: "
+                  << error.what() << '\n';
       } catch (const std::exception& error) {
         std::cerr << "ONNX " << active_
                   << " inference failed, retrying on CPU: " << error.what()
@@ -142,7 +171,7 @@ class ProviderSelection {
     open("CPU");
     active_ = "CPU";
     auto result = run();
-    failures_.Record(fallback_);
+    if (record_global_failure) failures_.Record(fallback_);
     return result;
   }
 
@@ -167,7 +196,7 @@ inline bool IsOnnxCpuForced() {
   const char* value = std::getenv("OVERTONE_ONNX_DEVICE");
   const std::string device = value ? value : "";
 #endif
-  return onnx_ep_detail::ToLowerAscii(device) == "cpu";
+  return onnx_ep_detail::IsCpuDeviceOverride(device);
 }
 
 inline std::vector<std::string> GetOnnxAvailableProviders() {

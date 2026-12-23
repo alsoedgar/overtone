@@ -27,8 +27,8 @@ class OnnxSession {
               bool is_separator = false)
       : env_(ORT_LOGGING_LEVEL_WARNING, name),
         path_(model_path),
-        is_separator_(is_separator),
         selection_(onnx_ep_detail::FailedProviders()) {
+    (void)is_separator;
     const bool cpu_only = IsOnnxCpuForced();
     const auto registered = cpu_only ? std::vector<std::string>{}
                                      : GetOnnxAvailableProviders();
@@ -52,15 +52,20 @@ class OnnxSession {
   std::vector<Ort::Value> Run(const char* const* input_names,
                               const Ort::Value* inputs, std::size_t input_count,
                               const char* const* output_names,
-                              std::size_t output_count) {
+                              std::size_t output_count,
+                              bool reject_all_zero_output = false) {
     std::lock_guard<std::mutex> lock(mutex_);
     return selection_.Execute(
         [this](const std::string& ep) { Open(ep); }, [&] {
           auto result = session_.Run(Ort::RunOptions{nullptr}, input_names,
                                      inputs, input_count, output_names,
                                      output_count);
-          // Some drivers can return NaNs without raising an ORT error.
-          // Retry this window before writing a corrupt stem or note track.
+          // Some drivers can return NaNs or literal zeros without raising an
+          // ORT error. Retry this window before writing a corrupt stem or note
+          // track.
+          const bool check_all_zero =
+              reject_all_zero_output && selection_.active() != "CPU";
+          bool any_output_nonzero = false;
           for (const auto& output : result) {
             const auto info = output.GetTensorTypeAndShapeInfo();
             const auto size = info.GetElementCount();
@@ -70,17 +75,47 @@ class OnnxSession {
                                    ORT_INVALID_GRAPH);
             }
             const float* data = output.GetTensorData<float>();
-            if (!data || !std::all_of(data, data + size, [](float x) {
-                  return std::isfinite(x);
-                })) {
+            if (!data) {
               throw Ort::Exception("Non-finite ONNX output", ORT_EP_FAIL);
             }
+            for (std::size_t i = 0; i < size; ++i) {
+              const float x = data[i];
+              if (!std::isfinite(x)) {
+                throw Ort::Exception("Non-finite ONNX output", ORT_EP_FAIL);
+              }
+              if (x != 0.0f) any_output_nonzero = true;
+            }
+          }
+          if (check_all_zero && !any_output_nonzero &&
+              HasInputSignal(inputs, input_count)) {
+            throw onnx_ep_detail::SilentGpuOutputError(
+                "All-zero ONNX output for non-silent input");
           }
           return result;
         });
   }
 
  private:
+  static bool HasInputSignal(const Ort::Value* inputs,
+                             std::size_t input_count) {
+    for (std::size_t i = 0; i < input_count; ++i) {
+      if (!inputs[i].IsTensor()) continue;
+      const auto info = inputs[i].GetTensorTypeAndShapeInfo();
+      if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+        continue;
+      }
+      const std::size_t size = info.GetElementCount();
+      const float* data = inputs[i].GetTensorData<float>();
+      if (!data || size == 0) continue;
+      if (std::any_of(data, data + size, [](float x) {
+            return std::isfinite(x) && std::abs(x) > 1e-6f;
+          })) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static Ort::SessionOptions Options() {
     Ort::SessionOptions opts;
     opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
@@ -90,15 +125,10 @@ class OnnxSession {
     return opts;
   }
 
-  Ort::SessionOptions DirectMlOptions() const {
+  static Ort::SessionOptions DirectMlOptions() {
     auto opts = Options();
     opts.DisableMemPattern();
     opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-    // One fused Demucs dispatch can exceed the Windows GPU timeout. Keep
-    // kernels separate for long waveform models without changing Basic Pitch.
-    if (is_separator_) {
-      opts.AddConfigEntry("ep.dml.disable_graph_fusion", "1");
-    }
     return opts;
   }
 
@@ -128,7 +158,6 @@ class OnnxSession {
 
   Ort::Env env_;
   std::filesystem::path path_;
-  const bool is_separator_;
   Ort::Session session_{nullptr};
   onnx_ep_detail::ProviderSelection selection_;
   mutable std::mutex mutex_;

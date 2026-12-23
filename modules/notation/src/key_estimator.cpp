@@ -1,25 +1,30 @@
 #include "overtone/notation/key_estimator.h"
 
-#include "overtone/core/dsp.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <vector>
+
+#include "overtone/core/dsp.h"
 
 namespace overtone::notation {
 namespace {
 
 // Krumhansl-Kessler (1990) probe-tone profiles rooted at C.
 constexpr std::array<double, 12> kMajorProfile = {
-    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88};
+    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+};
 constexpr std::array<double, 12> kMinorProfile = {
-    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17};
+    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+};
 
-// MusicXML circle-of-fifths values indexed by major tonic pitch class (C=0..B=11).
+// MusicXML circle-of-fifths values indexed by major tonic pitch class
+// (C=0..B=11).
 constexpr std::array<int, 12> kMajorFifths = {
-    0, -5, 2, -3, 4, -1, 6, 1, -4, 3, -2, 5};
+    0, -5, 2, -3, 4, -1, 6, 1, -4, 3, -2, 5,
+};
 
 double PearsonCorrelationRotated(const std::array<double, 12>& profile,
                                  const std::array<double, 12>& tmpl,
@@ -56,7 +61,8 @@ overtone::core::KeySignature ScoreChromaProfile(
 
   double best_r = -std::numeric_limits<double>::infinity();
   for (int tonic = 0; tonic < 12; ++tonic) {
-    const double r_maj = PearsonCorrelationRotated(chroma, kMajorProfile, tonic);
+    const double r_maj =
+        PearsonCorrelationRotated(chroma, kMajorProfile, tonic);
     if (r_maj > best_r) {
       best_r = r_maj;
       best.tonic_pitch_class = tonic;
@@ -65,7 +71,8 @@ overtone::core::KeySignature ScoreChromaProfile(
       best.correlation = r_maj;
     }
 
-    const double r_min = PearsonCorrelationRotated(chroma, kMinorProfile, tonic);
+    const double r_min =
+        PearsonCorrelationRotated(chroma, kMinorProfile, tonic);
     if (r_min > best_r) {
       best_r = r_min;
       best.tonic_pitch_class = tonic;
@@ -114,8 +121,8 @@ std::array<double, 12> ComputeChromaProfile(
       audio, fft_size, hop_size, overtone::core::WindowType::kHann);
   if (spec.num_frames <= 0 || spec.num_bins <= 1) return chroma;
 
-  const double bin_hz =
-      static_cast<double>(spec.sample_rate) / static_cast<double>(spec.fft_size);
+  const double bin_hz = static_cast<double>(spec.sample_rate) /
+                        static_cast<double>(spec.fft_size);
   const int b_min =
       std::max(1, static_cast<int>(std::floor(kMinHz / bin_hz)));
   const int b_max =
@@ -137,7 +144,8 @@ std::array<double, 12> ComputeChromaProfile(
   std::array<double, kNumMidi> midi_energy{};
   for (int b = b_min; b <= b_max; ++b) {
     const double cur = bin_mag_sum[static_cast<std::size_t>(b)];
-    const double prev = (b > 0) ? bin_mag_sum[static_cast<std::size_t>(b - 1)] : 0.0;
+    const double prev =
+        (b > 0) ? bin_mag_sum[static_cast<std::size_t>(b - 1)] : 0.0;
     const double next = (b + 1 < spec.num_bins)
                             ? bin_mag_sum[static_cast<std::size_t>(b + 1)]
                             : 0.0;

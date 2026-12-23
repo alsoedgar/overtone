@@ -9,6 +9,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace overtone::core {
@@ -24,10 +25,12 @@ constexpr std::uint16_t kFormatExtensible = 0xFFFEu;
 // KSDATAFORMAT_SUBTYPE_PCM and KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.
 constexpr std::array<std::uint8_t, 16> kSubFormatPcm = {
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+};
 constexpr std::array<std::uint8_t, 16> kSubFormatIeeeFloat = {
     0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+};
 
 std::uint16_t ReadU16Le(const std::uint8_t* p) {
   return static_cast<std::uint16_t>(p[0]) |
@@ -106,7 +109,8 @@ void ParseFmtChunk(const std::vector<std::uint8_t>& fmt, WavHeader& header) {
     }
     const std::uint16_t valid_bits = ReadU16Le(fmt.data() + 18);
     if (valid_bits != 0 && valid_bits > bits_per_sample) {
-      throw std::runtime_error("Invalid WAVE_FORMAT_EXTENSIBLE valid bit depth");
+      throw std::runtime_error(
+          "Invalid WAVE_FORMAT_EXTENSIBLE valid bit depth");
     }
     const std::uint8_t* subformat = fmt.data() + 24;
     if (std::memcmp(subformat, kSubFormatPcm.data(), kSubFormatPcm.size()) ==
@@ -164,7 +168,8 @@ void ValidateRemaining(std::uint64_t pos, std::uint64_t chunk_size,
   }
 }
 
-void ValidateWriteParams(const AudioBuffer& audio, std::uint16_t bytes_per_sample,
+void ValidateWriteParams(const AudioBuffer& audio,
+                         std::uint16_t bytes_per_sample,
                          const char* func_name) {
   if (audio.channels <= 0 || audio.channels > 65535 || audio.sample_rate <= 0) {
     throw std::invalid_argument(std::string("Invalid AudioBuffer for ") +
@@ -228,9 +233,10 @@ std::vector<std::uint8_t> EncodeWavPcm16Impl(const AudioBuffer& audio,
     const float s = audio.samples[i];
     const float clean = std::isfinite(s) ? s : 0.0f;
     const float clamped = std::clamp(clean, -1.0f, 1.0f);
-    const long scaled = std::lrintf(clamped * 32767.0f);
-    const std::int16_t pcm =
-        static_cast<std::int16_t>(std::clamp(scaled, -32768L, 32767L));
+    const std::int64_t scaled =
+        static_cast<std::int64_t>(std::llrintf(clamped * 32767.0f));
+    const std::int16_t pcm = static_cast<std::int16_t>(
+        std::clamp<std::int64_t>(scaled, -32768, 32767));
     AppendU16Le(out, static_cast<std::uint16_t>(pcm));
   }
   return out;
@@ -421,8 +427,9 @@ AudioBuffer ReadWav(const std::string& path) {
       }
       const std::uint64_t remaining = file_size - pos;
       const std::uint64_t bytes_to_read =
-          (chunk_size == kUnknownDataSize) ? remaining
-                                           : static_cast<std::uint64_t>(chunk_size);
+          (chunk_size == kUnknownDataSize)
+              ? remaining
+              : static_cast<std::uint64_t>(chunk_size);
       ValidateRemaining(pos, bytes_to_read, file_size,
                         "WAV data chunk exceeds file size");
       if (bytes_to_read > kMaxWavDataBytes) {

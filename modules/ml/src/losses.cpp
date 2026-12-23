@@ -95,7 +95,8 @@ float BinaryCrossEntropyLoss(const Tensor& probs, const Tensor& target,
 
   double sum = 0.0;
   for (std::size_t i = 0; i < count; ++i) {
-    const double p = std::clamp(static_cast<double>(probs.data[i]), eps_d, hi_d);
+    const double p =
+        std::clamp(static_cast<double>(probs.data[i]), eps_d, hi_d);
     const double y = static_cast<double>(target.data[i]);
     sum -= y * std::log(p) + (1.0 - y) * std::log(1.0 - p);
     d_probs.data[i] =

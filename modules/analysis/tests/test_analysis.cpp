@@ -1,13 +1,14 @@
-#include "overtone/analysis/json_writer.h"
-#include "overtone/analysis/live_analyzer.h"
-#include "overtone/core/synth.h"
-#include "overtone/test/check.h"
-
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
 #include <vector>
+
+#include "overtone/analysis/json_writer.h"
+#include "overtone/analysis/live_analyzer.h"
+#include "overtone/core/synth.h"
+#include "overtone/test/check.h"
 
 OVT_TEST(LiveAnalyzerSnapshotAndJson) {
   constexpr int kSampleRate = 16000;
@@ -29,7 +30,8 @@ OVT_TEST(LiveAnalyzerSnapshotAndJson) {
 
   overtone::analysis::LiveAnalyzer analyzer(audio, cfg);
   OVT_EXPECT_NEAR(analyzer.duration_sec(), 2.0, 1e-3);
-  OVT_EXPECT_TRUE(analyzer.musicxml().find("version=\"4.0\"") != std::string::npos);
+  OVT_EXPECT_TRUE(analyzer.musicxml().find("version=\"4.0\"") !=
+                  std::string::npos);
 
   const auto snap = analyzer.AnalyzeFrame(0.4, 3);
   OVT_EXPECT_EQ(snap.frame_index, std::uint64_t{3});
@@ -174,9 +176,10 @@ OVT_TEST(TabNotesToNoteEventsPiecewiseRoundtrip) {
   const std::vector<overtone::core::TabNote> tabs = {
       {1, 3, 0, 2, 3, 0.75f},
       {3, 2, 0, 6, 0, 0.5f},
-      {0, 2, 0, 0, 2, 0.5f},  // Invalid string number; skipped.
+      {0, 2, 0, 0, 2, 0.5f},   // Invalid string number; skipped.
       {1, -1, 0, 0, 2, 0.5f},  // Negative fret; skipped.
-      {1, analyzer.max_fret() + 1, 0, 0, 2, 0.5f},  // Out-of-range fret; skipped.
+      {1, analyzer.max_fret() + 1, 0, 0, 2,
+       0.5f},  // Out-of-range fret; skipped.
   };
 
   const auto events = analyzer.TabNotesToNoteEvents(tabs);
@@ -218,14 +221,26 @@ OVT_TEST(ApplyEditedNotesModesAndChords) {
   const double orig_duration = analyzer.duration_sec();
   const auto& open = analyzer.tuning().open_midi;
 
-  // Explicit tab preservation with resolve_tab=false and last-write-wins dedupe.
+  // Explicit tab preservation with resolve_tab=false and last-write-wins
+  // dedupe.
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const std::vector<overtone::core::NoteEvent> edited_notes = {
       {nan, 0.5, 60, 0.5f, 0.5f, "", {}},
       {0.0, 0.0, 62, 0.5f, 0.5f, "", {}},
-      {analyzer.TickToSec(0), analyzer.TickToSec(4), 64, 1.5f, -0.2f, "",
+      {analyzer.TickToSec(0),
+       analyzer.TickToSec(4),
+       64,
+       1.5f,
+       -0.2f,
+       "",
        {{nan, 10.0}, {analyzer.TickToSec(8), 25.0}}},
-      {analyzer.TickToSec(0), analyzer.TickToSec(4), 59, 0.7f, 0.8f, "custom", {}},
+      {analyzer.TickToSec(0),
+       analyzer.TickToSec(4),
+       59,
+       0.7f,
+       0.8f,
+       "custom",
+       {}},
   };
   const std::vector<overtone::core::TabNote> explicit_tabs = {
       {2, 5, 0, 0, 4, 0.5f},   // Replaced by next entry at (0, string 2).

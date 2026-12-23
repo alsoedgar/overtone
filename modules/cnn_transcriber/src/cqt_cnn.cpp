@@ -1,11 +1,13 @@
 #include "overtone/cnn_transcriber/cqt_cnn.h"
 
-#include "overtone/ml/serialization.h"
-
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <vector>
+
+#include "overtone/ml/serialization.h"
 
 namespace overtone::cnn_transcriber {
 namespace {
@@ -32,7 +34,8 @@ void ValidateConfig(const CqtCnnConfig& config) {
     throw std::invalid_argument(
         "CqtCnnConfig: context_frames must be a positive odd integer.");
   }
-  if (!std::isfinite(config.log_compression) || config.log_compression <= 0.0f) {
+  if (!std::isfinite(config.log_compression) ||
+      config.log_compression <= 0.0f) {
     throw std::invalid_argument(
         "CqtCnnConfig: log_compression must be finite and positive.");
   }
@@ -103,7 +106,8 @@ overtone::spectral::CqtConfig MakeCqtConfig(const CqtCnnConfig& config) {
   cqt_cfg.sample_rate = config.sample_rate;
   cqt_cfg.hop_size = config.hop_size;
   cqt_cfg.min_midi = config.min_midi;
-  // Include one extra octave so every target pitch has a valid 2nd harmonic bin.
+  // Include one extra octave so every target pitch has a valid 2nd harmonic
+  // bin.
   cqt_cfg.num_semitones = config.num_pitches + 12;
   cqt_cfg.bins_per_semitone = config.bins_per_semitone;
   cqt_cfg.sparsity_threshold = 0.005f;
@@ -252,7 +256,8 @@ overtone::ml::Tensor BuildContextBatch(const CqtFeatureSet& features,
 
 float WeightedBceWithLogitsLoss(const overtone::ml::Tensor& logits,
                                 const overtone::ml::Tensor& target,
-                                overtone::ml::Tensor& d_logits, float pos_weight) {
+                                overtone::ml::Tensor& d_logits,
+                                float pos_weight) {
   if (!std::isfinite(pos_weight) || pos_weight <= 0.0f) {
     throw std::invalid_argument(
         "WeightedBceWithLogitsLoss: pos_weight must be finite and positive.");
@@ -367,15 +372,18 @@ overtone::ml::Tensor CqtPitchOnsetCnn::Backward(
         "CqtPitchOnsetCnn::Backward called before Forward.");
   }
 
-  const overtone::ml::Tensor d_h3_from_frame = frame_head_.Backward(d_frame_logits);
-  const overtone::ml::Tensor d_h3_from_onset = onset_head_.Backward(d_onset_logits);
+  const overtone::ml::Tensor d_h3_from_frame =
+      frame_head_.Backward(d_frame_logits);
+  const overtone::ml::Tensor d_h3_from_onset =
+      onset_head_.Backward(d_onset_logits);
 
   overtone::ml::Tensor d_h3_center(cached_n_, kConv3Channels, cached_h_, 1);
   for (std::size_t i = 0; i < d_h3_center.data.size(); ++i) {
     d_h3_center.data[i] = d_h3_from_frame.data[i] + d_h3_from_onset.data[i];
   }
 
-  overtone::ml::Tensor d_h3_full(cached_n_, kConv3Channels, cached_h_, cached_w_);
+  overtone::ml::Tensor d_h3_full(cached_n_, kConv3Channels, cached_h_,
+                                 cached_w_);
   AccumulateColumnsGrad(d_h3_center, cached_center_w_, d_h3_full);
 
   const overtone::ml::Tensor d_h2_main =
@@ -519,10 +527,9 @@ void CqtPitchOnsetCnn::LoadWeights(const std::string& path) {
   overtone::ml::LoadWeights(path, params);
 }
 
-std::vector<overtone::core::NoteEvent> DecodeNotes(const CnnPrediction& prediction,
-                                              const CqtFeatureSet& features,
-                                              const CqtCnnConfig& config,
-                                              const std::string& instrument) {
+std::vector<overtone::core::NoteEvent> DecodeNotes(
+    const CnnPrediction& prediction, const CqtFeatureSet& features,
+    const CqtCnnConfig& config, const std::string& instrument) {
   std::vector<overtone::core::NoteEvent> notes;
   const int num_frames = prediction.num_frames;
   const int num_pitches = prediction.num_pitches;
@@ -618,7 +625,8 @@ std::vector<overtone::core::NoteEvent> DecodeNotes(const CnnPrediction& predicti
       const float mean_frame_prob =
           frame_prob_sum / static_cast<float>(active_count);
       const float onset_conf = prediction.onset_prob(onset_t, p);
-      const float vel = std::clamp(note_peak_mag * inv_peak, kMinVelocity, 1.0f);
+      const float vel =
+          std::clamp(note_peak_mag * inv_peak, kMinVelocity, 1.0f);
 
       overtone::core::NoteEvent ev;
       ev.start_sec = start_sec;
@@ -633,7 +641,8 @@ std::vector<overtone::core::NoteEvent> DecodeNotes(const CnnPrediction& predicti
   }
 
   std::sort(notes.begin(), notes.end(),
-            [](const overtone::core::NoteEvent& a, const overtone::core::NoteEvent& b) {
+            [](const overtone::core::NoteEvent& a,
+               const overtone::core::NoteEvent& b) {
               if (a.start_sec != b.start_sec) {
                 return a.start_sec < b.start_sec;
               }
@@ -645,7 +654,8 @@ std::vector<overtone::core::NoteEvent> DecodeNotes(const CnnPrediction& predicti
 CqtCnnTranscriber::CqtCnnTranscriber(const CqtCnnConfig& config)
     : config_(config),
       kernel_bank_(MakeCqtConfig(config), 1.0),
-      model_(config) {}
+      model_(config) {
+}
 
 CqtCnnTranscriber::CqtCnnTranscriber(const std::string& weights_path,
                                      const CqtCnnConfig& config)
@@ -658,7 +668,8 @@ void CqtCnnTranscriber::LoadWeights(const std::string& weights_path) {
 }
 
 std::vector<overtone::core::NoteEvent> CqtCnnTranscriber::Transcribe(
-    const overtone::core::AudioBuffer& audio, const std::string& instrument) const {
+    const overtone::core::AudioBuffer& audio,
+    const std::string& instrument) const {
   if (audio.empty()) {
     return {};
   }

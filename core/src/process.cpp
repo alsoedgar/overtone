@@ -20,14 +20,15 @@
 #endif
 #include <windows.h>
 #else
-#include <cerrno>
-#include <csignal>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <cerrno>
+#include <csignal>
 #endif
 
 namespace overtone::core {
@@ -416,7 +417,8 @@ ProcessResult RunProcess(const std::string& executable,
   sa.lpSecurityDescriptor = nullptr;
   sa.bInheritHandle = TRUE;
 
-  const bool has_stdin = options.stdin_data != nullptr && options.stdin_size > 0;
+  const bool has_stdin =
+      options.stdin_data != nullptr && options.stdin_size > 0;
   UniqueHandle stdin_read;
   UniqueHandle stdin_write;
   if (has_stdin) {
@@ -633,7 +635,8 @@ ProcessResult RunProcess(const std::string& executable,
   UniqueFd exec_err_write(exec_err_fds[1]);
   fcntl(exec_err_write.get(), F_SETFD, FD_CLOEXEC);
 
-  const bool has_stdin = options.stdin_data != nullptr && options.stdin_size > 0;
+  const bool has_stdin =
+      options.stdin_data != nullptr && options.stdin_size > 0;
   int stdin_fds[2] = {-1, -1};
   if (has_stdin && pipe(stdin_fds) != 0) return result;
   UniqueFd stdin_read(stdin_fds[0]);
@@ -798,8 +801,8 @@ ProcessResult RunProcess(const std::string& executable,
           const std::size_t chunk =
               std::min<std::size_t>(kPipeChunkBytes,
                                     options.stdin_size - stdin_offset);
-          const ssize_t written =
-              write(stdin_write.get(), options.stdin_data + stdin_offset, chunk);
+          const ssize_t written = write(
+              stdin_write.get(), options.stdin_data + stdin_offset, chunk);
           if (written < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;

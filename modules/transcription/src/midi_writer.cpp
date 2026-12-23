@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace overtone::transcription {
@@ -116,8 +117,8 @@ std::vector<uint8_t> RenderMidiBytes(
     const uint8_t velocity = static_cast<uint8_t>(std::clamp<int>(
         static_cast<int>(std::llround(safe_vel * 127.0f)), 1, 127));
 
-    events.push_back(MidiEvent{
-        start_tick, 3, static_cast<uint8_t>(0x90u | ch), pitch, velocity, true});
+    events.push_back(MidiEvent{start_tick, 3, static_cast<uint8_t>(0x90u | ch),
+                               pitch, velocity, true});
     events.push_back(MidiEvent{
         end_tick, 0, static_cast<uint8_t>(0x80u | ch), pitch, 0x00u, true});
 
@@ -130,8 +131,8 @@ std::vector<uint8_t> RenderMidiBytes(
         const uint32_t raw_bend = ToClampedTick(pb.time_sec * ticks_per_sec);
         const uint32_t bend_tick = std::clamp(raw_bend, start_tick, end_tick);
         const double norm = std::clamp(pb.cents / max_cents, -1.0, 1.0);
-        const uint16_t val14 = static_cast<uint16_t>(
-            std::clamp<long long>(std::llround(8192.0 + norm * 8191.0), 0, 16383));
+        const uint16_t val14 = static_cast<uint16_t>(std::clamp<std::int64_t>(
+            std::llround(8192.0 + norm * 8191.0), 0, 16383));
         AppendPitchBend(events, bend_tick, 2, ch, val14);
         emitted_bend = true;
       }
@@ -182,8 +183,8 @@ std::vector<uint8_t> RenderMidiBytes(
   // Emit RPN 0,0 pitch-bend sensitivity when non-default range is used.
   if (any_pitch_bends && options.pitch_bend_range_semitones != 2) {
     const uint8_t cc_status = static_cast<uint8_t>(0xB0u | ch);
-    const uint8_t semi =
-        static_cast<uint8_t>(std::clamp(options.pitch_bend_range_semitones, 1, 127));
+    const uint8_t semi = static_cast<uint8_t>(
+        std::clamp(options.pitch_bend_range_semitones, 1, 127));
     const uint8_t rpn[6][2] = {{101u, 0u}, {100u, 0u},   {6u, semi},
                                {38u, 0u},  {101u, 127u}, {100u, 127u}};
     for (const auto& pair : rpn) {

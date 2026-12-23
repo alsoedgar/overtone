@@ -4,6 +4,8 @@
 #include <cmath>
 #include <numbers>
 #include <random>
+#include <string>
+#include <vector>
 
 namespace overtone::core {
 namespace {
@@ -31,8 +33,8 @@ AudioBuffer SynthNotes(const std::vector<SynthNoteSpec>& notes, int sample_rate,
     const std::size_t f0 = static_cast<std::size_t>(
         std::max(0.0, n.start_sec) * static_cast<double>(sample_rate));
     const std::size_t f1 = std::min(
-        total_frames, static_cast<std::size_t>(
-                          std::ceil(n.end_sec * static_cast<double>(sample_rate))));
+        total_frames, static_cast<std::size_t>(std::ceil(
+                          n.end_sec * static_cast<double>(sample_rate))));
     if (f1 <= f0) continue;
 
     const double f_hz = MidiToHz(static_cast<double>(n.midi_pitch));
@@ -54,7 +56,8 @@ AudioBuffer SynthNotes(const std::vector<SynthNoteSpec>& notes, int sample_rate,
         static_cast<std::size_t>(0.025 * static_cast<double>(sample_rate)));
 
     for (std::size_t i = 0; i < len; ++i) {
-      const double t = static_cast<double>(i) / static_cast<double>(sample_rate);
+      const double t =
+          static_cast<double>(i) / static_cast<double>(sample_rate);
       double env = 1.0;
       if (attack > 0 && i < attack) {
         env = static_cast<double>(i) / static_cast<double>(attack);
@@ -103,8 +106,8 @@ void AddDrumHit(AudioBuffer& buffer, double time_sec, const std::string& kind,
       s = static_cast<float>(std::sin(phase) * std::exp(-28.0 * t));
     } else if (kind == "snare") {
       const float noise = dist(rng);
-      const float body =
-          static_cast<float>(std::sin(kTwoPi * 190.0 * t) * std::exp(-35.0 * t));
+      const float body = static_cast<float>(std::sin(kTwoPi * 190.0 * t) *
+                                            std::exp(-35.0 * t));
       s = (0.75f * noise * static_cast<float>(std::exp(-32.0 * t))) +
           0.35f * body;
     } else {

@@ -10,6 +10,8 @@
 #include <mutex>
 #include <numbers>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace overtone::core {
 namespace {
@@ -85,7 +87,8 @@ std::vector<float> MakeWindow(int size, WindowType type, bool periodic) {
 
 FftPlan::FftPlan(std::size_t size) : n_(size) {
   if (!IsPowerOfTwo(size)) {
-    throw std::invalid_argument("FftPlan requires a positive power-of-two size");
+    throw std::invalid_argument(
+        "FftPlan requires a positive power-of-two size");
   }
 
   bit_rev_.assign(n_, 0);
@@ -332,7 +335,8 @@ void FftInPlace(std::vector<std::complex<float>>& buf, bool inverse) {
 Spectrogram Stft(const AudioBuffer& input, int fft_size, int hop_size,
                  WindowType window_type) {
   if (fft_size <= 0 || !IsPowerOfTwo(static_cast<std::size_t>(fft_size))) {
-    throw std::invalid_argument("Stft fft_size must be a positive power of two");
+    throw std::invalid_argument(
+        "Stft fft_size must be a positive power of two");
   }
   if (hop_size <= 0) {
     throw std::invalid_argument("Stft hop_size must be positive");
@@ -475,7 +479,8 @@ std::vector<float> ResampleLinear(const std::vector<float>& input, int src_sr,
   if (input.empty() || src_sr <= 0 || dst_sr <= 0) return {};
   if (src_sr == dst_sr) return input;
 
-  const double ratio = static_cast<double>(src_sr) / static_cast<double>(dst_sr);
+  const double ratio =
+      static_cast<double>(src_sr) / static_cast<double>(dst_sr);
   const std::size_t out_len = std::max<std::size_t>(
       1, static_cast<std::size_t>(
              std::llround(static_cast<double>(input.size()) / ratio)));
@@ -516,7 +521,8 @@ AudioBuffer ResampleAudio(const AudioBuffer& input, int dst_sr) {
              static_cast<double>(input.sample_rate))
           : 0.90;
   const double kernel_radius = static_cast<double>(kSincHalfTaps) / cutoff;
-  const std::int64_t max_taps = static_cast<std::int64_t>(std::ceil(kernel_radius));
+  const std::int64_t max_taps =
+      static_cast<std::int64_t>(std::ceil(kernel_radius));
   const std::size_t taps_per_phase = static_cast<std::size_t>(2 * max_taps + 1);
   const std::size_t table_entries =
       static_cast<std::size_t>(kResamplePhases + 1) * taps_per_phase;
@@ -567,8 +573,8 @@ AudioBuffer ResampleAudio(const AudioBuffer& input, int dst_sr) {
       for (std::int64_t k = k_start; k <= k_end; ++k) {
         const std::size_t t = static_cast<std::size_t>(k + max_taps);
         const float w = row0[t] * one_minus_alpha + row1[t] * alpha;
-        const float* in_frame =
-            input.samples.data() + static_cast<std::size_t>(c_int + k) * ch_size;
+        const float* in_frame = input.samples.data() +
+                                static_cast<std::size_t>(c_int + k) * ch_size;
         for (int ch = 0; ch < ch_count; ++ch) {
           acc[ch] += in_frame[ch] * w;
         }

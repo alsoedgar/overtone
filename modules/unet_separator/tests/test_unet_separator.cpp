@@ -1,14 +1,17 @@
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <filesystem>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "dataset.h"
 #include "overtone/ml/losses.h"
 #include "overtone/ml/optimizer.h"
 #include "overtone/test/check.h"
 #include "overtone/unet_separator/spectral_unet.h"
-
-#include <cmath>
-#include <cstddef>
-#include <filesystem>
-#include <random>
-#include <vector>
 
 namespace {
 
@@ -161,7 +164,8 @@ OVT_TEST(unet_short_training_decreases_loss_and_lifts_val_accuracy) {
   };
 
   const std::vector<SpectralPatchSample> train_patches =
-      ExtractPatchesFromClips(train_clips, config, mapping, config.patch_frames);
+      ExtractPatchesFromClips(train_clips, config, mapping,
+                              config.patch_frames);
   const std::vector<SpectralPatchSample> val_patches =
       ExtractPatchesFromClips(val_clips, config, mapping, config.patch_frames);
   OVT_EXPECT_TRUE(train_patches.size() >= 6);

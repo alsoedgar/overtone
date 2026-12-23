@@ -1,10 +1,3 @@
-#include "overtone/core/dsp.h"
-#include "overtone/core/synth.h"
-#include "overtone/core/types.h"
-#include "overtone/separation/hpss_separator.h"
-#include "overtone/separation/onnx_demucs_separator.h"
-#include "overtone/test/check.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -12,7 +5,15 @@
 #include <numbers>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
+
+#include "overtone/core/dsp.h"
+#include "overtone/core/synth.h"
+#include "overtone/core/types.h"
+#include "overtone/separation/hpss_separator.h"
+#include "overtone/separation/onnx_demucs_separator.h"
+#include "overtone/test/check.h"
 
 using overtone::core::AddDrumHit;
 using overtone::core::AudioBuffer;
@@ -231,7 +232,8 @@ OVT_TEST(mixed_signal_reconstruction_and_stem_routing) {
   OVT_EXPECT_TRUE(e_vocal > tone_power(stems.other, mid_f0));
 
   // Verify broadband snare transient spikes strongly in drums relative to a
-  // drum-free segment and dominates high-frequency residual energy across stems.
+  // drum-free segment and dominates high-frequency residual energy across
+  // stems.
   const AudioBuffer snare_d = stems.drums.Slice(0.75, 0.82);
   const AudioBuffer quiet_d = stems.drums.Slice(0.55, 0.62);
   const AudioBuffer snare_v = stems.vocals.Slice(0.75, 0.82);
@@ -280,7 +282,8 @@ OVT_TEST(stereo_center_vs_side_vocal_routing) {
   const StemSet hard_stems = sep.Separate(hard_left);
 
   // Center harmonic melody strongly favors vocals over other.
-  OVT_EXPECT_TRUE(EnergyDbRatio(center_stems.vocals, center_stems.other) > 10.0);
+  OVT_EXPECT_TRUE(EnergyDbRatio(center_stems.vocals, center_stems.other) >
+                  10.0);
   // Pure side harmonic component strongly favors other over vocals.
   OVT_EXPECT_TRUE(EnergyDbRatio(side_stems.other, side_stems.vocals) > 10.0);
   // Hard-panned routes substantially more energy to other than center does.
@@ -430,14 +433,17 @@ OVT_TEST(diagnostics_report_ratios_flatness_and_optional_masks) {
 
   OVT_EXPECT_EQ(tone_diag.stems.vocals.samples.size(),
                 direct_stems.vocals.samples.size());
-  OVT_EXPECT_NEAR(RelativeResidualRms(direct_stems.vocals, tone_diag.stems.vocals),
-                  0.0, 1e-6);
+  OVT_EXPECT_NEAR(
+      RelativeResidualRms(direct_stems.vocals, tone_diag.stems.vocals), 0.0,
+      1e-6);
   OVT_EXPECT_NEAR(RelativeResidualRms(direct_stems.bass, tone_diag.stems.bass),
                   0.0, 1e-6);
-  OVT_EXPECT_NEAR(RelativeResidualRms(direct_stems.drums, tone_diag.stems.drums),
-                  0.0, 1e-6);
-  OVT_EXPECT_NEAR(RelativeResidualRms(direct_stems.other, tone_diag.stems.other),
-                  0.0, 1e-6);
+  OVT_EXPECT_NEAR(
+      RelativeResidualRms(direct_stems.drums, tone_diag.stems.drums), 0.0,
+      1e-6);
+  OVT_EXPECT_NEAR(
+      RelativeResidualRms(direct_stems.other, tone_diag.stems.other), 0.0,
+      1e-6);
 
   OVT_EXPECT_TRUE(tone_diag.num_frames > 0);
   OVT_EXPECT_EQ(tone_diag.num_bins, sep.config().fft_size / 2 + 1);
@@ -556,8 +562,9 @@ OVT_TEST(sliding_window_median_matches_reference_compute_median) {
       for (int b = 0; b < diag.num_bins; ++b) {
         scratch.clear();
         for (int fk = f0; fk <= f1; ++fk) {
-          scratch.push_back(diag.joint_mag[static_cast<std::size_t>(fk) * bins_sz +
-                                           static_cast<std::size_t>(b)]);
+          scratch.push_back(
+              diag.joint_mag[static_cast<std::size_t>(fk) * bins_sz +
+                             static_cast<std::size_t>(b)]);
         }
         const float h_med = ComputeMedian(scratch);
 
@@ -574,8 +581,8 @@ OVT_TEST(sliding_window_median_matches_reference_compute_median) {
         const double sum = hp + pp;
         const float ref_mask =
             (sum > 1e-30) ? static_cast<float>(hp / sum) : 0.5f;
-        const float err = std::abs(diag.mask_h[row + static_cast<std::size_t>(b)] -
-                                   ref_mask);
+        const float err =
+            std::abs(diag.mask_h[row + static_cast<std::size_t>(b)] - ref_mask);
         if (err > max_err) max_err = err;
       }
     }

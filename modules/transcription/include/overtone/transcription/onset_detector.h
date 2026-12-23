@@ -1,9 +1,10 @@
 #ifndef OVT_TRANSCRIPTION_ONSET_DETECTOR_H_
 #define OVT_TRANSCRIPTION_ONSET_DETECTOR_H_
 
-#include "overtone/core/types.h"
 
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::transcription {
 

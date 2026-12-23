@@ -1,12 +1,14 @@
 #include "dataset.h"
 
-#include "overtone/core/synth.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <numbers>
 #include <random>
+#include <utility>
+#include <vector>
+
+#include "overtone/core/synth.h"
 
 namespace overtone::cnn_transcriber {
 namespace {
@@ -31,12 +33,11 @@ struct RichNoteSpec {
   bool random_phase = false;
 };
 
-overtone::core::AudioBuffer RenderClipAudio(const std::vector<RichNoteSpec>& notes,
-                                       int sample_rate,
-                                       double duration_sec,
-                                       std::mt19937& rng) {
-  const std::size_t total_frames = static_cast<std::size_t>(
-      std::ceil(std::max(0.0, duration_sec) * static_cast<double>(sample_rate)));
+overtone::core::AudioBuffer RenderClipAudio(
+    const std::vector<RichNoteSpec>& notes, int sample_rate,
+    double duration_sec, std::mt19937& rng) {
+  const std::size_t total_frames = static_cast<std::size_t>(std::ceil(
+      std::max(0.0, duration_sec) * static_cast<double>(sample_rate)));
   overtone::core::AudioBuffer out;
   out.sample_rate = sample_rate;
   out.channels = 1;
@@ -52,14 +53,14 @@ overtone::core::AudioBuffer RenderClipAudio(const std::vector<RichNoteSpec>& not
     const std::size_t f0 = static_cast<std::size_t>(
         std::max(0.0, n.start_sec) * static_cast<double>(sample_rate));
     const std::size_t f1 = std::min(
-        total_frames,
-        static_cast<std::size_t>(std::ceil(n.end_sec * static_cast<double>(sample_rate))));
+        total_frames, static_cast<std::size_t>(std::ceil(
+                          n.end_sec * static_cast<double>(sample_rate))));
     if (f1 <= f0) {
       continue;
     }
 
-    const double f_hz =
-        overtone::core::MidiToHz(static_cast<double>(n.midi_pitch) + n.detune_cents / 100.0);
+    const double f_hz = overtone::core::MidiToHz(
+        static_cast<double>(n.midi_pitch) + n.detune_cents / 100.0);
     const int max_h = std::max(1, n.num_harmonics);
 
     std::vector<double> weights;
@@ -72,9 +73,10 @@ overtone::core::AudioBuffer RenderClipAudio(const std::vector<RichNoteSpec>& not
       if (f_hz * static_cast<double>(h) >= nyquist) {
         break;
       }
-      const double w = n.exponential_decay
-                           ? std::pow(n.decay_param, static_cast<double>(h - 1))
-                           : (1.0 / std::pow(static_cast<double>(h), n.decay_param));
+      const double w =
+          n.exponential_decay
+              ? std::pow(n.decay_param, static_cast<double>(h - 1))
+              : (1.0 / std::pow(static_cast<double>(h), n.decay_param));
       weights.push_back(w);
       phases.push_back(n.random_phase ? phase_dist(rng) : 0.0);
       wsum += w;
@@ -85,17 +87,19 @@ overtone::core::AudioBuffer RenderClipAudio(const std::vector<RichNoteSpec>& not
 
     const std::size_t len = f1 - f0;
     const std::size_t attack = std::min<std::size_t>(
-        len / 3 + 1,
-        static_cast<std::size_t>(n.attack_sec * static_cast<double>(sample_rate)));
+        len / 3 + 1, static_cast<std::size_t>(
+                         n.attack_sec * static_cast<double>(sample_rate)));
     const std::size_t release = std::min<std::size_t>(
-        len / 2 + 1,
-        static_cast<std::size_t>(n.release_sec * static_cast<double>(sample_rate)));
+        len / 2 + 1, static_cast<std::size_t>(
+                         n.release_sec * static_cast<double>(sample_rate)));
     const std::size_t decay = std::min<std::size_t>(
         (len > attack + release) ? (len - attack - release) : 0,
-        static_cast<std::size_t>(n.decay_sec * static_cast<double>(sample_rate)));
+        static_cast<std::size_t>(n.decay_sec *
+                                 static_cast<double>(sample_rate)));
 
     for (std::size_t i = 0; i < len; ++i) {
-      const double t = static_cast<double>(i) / static_cast<double>(sample_rate);
+      const double t =
+          static_cast<double>(i) / static_cast<double>(sample_rate);
       double env = n.sustain_level;
       if (attack > 0 && i < attack) {
         env = static_cast<double>(i) / static_cast<double>(attack);
@@ -115,8 +119,8 @@ overtone::core::AudioBuffer RenderClipAudio(const std::vector<RichNoteSpec>& not
         const double fh = f_hz * static_cast<double>(h_idx + 1);
         v += weights[h_idx] * std::sin(kTwoPi * fh * t + phases[h_idx]);
       }
-      out.samples[f0 + i] +=
-          static_cast<float>((v / wsum) * env * static_cast<double>(n.amplitude));
+      out.samples[f0 + i] += static_cast<float>(
+          (v / wsum) * env * static_cast<double>(n.amplitude));
     }
   }
 
@@ -197,7 +201,9 @@ RichNoteSpec SampleNoteTimbre(double start_sec, double end_sec, int midi_pitch,
   return r;
 }
 
-double SafeDiv(double num, double den) { return (den > 0.0) ? (num / den) : 0.0; }
+double SafeDiv(double num, double den) {
+  return (den > 0.0) ? (num / den) : 0.0;
+}
 
 double ComputeF1(double p, double r) {
   return (p + r > 0.0) ? (2.0 * p * r / (p + r)) : 0.0;
@@ -250,7 +256,8 @@ std::vector<DatasetClip> GenerateSyntheticDataset(
       // Monophonic melodic sequence.
       double t = 0.04 + gap_dist(rng) * 0.5;
       while (t + 0.18 < spec.clip_duration_sec - 0.04) {
-        const double dur = std::min(dur_dist(rng), spec.clip_duration_sec - t - 0.03);
+        const double dur =
+            std::min(dur_dist(rng), spec.clip_duration_sec - t - 0.03);
         const int pitch = pitch_dist(rng);
         RichNoteSpec r = SampleNoteTimbre(t, t + dur, pitch, rng, synth_like);
         notes.push_back(DatasetNote{t, t + dur, pitch, r.amplitude});
@@ -269,7 +276,8 @@ std::vector<DatasetClip> GenerateSyntheticDataset(
         const double dur =
             std::min(dur_dist(rng), spec.clip_duration_sec - start - 0.03);
         const int pitch = pitch_dist(rng);
-        if (dur < 0.14 || HasOverlapConflict(notes, pitch, start, start + dur) ||
+        if (dur < 0.14 ||
+            HasOverlapConflict(notes, pitch, start, start + dur) ||
             CountConcurrent(notes, start, start + dur) >= 3) {
           continue;
         }
@@ -282,14 +290,15 @@ std::vector<DatasetClip> GenerateSyntheticDataset(
       // Harmonic intervals and triads (block and slightly staggered attacks).
       double t = 0.05 + gap_dist(rng) * 0.5;
       while (t + 0.22 < spec.clip_duration_sec - 0.04) {
-        const double base_dur =
-            std::min(0.24 + 0.34 * unit(rng), spec.clip_duration_sec - t - 0.04);
+        const double base_dur = std::min(0.24 + 0.34 * unit(rng),
+                                         spec.clip_duration_sec - t - 0.04);
         const bool is_triad = (unit(rng) < 0.65);
         const bool staggered = (unit(rng) < 0.35);
         if (is_triad) {
           const auto& shape = kTriads[triad_dist(rng)];
           const int max_root = max_midi - shape[2];
-          std::uniform_int_distribution<int> root_dist(config.min_midi, max_root);
+          std::uniform_int_distribution<int> root_dist(config.min_midi,
+                                                       max_root);
           const int root = root_dist(rng);
           for (int k = 0; k < 3; ++k) {
             const double start = t + (staggered ? (0.04 * k) : 0.0);
@@ -307,7 +316,8 @@ std::vector<DatasetClip> GenerateSyntheticDataset(
         } else {
           const int interval = interval_dist(rng);
           const int max_root = max_midi - interval;
-          std::uniform_int_distribution<int> root_dist(config.min_midi, max_root);
+          std::uniform_int_distribution<int> root_dist(config.min_midi,
+                                                       max_root);
           const int root = root_dist(rng);
           const int pitches[2] = {root, root + interval};
           for (int k = 0; k < 2; ++k) {
@@ -330,8 +340,9 @@ std::vector<DatasetClip> GenerateSyntheticDataset(
     overtone::core::AudioBuffer audio =
         RenderClipAudio(specs, config.sample_rate, spec.clip_duration_sec, rng);
     if (!synth_like && unit(rng) < 0.8) {
-      audio = overtone::core::AddWhiteNoiseSnr(audio, snr_dist(rng),
-                                          spec.seed + static_cast<std::uint32_t>(ci * 97 + 13));
+      audio = overtone::core::AddWhiteNoiseSnr(
+          audio, snr_dist(rng),
+          spec.seed + static_cast<std::uint32_t>(ci * 97 + 13));
     }
 
     DatasetClip clip;
@@ -426,8 +437,10 @@ EvalMetrics EvaluateDataset(CqtPitchOnsetCnn& model,
           pred.frame_probs[row + p] = fp;
           pred.onset_probs[row + p] = op;
 
-          const double fw = (fy > 0.5f) ? static_cast<double>(frame_pos_weight) : 1.0;
-          const double ow = (oy > 0.5f) ? static_cast<double>(onset_pos_weight) : 1.0;
+          const double fw =
+              (fy > 0.5f) ? static_cast<double>(frame_pos_weight) : 1.0;
+          const double ow =
+              (oy > 0.5f) ? static_cast<double>(onset_pos_weight) : 1.0;
           frame_loss_sum += fw * BceScalar(fz, fy);
           onset_loss_sum += ow * BceScalar(oz, oy);
           ++elem_count;
@@ -455,7 +468,8 @@ EvalMetrics EvaluateDataset(CqtPitchOnsetCnn& model,
       }
     }
 
-    // One-to-one note onset matching with +/-50 ms tolerance on exact MIDI pitch.
+    // One-to-one note onset matching with +/-50 ms tolerance on exact MIDI
+    // pitch.
     const std::vector<overtone::core::NoteEvent> decoded =
         DecodeNotes(pred, clip.features, config, "other");
     std::vector<bool> ref_matched(clip.notes.size(), false);

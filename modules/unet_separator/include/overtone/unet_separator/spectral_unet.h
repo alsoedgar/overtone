@@ -1,13 +1,14 @@
 #ifndef OVT_UNET_SEPARATOR_SPECTRAL_UNET_H_
 #define OVT_UNET_SEPARATOR_SPECTRAL_UNET_H_
 
-#include "overtone/core/types.h"
-#include "overtone/ml/layers.h"
-#include "overtone/ml/tensor.h"
 
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
+#include "overtone/ml/layers.h"
+#include "overtone/ml/tensor.h"
 
 namespace overtone::unet_separator {
 
@@ -52,10 +53,9 @@ std::vector<float> ComputeBandPower(const overtone::core::Spectrogram& spec,
                                     const BandMapping& mapping);
 
 // Builds gain-invariant log-compressed patch input [1, 1, freq_bins, frames].
-overtone::ml::Tensor BuildNormalizedPatchInput(const std::vector<float>& band_mag,
-                                          int total_frames, int start_frame,
-                                          int patch_frames, int freq_bins,
-                                          float log_scale);
+overtone::ml::Tensor BuildNormalizedPatchInput(
+    const std::vector<float>& band_mag, int total_frames, int start_frame,
+    int patch_frames, int freq_bins, float log_scale);
 
 // Smoothly interpolates [num_frames, freq_bins] masks for kNumStems back to
 // [num_frames, stft_bins] and renormalizes so stem masks sum to 1 per TF bin.
@@ -65,10 +65,13 @@ std::vector<float> ExpandAndNormalizeBandMasks(
 
 // Compact pure-C++20 2D spectral U-Net:
 //   Enc1: Conv2d(1->8, k3, p1) + LeakyReLU -> MaxPool2d (skip1: [N,8,F,T])
-//   Enc2: Conv2d(8->12, k3, p1) + LeakyReLU -> MaxPool2d (skip2: [N,12,F/2,T/2])
+//   Enc2: Conv2d(8->12, k3, p1) + LeakyReLU -> MaxPool2d
+//         (skip2: [N,12,F/2,T/2])
 //   Bottleneck: Conv2d(12->16, k3, p1) + LeakyReLU
-//   Dec2: Upsample2d -> Concat(skip2) [28ch] -> Conv2d(28->12, k3, p1) + LeakyReLU
-//   Dec1: Upsample2d -> Concat(skip1) [20ch] -> Conv2d(20->8, k3, p1) + LeakyReLU
+//   Dec2: Upsample2d -> Concat(skip2) [28ch] -> Conv2d(28->12, k3, p1) +
+//         LeakyReLU
+//   Dec1: Upsample2d -> Concat(skip1) [20ch] -> Conv2d(20->8, k3, p1) +
+//         LeakyReLU
 //   Head: Conv2d(8->4, k1, p0) + Sigmoid
 class SpectralUNet {
  public:
@@ -127,7 +130,8 @@ class UNetSeparator : public overtone::core::Separator {
                          UNetConfig config = {});
 
   std::string Name() const override;
-  overtone::core::StemSet Separate(const overtone::core::AudioBuffer& mix) const override;
+  overtone::core::StemSet Separate(
+      const overtone::core::AudioBuffer& mix) const override;
 
   void LoadWeights(const std::string& weights_path);
   const UNetConfig& config() const { return config_; }
@@ -140,7 +144,8 @@ class UNetSeparator : public overtone::core::Separator {
   SpectralUNet model_;
 };
 
-// Global energy-ratio SDR in dB: 10 * log10((||ref||^2 + eps) / (||ref - est||^2 + eps)).
+// Global energy-ratio SDR in dB:
+// 10 * log10((||ref||^2 + eps) / (||ref - est||^2 + eps)).
 double EvaluateSdrDb(const overtone::core::AudioBuffer& ref,
                      const overtone::core::AudioBuffer& est);
 

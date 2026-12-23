@@ -1,12 +1,4 @@
-#include "overtone/core/audio_io.h"
-#include "overtone/core/audio_stream.h"
-#include "overtone/core/dsp.h"
-#include "overtone/core/process.h"
-#include "overtone/core/synth.h"
-#include "overtone/core/types.h"
-#include "overtone/core/wav.h"
-#include "overtone/test/check.h"
-
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -21,6 +13,15 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "overtone/core/audio_io.h"
+#include "overtone/core/audio_stream.h"
+#include "overtone/core/dsp.h"
+#include "overtone/core/process.h"
+#include "overtone/core/synth.h"
+#include "overtone/core/types.h"
+#include "overtone/core/wav.h"
+#include "overtone/test/check.h"
 
 using overtone::core::AudioBuffer;
 using overtone::core::AudioFormat;
@@ -74,13 +75,11 @@ void AppendU32Le(std::string& buf, std::uint32_t v) {
   buf.push_back(static_cast<char>((v >> 24) & 0xFFu));
 }
 
-std::string BuildWavBytes(std::uint16_t format, std::uint16_t channels,
-                          std::uint32_t sample_rate,
-                          std::uint16_t bits_per_sample,
-                          const std::string& payload,
-                          std::uint32_t data_size_override = 0,
-                          bool use_override = false,
-                          const std::array<std::uint8_t, 16>* ext_guid = nullptr) {
+std::string BuildWavBytes(
+    std::uint16_t format, std::uint16_t channels, std::uint32_t sample_rate,
+    std::uint16_t bits_per_sample, const std::string& payload,
+    std::uint32_t data_size_override = 0, bool use_override = false,
+    const std::array<std::uint8_t, 16>* ext_guid = nullptr) {
   const std::uint16_t block_align =
       static_cast<std::uint16_t>(channels * (bits_per_sample / 8));
   const std::uint32_t byte_rate = sample_rate * block_align;
@@ -262,8 +261,8 @@ OVT_TEST(stft_istft_cola_reconstruction) {
   double max_err = 0.0;
   // Exclude edge tapers where fewer overlapping windows sum.
   for (std::size_t i = 512; i + 512 < buf.num_frames(); ++i) {
-    max_err = std::max(
-        max_err, static_cast<double>(std::abs(recon.samples[i] - buf.samples[i])));
+    max_err = std::max(max_err, static_cast<double>(std::abs(recon.samples[i] -
+                                                             buf.samples[i])));
   }
   OVT_EXPECT_TRUE(max_err < 1e-4);
 }
@@ -317,7 +316,8 @@ OVT_TEST(wav_hardening_extensible_bounds_and_nonfinite) {
 
   std::string pcm_payload;
   AppendU16Le(pcm_payload, static_cast<std::uint16_t>(16384));
-  AppendU16Le(pcm_payload, static_cast<std::uint16_t>(static_cast<std::int16_t>(-16384)));
+  AppendU16Le(pcm_payload,
+              static_cast<std::uint16_t>(static_cast<std::int16_t>(-16384)));
 
   const std::string ext_pcm =
       BuildWavBytes(1, 2, 48000, 16, pcm_payload, 0, false, &kPcmGuid);
@@ -396,14 +396,18 @@ OVT_TEST(wav_hardening_extensible_bounds_and_nonfinite) {
 }
 
 OVT_TEST(audio_format_detection_magic_and_extension) {
-  const std::uint8_t wav[] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E'};
-  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(wav, sizeof(wav)) == AudioFormat::kWav);
+  const std::uint8_t wav[] = {'R', 'I', 'F', 'F', 0,   0,
+                              0,   0,   'W', 'A', 'V', 'E'};
+  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(wav, sizeof(wav)) ==
+                  AudioFormat::kWav);
 
   const std::uint8_t flac[] = {'f', 'L', 'a', 'C', 0, 0, 0, 0x22};
-  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(flac, sizeof(flac)) == AudioFormat::kFlac);
+  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(flac, sizeof(flac)) ==
+                  AudioFormat::kFlac);
 
   const std::uint8_t ogg[] = {'O', 'g', 'g', 'S', 0, 2, 0, 0};
-  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(ogg, sizeof(ogg)) == AudioFormat::kOgg);
+  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(ogg, sizeof(ogg)) ==
+                  AudioFormat::kOgg);
 
   std::array<std::uint8_t, 36> opus{};
   std::memcpy(opus.data(), "OggS", 4);
@@ -421,8 +425,10 @@ OVT_TEST(audio_format_detection_magic_and_extension) {
   OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(mp3_sync, sizeof(mp3_sync)) ==
                   AudioFormat::kMp3);
 
-  const std::uint8_t m4a[] = {0, 0, 0, 0x20, 'f', 't', 'y', 'p', 'M', '4', 'A', ' '};
-  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(m4a, sizeof(m4a)) == AudioFormat::kM4a);
+  const std::uint8_t m4a[] = {0,   0,   0,   0x20, 'f', 't',
+                              'y', 'p', 'M', '4',  'A', ' '};
+  OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(m4a, sizeof(m4a)) ==
+                  AudioFormat::kM4a);
 
   const std::uint8_t unknown[] = {1, 2, 3, 4};
   OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(unknown, sizeof(unknown)) ==
@@ -434,7 +440,8 @@ OVT_TEST(audio_format_detection_magic_and_extension) {
   OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.m4a") == AudioFormat::kM4a);
   OVT_EXPECT_TRUE(DetectAudioFormat("missing_file.webm") == AudioFormat::kWebm);
 
-  const std::uint8_t webm_ebml[] = {0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81};
+  const std::uint8_t webm_ebml[] = {0x1A, 0x45, 0xDF, 0xA3,
+                                    0x9F, 0x42, 0x86, 0x81};
   OVT_EXPECT_TRUE(DetectAudioFormatFromBytes(webm_ebml, sizeof(webm_ebml)) ==
                   AudioFormat::kWebm);
   const std::uint8_t bad_mp3_sync[] = {0xFF, 0xFB, 0xFC, 0x00};
@@ -466,7 +473,8 @@ OVT_TEST(audio_format_detection_magic_and_extension) {
 
 OVT_TEST(audio_io_wav_and_ffmpeg_fallback) {
   const auto tmp_wav =
-      (std::filesystem::temp_directory_path() / "ovt_test_audio_io.wav").string();
+      (std::filesystem::temp_directory_path() / "ovt_test_audio_io.wav")
+          .string();
   const AudioBuffer src =
       SynthNotes({{0.0, 0.25, 69, 0.5f, 2}}, 22050, 0.25);
   AudioBuffer stereo;
@@ -489,7 +497,8 @@ OVT_TEST(audio_io_wav_and_ffmpeg_fallback) {
   OVT_EXPECT_NEAR(loaded.Rms(), src.Rms(), 0.05);
   std::filesystem::remove(tmp_wav);
 
-  // Verify descriptive failure when compressed audio is requested without ffmpeg.
+  // Verify descriptive failure when compressed audio is requested without
+  // ffmpeg.
   std::string err_msg;
   try {
     DecodeOptions no_ff;
@@ -504,7 +513,8 @@ OVT_TEST(audio_io_wav_and_ffmpeg_fallback) {
   if (IsFfmpegAvailable()) {
     FfmpegDecoder decoder;
     const auto tmp_src =
-        (std::filesystem::temp_directory_path() / "ovt_test_ff_src.wav").string();
+        (std::filesystem::temp_directory_path() / "ovt_test_ff_src.wav")
+            .string();
     WriteWavPcm16(tmp_src, src);
     DecodeOptions ff_opts;
     ff_opts.target_sample_rate = 16000;
@@ -633,7 +643,8 @@ OVT_TEST(audio_ring_buffer_wrap_peek_discard_and_spsc_stress) {
       }
       std::size_t off = 0;
       while (off < batch) {
-        const std::size_t wrote = spsc.Write(chunk.data() + off * 2, batch - off);
+        const std::size_t wrote =
+            spsc.Write(chunk.data() + off * 2, batch - off);
         off += wrote;
         if (wrote == 0) std::this_thread::yield();
       }
@@ -887,7 +898,8 @@ OVT_TEST(run_process_missing_shim_capture_and_timeout) {
   std::filesystem::remove(tmp_bat);
 
   OVT_EXPECT_TRUE(IsExecutableAvailable("cmd.exe"));
-  const ProcessResult echo_res = RunProcess("cmd.exe", {"/c", "echo", "ovt_ok"});
+  const ProcessResult echo_res =
+      RunProcess("cmd.exe", {"/c", "echo", "ovt_ok"});
   OVT_EXPECT_TRUE(echo_res.spawned);
   OVT_EXPECT_TRUE(!echo_res.timed_out);
   OVT_EXPECT_EQ(echo_res.exit_code, 0);

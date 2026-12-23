@@ -1,8 +1,7 @@
-#include "overtone/web_ui/http_server.h"
-
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,11 +10,14 @@
 #include "overtone/core/synth.h"
 #include "overtone/core/wav.h"
 #include "overtone/test/check.h"
+#include "overtone/web_ui/http_server.h"
 
 namespace {
 
-std::string SendLoopbackRequest(std::uint16_t port, const std::string& raw_req) {
-  overtone::web_ui::SocketHandle sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+std::string SendLoopbackRequest(std::uint16_t port,
+                                const std::string& raw_req) {
+  overtone::web_ui::SocketHandle sock =
+      socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (sock == overtone::web_ui::kInvalidSocket) return {};
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -69,9 +71,11 @@ OVT_TEST(ParseHttpRequestAndSseFormatting) {
   OVT_EXPECT_EQ(req.path, std::string("/api/snapshot"));
   OVT_EXPECT_EQ(req.QueryParam("t"), std::string("1"));
 
-  const std::string sse = overtone::web_ui::FormatSseEvent("{\"a\":1}", "score");
+  const std::string sse =
+      overtone::web_ui::FormatSseEvent("{\"a\":1}", "score");
   OVT_EXPECT_EQ(sse, std::string("event: score\ndata: {\"a\":1}\n\n"));
-  const std::string multi_sse = overtone::web_ui::FormatSseEvent("l1\nl2\r\nl3");
+  const std::string multi_sse =
+      overtone::web_ui::FormatSseEvent("l1\nl2\r\nl3");
   OVT_EXPECT_EQ(multi_sse, std::string("data: l1\ndata: l2\ndata: l3\n\n"));
 
   const auto r1 = overtone::web_ui::ParseHttpByteRange("bytes= 0 - 43", 100);
@@ -256,7 +260,8 @@ OVT_TEST(WebServerServesStaticDistMimeCacheAndTraversalGuards) {
       {{0.0, 0.5, 60, 0.3f, 3}}, 16000, 0.5);
   overtone::analysis::LiveAnalyzerConfig acfg;
   acfg.track_title = "Static Test";
-  auto analyzer = std::make_shared<overtone::analysis::LiveAnalyzer>(audio, acfg);
+  auto analyzer =
+      std::make_shared<overtone::analysis::LiveAnalyzer>(audio, acfg);
 
   overtone::web_ui::WebServerConfig wcfg;
   wcfg.host = "127.0.0.1";
@@ -330,11 +335,14 @@ OVT_TEST(WebServerServesStaticDistMimeCacheAndTraversalGuards) {
 
 OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const auto audio = overtone::core::SynthNotes(
-      {{0.0, 0.8, 60, 0.4f, 3}, {0.0, 0.8, 64, 0.4f, 3}, {0.0, 0.8, 67, 0.4f, 3}},
+      {{0.0, 0.8, 60, 0.4f, 3},
+       {0.0, 0.8, 64, 0.4f, 3},
+       {0.0, 0.8, 67, 0.4f, 3}},
       16000, 1.0);
   overtone::analysis::LiveAnalyzerConfig acfg;
   acfg.track_title = "Loopback Test";
-  auto analyzer = std::make_shared<overtone::analysis::LiveAnalyzer>(audio, acfg);
+  auto analyzer =
+      std::make_shared<overtone::analysis::LiveAnalyzer>(audio, acfg);
 
   OVT_EXPECT_TRUE(overtone::web_ui::WebServerConfig{}.allow_ytdlp);
 
@@ -357,18 +365,28 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
 
   const std::string status = SendGet(port, "/api/status");
   OVT_EXPECT_TRUE(status.find("200 OK") != std::string::npos);
-  OVT_EXPECT_TRUE(status.find("\"track_title\":\"Loopback Test\"") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"track_title\":\"Loopback Test\"") !=
+                  std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"curl_available\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"onnx_available\":false") != std::string::npos);
   OVT_EXPECT_TRUE(
       status.find("\"onnx_sep_available\":false") != std::string::npos);
   OVT_EXPECT_TRUE(
       status.find("\"onnx_transcribe_available\":false") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"onnx_provider\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"onnx_gpu_available\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"supported_providers\":") != std::string::npos);
+
+  const std::string prog = SendGet(port, "/api/progress");
+  OVT_EXPECT_TRUE(prog.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(prog.find("\"percent\":") != std::string::npos);
+  OVT_EXPECT_TRUE(prog.find("\"active\":") != std::string::npos);
+  OVT_EXPECT_TRUE(prog.find("\"stage\":") != std::string::npos);
 
   const std::string snap = SendGet(port, "/api/snapshot?t=0.25");
   OVT_EXPECT_TRUE(snap.find("200 OK") != std::string::npos);
-  OVT_EXPECT_TRUE(snap.find("\"track_title\":\"Loopback Test\"") != std::string::npos);
+  OVT_EXPECT_TRUE(snap.find("\"track_title\":\"Loopback Test\"") !=
+                  std::string::npos);
 
   const std::string score = SendGet(port, "/api/score");
   OVT_EXPECT_TRUE(score.find("200 OK") != std::string::npos);
@@ -383,13 +401,17 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(mid.find("MThd") != std::string::npos);
 
   // Audio playback with HTTP Range 206 and 416.
-  const std::string partial = SendGet(port, "/api/audio?stem=mix", "Range: bytes=0-43\r\n");
+  const std::string partial =
+      SendGet(port, "/api/audio?stem=mix", "Range: bytes=0-43\r\n");
   OVT_EXPECT_TRUE(partial.find("206 Partial Content") != std::string::npos);
   OVT_EXPECT_TRUE(partial.find("RIFF") != std::string::npos);
-  const std::string vocals = SendGet(port, "/api/audio?stem=vocals", "Range: bytes=0-11\r\n");
+  const std::string vocals =
+      SendGet(port, "/api/audio?stem=vocals", "Range: bytes=0-11\r\n");
   OVT_EXPECT_TRUE(vocals.find("206 Partial Content") != std::string::npos);
-  const std::string bad_range = SendGet(port, "/api/audio?stem=mix", "Range: bytes=99999999-\r\n");
-  OVT_EXPECT_TRUE(bad_range.find("416 Range Not Satisfiable") != std::string::npos);
+  const std::string bad_range =
+      SendGet(port, "/api/audio?stem=mix", "Range: bytes=99999999-\r\n");
+  OVT_EXPECT_TRUE(bad_range.find("416 Range Not Satisfiable") !=
+                  std::string::npos);
 
   // HEAD + ETag 304 check.
   const std::string head_resp = SendLoopbackRequest(
@@ -424,14 +446,18 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const std::string wav_body(reinterpret_cast<const char*>(wav_bytes.data()),
                              wav_bytes.size());
   const std::string denied =
-      SendPost(port, "/api/upload?filename=test.wav", wav_body, "audio/wav", false);
+      SendPost(port, "/api/upload?filename=test.wav", wav_body, "audio/wav",
+               false);
   OVT_EXPECT_TRUE(denied.find("403 Forbidden") != std::string::npos);
 
   const std::string uploaded =
-      SendPost(port, "/api/upload?filename=my_riff.wav&instrument=guitar&sep=hpss&transcribe=poly",
+      SendPost(port,
+               "/api/upload?filename=my_riff.wav&instrument=guitar&sep=hpss"
+               "&transcribe=poly",
                wav_body, "application/octet-stream", true);
   OVT_EXPECT_TRUE(uploaded.find("200 OK") != std::string::npos);
-  OVT_EXPECT_TRUE(uploaded.find("\"track_title\":\"my_riff\"") != std::string::npos);
+  OVT_EXPECT_TRUE(uploaded.find("\"track_title\":\"my_riff\"") !=
+                  std::string::npos);
 
   // Edit notes -> updated MusicXML & MIDI.
   const std::string edit_body =
@@ -448,11 +474,12 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
                                     "{\"input\":\"Clair de Lune\"}");
   OVT_EXPECT_TRUE(srch.find("\"kind\":\"search_links\"") != std::string::npos);
   const std::string spot = SendPost(port, "/api/import-url",
-                                    "{\"input\":\"https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC\"}");
+      "{\"input\":"
+      "\"https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC\"}");
   OVT_EXPECT_TRUE(spot.find("drm_protected") != std::string::npos);
   OVT_EXPECT_TRUE(spot.find("Capture Tab Audio") != std::string::npos);
   const std::string yt = SendPost(port, "/api/import-url",
-                                  "{\"input\":\"https://youtu.be/dQw4w9WgXcQ\",\"confirm_rights\":true}");
+      "{\"input\":\"https://youtu.be/dQw4w9WgXcQ\",\"confirm_rights\":true}");
   OVT_EXPECT_TRUE(yt.find("ytdlp_disabled") != std::string::npos);
   const std::string sc = SendPost(
       port, "/api/import-url",
@@ -465,12 +492,80 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(direct_no_rights.find("permission_required") !=
                   std::string::npos);
   const std::string ssrf = SendPost(port, "/api/import-url",
-                                    "{\"input\":\"http://127.0.0.1:8080/secret\"}");
+      "{\"input\":\"http://127.0.0.1:8080/secret\"}");
   OVT_EXPECT_TRUE(ssrf.find("400 Bad Request") != std::string::npos);
+
+  // Pipeline selection normalization and per-field errors on /api/import-url.
+  const std::string imp_empty = SendPost(
+      port, "/api/import-url",
+      "{\"input\":\"https://youtu.be/dQw4w9WgXcQ\",\"confirm_rights\":true,"
+      "\"instrument\":\"\",\"separator\":\"\",\"transcriber\":\"\"}");
+  OVT_EXPECT_TRUE(imp_empty.find("Invalid pipeline selection") ==
+                  std::string::npos);
+  OVT_EXPECT_TRUE(imp_empty.find("ytdlp_disabled") != std::string::npos);
+
+  const std::string imp_case = SendPost(
+      port, "/api/import-url",
+      "{\"input\":\"https://youtu.be/dQw4w9WgXcQ\",\"confirm_rights\":true,"
+      "\"instrument\":\"  PIANO \",\"separator\":\" HPSS \","
+      "\"transcriber\":\" POLY \"}");
+  OVT_EXPECT_TRUE(imp_case.find("Invalid pipeline selection") ==
+                  std::string::npos);
+  OVT_EXPECT_TRUE(imp_case.find("ytdlp_disabled") != std::string::npos);
+
+  const std::string imp_vocals = SendPost(
+      port, "/api/import-url",
+      "{\"input\":\"https://youtu.be/dQw4w9WgXcQ\",\"confirm_rights\":true,"
+      "\"instrument\":\"vocals\",\"separator\":\"hpss\","
+      "\"transcriber\":\"poly\"}");
+  OVT_EXPECT_TRUE(imp_vocals.find("ytdlp_disabled") != std::string::npos);
+
+  const std::string imp_full = SendPost(
+      port, "/api/import-url",
+      "{\"input\":\"https://youtu.be/dQw4w9WgXcQ\",\"confirm_rights\":true,"
+      "\"instrument\":\"full\",\"separator\":\"hpss\","
+      "\"transcriber\":\"poly\"}");
+  OVT_EXPECT_TRUE(imp_full.find("ytdlp_disabled") != std::string::npos);
+
+  const std::string imp_banjo = SendPost(
+      port, "/api/import-url",
+      "{\"input\":\"https://youtu.be/dQw4w9WgXcQ\",\"confirm_rights\":true,"
+      "\"instrument\":\"banjo\",\"separator\":\"hpss\","
+      "\"transcriber\":\"poly\"}");
+  OVT_EXPECT_TRUE(imp_banjo.find("400 Bad Request") != std::string::npos);
+  OVT_EXPECT_TRUE(imp_banjo.find("banjo") != std::string::npos);
+
+  // Lyrics GET/POST roundtrip, CSRF check, and clear on /api/clear.
+  const std::string lyrics_init = SendGet(port, "/api/lyrics");
+  OVT_EXPECT_TRUE(lyrics_init.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(lyrics_init.find("\"lines\":[]") != std::string::npos);
+  OVT_EXPECT_TRUE(lyrics_init.find("\"vocal_phrases\":[") != std::string::npos);
+
+  const std::string lyrics_no_csrf = SendPost(
+      port, "/api/lyrics",
+      "{\"lines\":[{\"time_sec\":1.0,\"end_sec\":2.0,\"text\":\"hello\"}]}",
+      "application/json", false);
+  OVT_EXPECT_TRUE(lyrics_no_csrf.find("403 Forbidden") != std::string::npos);
+
+  const std::string lyrics_saved = SendPost(
+      port, "/api/lyrics",
+      "{\"lines\":[{\"time_sec\":2.5,\"end_sec\":3.5,\"text\":\"second\"},"
+      "{\"time_sec\":0.5,\"end_sec\":1.5,\"text\":\"first\"},"
+      "{\"time_sec\":1.0,\"end_sec\":1.5,\"text\":\"   \"}]}");
+  OVT_EXPECT_TRUE(lyrics_saved.find("200 OK") != std::string::npos);
+  const auto first_pos = lyrics_saved.find("first");
+  const auto second_pos = lyrics_saved.find("second");
+  OVT_EXPECT_TRUE(first_pos != std::string::npos &&
+                  second_pos != std::string::npos && first_pos < second_pos);
+
+  const std::string lyrics_get = SendGet(port, "/api/lyrics");
+  OVT_EXPECT_TRUE(lyrics_get.find("first") != std::string::npos);
+  OVT_EXPECT_TRUE(lyrics_get.find("second") != std::string::npos);
 
   // Reanalyze switch and ONNX unavailable/missing-model rejection.
   const std::string re = SendPost(port, "/api/reanalyze",
-                                  "{\"instrument\":\"bass\",\"separator\":\"hpss\",\"transcriber\":\"yin\"}");
+      "{\"instrument\":\"bass\",\"separator\":\"hpss\","
+      "\"transcriber\":\"yin\"}");
   OVT_EXPECT_TRUE(re.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(re.find("\"instrument\":\"bass\"") != std::string::npos);
   const std::string re_onnx_sep = SendPost(
@@ -509,6 +604,9 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   const std::string cleared = SendPost(port, "/api/clear", "{}");
   OVT_EXPECT_TRUE(cleared.find("200 OK") != std::string::npos);
   OVT_EXPECT_TRUE(cleared.find("No track loaded") != std::string::npos);
+  const std::string lyrics_after_clear = SendGet(port, "/api/lyrics");
+  OVT_EXPECT_TRUE(lyrics_after_clear.find("200 OK") != std::string::npos);
+  OVT_EXPECT_TRUE(lyrics_after_clear.find("\"lines\":[]") != std::string::npos);
 
   const std::string nf = SendGet(port, "/../../etc/passwd");
   OVT_EXPECT_TRUE(nf.find("404 Not Found") != std::string::npos);

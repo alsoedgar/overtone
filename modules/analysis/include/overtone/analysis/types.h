@@ -1,13 +1,13 @@
 #ifndef OVT_ANALYSIS_TYPES_H_
 #define OVT_ANALYSIS_TYPES_H_
 
-#include "overtone/core/types.h"
-#include "overtone/notation/chord_estimator.h"
-#include "overtone/notation/quantizer.h"
-
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
+#include "overtone/notation/chord_estimator.h"
+#include "overtone/notation/quantizer.h"
 
 namespace overtone::analysis {
 
@@ -77,6 +77,17 @@ struct NotationWindow {
   std::vector<overtone::notation::QuantizedNote> notes;
   std::vector<overtone::core::TabNote> tab_notes;
   std::string scrolling_ascii_tab;
+};
+
+struct VocalPhrase {
+  double start_sec = 0.0;
+  double end_sec = 0.0;
+};
+
+struct LyricLine {
+  double time_sec = 0.0;
+  double end_sec = 0.0;
+  std::string text;
 };
 
 struct AnalysisSnapshot {

@@ -1,9 +1,10 @@
 #ifndef OVT_TERMINAL_VIZ_RENDERER_H_
 #define OVT_TERMINAL_VIZ_RENDERER_H_
 
-#include "overtone/analysis/types.h"
 
 #include <string>
+
+#include "overtone/analysis/types.h"
 
 namespace overtone::terminal_viz {
 
@@ -17,8 +18,9 @@ struct RenderOptions {
   bool show_tab = true;
 };
 
-std::string RenderSnapshotFrame(const overtone::analysis::AnalysisSnapshot& snap,
-                                const RenderOptions& options = {});
+std::string RenderSnapshotFrame(
+    const overtone::analysis::AnalysisSnapshot& snap,
+    const RenderOptions& options = {});
 
 }  // namespace overtone::terminal_viz
 

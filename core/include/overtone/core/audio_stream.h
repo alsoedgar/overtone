@@ -1,8 +1,6 @@
 #ifndef OVT_CORE_AUDIO_STREAM_H_
 #define OVT_CORE_AUDIO_STREAM_H_
 
-#include "overtone/core/types.h"
-#include "overtone/core/wav.h"
 
 #include <atomic>
 #include <cstddef>
@@ -12,6 +10,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
+#include "overtone/core/wav.h"
 
 namespace overtone::core {
 

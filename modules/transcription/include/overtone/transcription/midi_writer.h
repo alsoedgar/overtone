@@ -1,11 +1,12 @@
 #ifndef OVT_TRANSCRIPTION_MIDI_WRITER_H_
 #define OVT_TRANSCRIPTION_MIDI_WRITER_H_
 
-#include "overtone/core/types.h"
 
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::transcription {
 

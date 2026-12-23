@@ -1,10 +1,11 @@
 #ifndef OVT_SEPARATION_HPSS_SEPARATOR_H_
 #define OVT_SEPARATION_HPSS_SEPARATOR_H_
 
-#include "overtone/core/types.h"
 
 #include <string>
 #include <vector>
+
+#include "overtone/core/types.h"
 
 namespace overtone::separation {
 
@@ -38,7 +39,8 @@ struct HpssDiagnostics {
   float spectral_flatness = 0.0f;
   int num_frames = 0;
   int num_bins = 0;
-  // Row-major [num_frames * num_bins]; populated only when include_masks is true.
+  // Row-major [num_frames * num_bins]; populated only when include_masks is
+  // true.
   std::vector<float> mask_h;
   std::vector<float> joint_mag;
 };
@@ -50,10 +52,12 @@ class HpssSeparator : public overtone::core::Separator {
   explicit HpssSeparator(HpssConfig config = {});
 
   std::string Name() const override;
-  overtone::core::StemSet Separate(const overtone::core::AudioBuffer& mix) const override;
-  HpssDiagnostics SeparateWithDiagnostics(const overtone::core::AudioBuffer& mix,
-                                          bool include_masks = false) const;
-  HpssResult SeparateHarmonicPercussive(const overtone::core::AudioBuffer& mix) const;
+  overtone::core::StemSet Separate(
+      const overtone::core::AudioBuffer& mix) const override;
+  HpssDiagnostics SeparateWithDiagnostics(
+      const overtone::core::AudioBuffer& mix, bool include_masks = false) const;
+  HpssResult SeparateHarmonicPercussive(
+      const overtone::core::AudioBuffer& mix) const;
 
   const HpssConfig& config() const { return config_; }
 

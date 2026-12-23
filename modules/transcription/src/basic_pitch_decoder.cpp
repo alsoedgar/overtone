@@ -1,7 +1,5 @@
 #include "overtone/transcription/basic_pitch_decoder.h"
 
-#include "overtone/core/dsp.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -11,8 +9,12 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "overtone/core/dsp.h"
+#include "overtone/core/onnx_ep.h"
 
 #ifdef OVT_USE_ONNXRUNTIME
 #include <onnxruntime_cxx_api.h>
@@ -263,23 +265,57 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
 struct OnnxBasicPitchTranscriber::Impl {
 #ifdef OVT_USE_ONNXRUNTIME
   Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "ovt_basic_pitch"};
-  Ort::SessionOptions session_options;
-  Ort::Session session;
+  Ort::Session session{nullptr};
+  std::string active_provider = "CPU";
+  mutable std::mutex run_mutex;
   std::string input_name;
   std::vector<std::string> output_names;
   std::size_t note_idx = 0;
   std::size_t onset_idx = 1;
   std::size_t contour_idx = 2;
 
-  explicit Impl(const std::string& model_path, const BasicPitchConfig& config)
-      : session(nullptr) {
-    session_options.SetIntraOpNumThreads(1);
+  static std::shared_ptr<Impl> GetCached(const std::string& model_path,
+                                         const BasicPitchConfig& config) {
+    const std::string key =
+        model_path + "|" + std::to_string(config.num_pitches) + "|" +
+        std::to_string(config.contour_bins_per_semitone);
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::string, std::shared_ptr<Impl>> cache;
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    auto created = std::make_shared<Impl>(model_path, config);
+    cache.emplace(key, created);
+    return created;
+  }
+
+  explicit Impl(const std::string& model_path, const BasicPitchConfig& config) {
+    std::string attempted_provider = "CPU";
+    try {
+      Ort::SessionOptions opts;
+      overtone::core::ConfigureOnnxSessionOptions(&opts, false,
+                                                  &attempted_provider);
 #ifdef _WIN32
-    const std::wstring wide_path = std::filesystem::path(model_path).wstring();
-    session = Ort::Session(env, wide_path.c_str(), session_options);
+      const std::wstring wide_path =
+          std::filesystem::path(model_path).wstring();
+      session = Ort::Session(env, wide_path.c_str(), opts);
 #else
-    session = Ort::Session(env, model_path.c_str(), session_options);
+      session = Ort::Session(env, model_path.c_str(), opts);
 #endif
+      active_provider = attempted_provider;
+    } catch (...) {
+      if (attempted_provider == "CPU") throw;
+      Ort::SessionOptions cpu_opts;
+      overtone::core::ConfigureOnnxSessionOptions(&cpu_opts, true,
+                                                  &active_provider);
+#ifdef _WIN32
+      const std::wstring wide_path =
+          std::filesystem::path(model_path).wstring();
+      session = Ort::Session(env, wide_path.c_str(), cpu_opts);
+#else
+      session = Ort::Session(env, model_path.c_str(), cpu_opts);
+#endif
+    }
     Ort::AllocatorWithDefaultOptions allocator;
     if (session.GetInputCount() < 1) {
       throw std::runtime_error(
@@ -379,7 +415,8 @@ OnnxBasicPitchTranscriber::OnnxBasicPitchTranscriber(
     OnnxBasicPitchTranscriber&& other) noexcept
     : model_path_(std::move(other.model_path_)),
       config_(std::move(other.config_)),
-      impl_(std::move(other.impl_)) {}
+      impl_(std::move(other.impl_)) {
+}
 
 OnnxBasicPitchTranscriber& OnnxBasicPitchTranscriber::operator=(
     OnnxBasicPitchTranscriber&& other) noexcept {
@@ -399,12 +436,40 @@ bool OnnxBasicPitchTranscriber::IsAvailable() {
 #endif
 }
 
+std::string OnnxBasicPitchTranscriber::DetectExecutionProvider() {
+  return overtone::core::DetectOnnxExecutionProvider();
+}
+
+bool OnnxBasicPitchTranscriber::IsGpuAvailable() {
+  return overtone::core::IsOnnxGpuAvailable();
+}
+
+std::string OnnxBasicPitchTranscriber::ActiveProvider() const {
+#ifdef OVT_USE_ONNXRUNTIME
+  {
+    std::lock_guard<std::mutex> lock(impl_mutex_);
+    if (impl_) return impl_->active_provider;
+  }
+  return overtone::core::DetectOnnxExecutionProvider();
+#else
+  return "none";
+#endif
+}
+
 std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
     const overtone::core::AudioBuffer& audio,
     const std::string& instrument) const {
+  return TranscribeWithProgress(audio, instrument, {});
+}
+
+std::vector<overtone::core::NoteEvent>
+OnnxBasicPitchTranscriber::TranscribeWithProgress(
+    const overtone::core::AudioBuffer& audio, const std::string& instrument,
+    const std::function<void(int done, int total)>& on_progress) const {
 #ifndef OVT_USE_ONNXRUNTIME
   (void)audio;
   (void)instrument;
+  (void)on_progress;
   throw std::runtime_error(
       "OnnxBasicPitchTranscriber is disabled; rebuild with "
       "-DOVERTONE_USE_ONNXRUNTIME=ON and -DONNXRUNTIME_ROOT=<path>");
@@ -424,13 +489,13 @@ std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
           : overtone::core::ResampleAudio(mono_src, kBasicPitchSampleRate);
   if (mono.empty()) return {};
 
-  Impl* impl = nullptr;
+  std::shared_ptr<Impl> impl;
   {
     std::lock_guard<std::mutex> lock(impl_mutex_);
     if (!impl_) {
-      impl_ = std::make_unique<Impl>(model_path_, config_);
+      impl_ = Impl::GetCached(model_path_, config_);
     }
-    impl = impl_.get();
+    impl = impl_;
   }
 
   const std::array<const char*, 1> input_names = {impl->input_name.c_str()};
@@ -457,41 +522,63 @@ std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
       num_pitches *
       static_cast<std::size_t>(std::max(1, config_.contour_bins_per_semitone));
 
-  auto copy_tensor = [](const Ort::Value& tensor) {
-    const auto info = tensor.GetTensorTypeAndShapeInfo();
-    const std::size_t count = info.GetElementCount();
-    const float* ptr = tensor.GetTensorData<float>();
-    return std::vector<float>(ptr, ptr + count);
-  };
+  const int total_wins =
+      (total_samples <= kWindowSamples)
+          ? 1
+          : static_cast<int>(1 + (total_samples - kWindowSamples +
+                                  kHopSamples - 1u) /
+                                     kHopSamples);
+  const std::size_t est_frames =
+      static_cast<std::size_t>(total_wins) * 90u + 172u;
 
   BasicPitchOutputs merged;
-  for (std::size_t start = 0; start < total_samples; start += kHopSamples) {
-    std::vector<float> win(kWindowSamples, 0.0f);
+  merged.note.reserve(est_frames * num_pitches);
+  merged.onset.reserve(est_frames * num_pitches);
+  merged.contour.reserve(est_frames * contour_bins);
+
+  std::vector<float> win(kWindowSamples, 0.0f);
+  const std::array<int64_t, 3> win_shape = {
+      1, static_cast<int64_t>(kWindowSamples), 1};
+  int win_idx = 0;
+
+  for (std::size_t start = 0; start < total_samples;
+       start += kHopSamples, ++win_idx) {
     const std::size_t take = std::min(kWindowSamples, total_samples - start);
     std::copy_n(mono.samples.data() + start, take, win.data());
-    const std::array<int64_t, 3> win_shape = {
-        1, static_cast<int64_t>(kWindowSamples), 1};
+    if (take < kWindowSamples) {
+      std::fill(win.begin() + static_cast<std::ptrdiff_t>(take), win.end(),
+                0.0f);
+    }
     Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
         mem_info, win.data(), win.size(), win_shape.data(), win_shape.size());
 
-    auto outputs = impl->session.Run(
-        Ort::RunOptions{nullptr}, input_names.data(), &input_tensor,
-        input_names.size(), output_names.data(), output_names.size());
+    std::vector<Ort::Value> outputs;
+    {
+      std::lock_guard<std::mutex> run_lock(impl->run_mutex);
+      outputs = impl->session.Run(
+          Ort::RunOptions{nullptr}, input_names.data(), &input_tensor,
+          input_names.size(), output_names.data(), output_names.size());
+    }
     if (outputs.size() <= max_output_idx) {
       throw std::runtime_error(
           "Basic Pitch ONNX session returned fewer outputs than expected");
     }
-    const auto note_shape =
-        outputs[note_idx].GetTensorTypeAndShapeInfo().GetShape();
+    const auto note_info = outputs[note_idx].GetTensorTypeAndShapeInfo();
+    const auto note_shape = note_info.GetShape();
     if (note_shape.size() < 2 || note_shape[note_shape.size() - 2] <= 0) {
       throw std::runtime_error(
           "Unexpected Basic Pitch note output tensor shape");
     }
     const std::size_t w_frames =
         static_cast<std::size_t>(note_shape[note_shape.size() - 2]);
-    const std::vector<float> w_note = copy_tensor(outputs[note_idx]);
-    const std::vector<float> w_onset = copy_tensor(outputs[onset_idx]);
-    const std::vector<float> w_contour = copy_tensor(outputs[contour_idx]);
+    const std::size_t w_note_size = note_info.GetElementCount();
+    const float* w_note_ptr = outputs[note_idx].GetTensorData<float>();
+    const std::size_t w_onset_size =
+        outputs[onset_idx].GetTensorTypeAndShapeInfo().GetElementCount();
+    const float* w_onset_ptr = outputs[onset_idx].GetTensorData<float>();
+    const std::size_t w_contour_size =
+        outputs[contour_idx].GetTensorTypeAndShapeInfo().GetElementCount();
+    const float* w_contour_ptr = outputs[contour_idx].GetTensorData<float>();
 
     const bool is_last = (start + kWindowSamples >= total_samples);
     const std::size_t f_off = (start == 0) ? 0 : (w_frames / 4);
@@ -504,22 +591,26 @@ std::vector<overtone::core::NoteEvent> OnnxBasicPitchTranscriber::Transcribe(
       f_end = std::min(w_frames, std::max(f_off, valid_frames));
     }
     f_end = std::min(w_frames, f_end);
-    for (std::size_t f = f_off; f < f_end; ++f) {
-      if (w_note.size() < (f + 1) * num_pitches ||
-          w_onset.size() < (f + 1) * num_pitches) {
+    if (f_off < f_end) {
+      if (w_note_ptr == nullptr || w_onset_ptr == nullptr ||
+          w_note_size < f_end * num_pitches ||
+          w_onset_size < f_end * num_pitches) {
         throw std::runtime_error(
             "Basic Pitch ONNX note/onset tensor smaller than expected shape");
       }
-      merged.note.insert(merged.note.end(), w_note.begin() + f * num_pitches,
-                         w_note.begin() + (f + 1) * num_pitches);
-      merged.onset.insert(merged.onset.end(), w_onset.begin() + f * num_pitches,
-                          w_onset.begin() + (f + 1) * num_pitches);
-      if (w_contour.size() >= (f + 1) * contour_bins) {
+      merged.note.insert(merged.note.end(), w_note_ptr + f_off * num_pitches,
+                         w_note_ptr + f_end * num_pitches);
+      merged.onset.insert(merged.onset.end(), w_onset_ptr + f_off * num_pitches,
+                          w_onset_ptr + f_end * num_pitches);
+      if (w_contour_ptr != nullptr && w_contour_size >= f_end * contour_bins) {
         merged.contour.insert(merged.contour.end(),
-                              w_contour.begin() + f * contour_bins,
-                              w_contour.begin() + (f + 1) * contour_bins);
+                              w_contour_ptr + f_off * contour_bins,
+                              w_contour_ptr + f_end * contour_bins);
       }
-      ++merged.num_frames;
+      merged.num_frames += static_cast<int>(f_end - f_off);
+    }
+    if (on_progress) {
+      on_progress(win_idx + 1, total_wins);
     }
     if (is_last) break;
   }

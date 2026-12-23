@@ -1,11 +1,13 @@
 #include "overtone/core/audio_stream.h"
 
-#include "overtone/core/dsp.h"
-
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "overtone/core/dsp.h"
 
 namespace overtone::core {
 namespace {
@@ -197,8 +199,8 @@ std::size_t WavStreamFrameSource::ReadFrames(float* out_interleaved,
         eof_ = true;
         break;
       }
-      batch_frames =
-          std::min<std::size_t>(batch_frames, static_cast<std::size_t>(avail_frames));
+      batch_frames = std::min<std::size_t>(
+          batch_frames, static_cast<std::size_t>(avail_frames));
     }
 
     const std::size_t request_bytes = batch_frames * block_align;

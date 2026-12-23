@@ -1,3 +1,9 @@
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <string>
+
 #include "overtone/analysis/json_writer.h"
 #include "overtone/analysis/live_analyzer.h"
 #include "overtone/cnn_transcriber/cqt_cnn.h"
@@ -19,12 +25,6 @@
 #include "overtone/transcription/polyphonic_transcriber.h"
 #include "overtone/transcription/yin_tracker.h"
 #include "overtone/unet_separator/spectral_unet.h"
-
-#include <cmath>
-#include <filesystem>
-#include <fstream>
-#include <set>
-#include <string>
 
 using overtone::cnn_transcriber::CqtCnnTranscriber;
 using overtone::core::AddDrumHit;
@@ -134,7 +134,8 @@ OVT_TEST(end_to_end_pipeline_all_four_stages) {
   std::filesystem::remove(midi_path);
 
   // Stage 4: Beat tracking, key estimation, quantization, Viterbi tab, XML.
-  // Accept exact 120 BPM or its 60 BPM half-tempo octave on a 2-bar chord/backbeat loop.
+  // Accept exact 120 BPM or its 60 BPM half-tempo octave on a 2-bar
+  // chord/backbeat loop.
   const auto grid = TrackBeats(mix);
   const bool tempo_matches =
       std::abs(grid.bpm - 120.0) <= 5.0 || std::abs(grid.bpm - 60.0) <= 3.0;
@@ -150,9 +151,10 @@ OVT_TEST(end_to_end_pipeline_all_four_stages) {
   const auto tab_notes = SolveTablature(score, tuning);
   OVT_EXPECT_TRUE(!tab_notes.empty());
   for (const auto& tn : tab_notes) {
-    OVT_EXPECT_EQ(tuning.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
-                      tn.fret,
-                  tn.midi_pitch);
+    OVT_EXPECT_EQ(
+        tuning.open_midi[static_cast<std::size_t>(tn.string_number - 1)] +
+            tn.fret,
+        tn.midi_pitch);
   }
 
   MusicXmlOptions xml_opts;

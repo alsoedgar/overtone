@@ -41,6 +41,34 @@ export interface ChordInfo {
   confidence?: number;
 }
 
+export interface VocalPhrase {
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface LyricLine {
+  time_sec: number;
+  end_sec?: number;
+  text: string;
+}
+
+export interface LyricsResponse {
+  ok: boolean;
+  session_rev: number;
+  lines: LyricLine[];
+  vocal_phrases: VocalPhrase[];
+}
+
+export interface ProgressSnapshot {
+  ok: boolean;
+  active: boolean;
+  percent: number;
+  stage: string;
+  kind: string;
+  elapsed_sec: number;
+  seq: number;
+}
+
 export interface ScoreData {
   title: string;
   separator_name?: string;
@@ -60,6 +88,7 @@ export interface ScoreData {
   chords: ChordInfo[];
   notes?: ScoreNoteEvent[];
   tab_notes: TabNote[];
+  vocal_phrases?: VocalPhrase[];
 }
 
 export interface StemMetric {
@@ -130,6 +159,8 @@ export interface ServerStatus {
   onnx_available?: boolean;
   onnx_sep_available?: boolean;
   onnx_transcribe_available?: boolean;
+  onnx_provider?: string;
+  onnx_gpu_available?: boolean;
   supported_providers?: string[];
 }
 
@@ -171,6 +202,8 @@ export interface ImportUrlResponse {
   onnx_available?: boolean;
   onnx_sep_available?: boolean;
   onnx_transcribe_available?: boolean;
+  onnx_provider?: string;
+  onnx_gpu_available?: boolean;
   supported_providers?: string[];
 }
 

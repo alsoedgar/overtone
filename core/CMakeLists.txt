@@ -6,6 +6,7 @@ add_library(ovt_core STATIC
     src/audio_io.cpp
     src/audio_stream.cpp
     src/process.cpp
+    src/tool_discovery.cpp
 )
 
 target_include_directories(ovt_core

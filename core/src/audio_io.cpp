@@ -86,8 +86,9 @@ std::string FormatMissingFfmpegError(AudioFormat format,
   const std::string action = writing ? "write" : "decode";
   return "Cannot " + action + " " + AudioFormatName(format) + " file '" + path +
          "': ffmpeg ('" + ffmpeg_path +
-         "') is not available. Convert the file to WAV or install ffmpeg and "
-         "ensure it is on PATH.";
+         "') is not available. Convert the file to WAV, run "
+         "start-overtone.bat (Windows) or ./start-overtone.sh (macOS/Linux), "
+         "or pass --ffmpeg-path.";
 }
 
 AudioBuffer ConvertChannels(const AudioBuffer& input, int target_channels) {

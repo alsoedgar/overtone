@@ -334,8 +334,12 @@ CqtSpectrogram CqtKernelBank::Compute(
 
   std::vector<float> decimated;
   const std::vector<float>* oct_signal = &mono_ptr->samples;
-  std::vector<std::complex<float>> fft_buf(static_cast<std::size_t>(fft_size_));
-  const std::ptrdiff_t half_fft = static_cast<std::ptrdiff_t>(fft_size_ / 2);
+  const std::size_t fft_n = static_cast<std::size_t>(fft_size_);
+  const std::size_t half_n = fft_n / 2;
+  const overtone::core::FftPlan plan(fft_n);
+  std::vector<float> real_buf(fft_n, 0.0f);
+  std::vector<std::complex<float>> fft_buf(fft_n);
+  const std::ptrdiff_t half_fft = static_cast<std::ptrdiff_t>(half_n);
 
   const int total_passes =
       std::max(num_octaves_, high_kernels_.empty() ? 0 : 1);
@@ -363,15 +367,30 @@ CqtSpectrogram CqtKernelBank::Compute(
           decim_factor));
       if (!have_prev_center || center != prev_center) {
         const std::ptrdiff_t start = center - half_fft;
-        for (int i = 0; i < fft_size_; ++i) {
-          const std::ptrdiff_t idx = start + i;
-          const float sample =
-              (idx >= 0 && idx < sig_len)
-                  ? (*oct_signal)[static_cast<std::size_t>(idx)]
-                  : 0.0f;
-          fft_buf[static_cast<std::size_t>(i)] = {sample, 0.0f};
+        const std::ptrdiff_t copy_start = std::max<std::ptrdiff_t>(0, start);
+        const std::ptrdiff_t copy_end = std::min<std::ptrdiff_t>(
+            sig_len, start + static_cast<std::ptrdiff_t>(fft_n));
+        if (copy_start < copy_end) {
+          const std::size_t head_pad =
+              static_cast<std::size_t>(copy_start - start);
+          const std::size_t copy_len =
+              static_cast<std::size_t>(copy_end - copy_start);
+          if (head_pad > 0) {
+            std::fill_n(real_buf.data(), head_pad, 0.0f);
+          }
+          std::copy_n(oct_signal->data() + static_cast<std::size_t>(copy_start),
+                      copy_len, real_buf.data() + head_pad);
+          const std::size_t tail_start = head_pad + copy_len;
+          if (tail_start < fft_n) {
+            std::fill_n(real_buf.data() + tail_start, fft_n - tail_start, 0.0f);
+          }
+        } else {
+          std::fill_n(real_buf.data(), fft_n, 0.0f);
         }
-        overtone::core::FftInPlace(fft_buf, false);
+        plan.ExecuteReal(real_buf.data(), fft_buf.data());
+        for (std::size_t k = 1; k < half_n; ++k) {
+          fft_buf[fft_n - k] = std::conj(fft_buf[k]);
+        }
         prev_center = center;
         have_prev_center = true;
       }

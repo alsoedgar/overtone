@@ -1,6 +1,7 @@
 #include "overtone/ml/layers.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <random>
@@ -51,7 +52,7 @@ void EnsureOutputShape(Tensor& out, int n, int c, int h, int w) {
       out.data.size() == expected) {
     return;
   }
-  out = Tensor(n, c, h, w);
+  out = Tensor(n, c, h, w, false);
 }
 
 void ValidateLinearInput(const Tensor& input, int in_features,
@@ -215,14 +216,15 @@ void ComputeConv2dForward(const Tensor& input, const Parameter& weight,
               const float w0 = w_plane[kh * 3 + 0];
               const float w1 = w_plane[kh * 3 + 1];
               const float w2 = w_plane[kh * 3 + 2];
-              for (int ow = 1; ow < in_w; ++ow) {
-                y_row[ow] += x_row[ow - 1] * w0;
-              }
-              for (int ow = 0; ow < in_w; ++ow) {
-                y_row[ow] += x_row[ow] * w1;
-              }
-              for (int ow = 0; ow < in_w - 1; ++ow) {
-                y_row[ow] += x_row[ow + 1] * w2;
+              y_row[0] += x_row[0] * w1;
+              if (in_w > 1) {
+                y_row[0] += x_row[1] * w2;
+                for (int ow = 1; ow < in_w - 1; ++ow) {
+                  y_row[ow] +=
+                      x_row[ow - 1] * w0 + x_row[ow] * w1 + x_row[ow + 1] * w2;
+                }
+                y_row[in_w - 1] +=
+                    x_row[in_w - 2] * w0 + x_row[in_w - 1] * w1;
               }
             }
           }
@@ -230,6 +232,16 @@ void ComputeConv2dForward(const Tensor& input, const Parameter& weight,
       }
     }
     return;
+  }
+
+  std::array<std::pair<int, int>, 16> width_ranges{};
+  const bool cache_ranges =
+      kernel_size <= static_cast<int>(width_ranges.size());
+  if (cache_ranges) {
+    for (int kw = 0; kw < kernel_size; ++kw) {
+      width_ranges[static_cast<std::size_t>(kw)] =
+          ComputeOutputWidthRange(input.w, out_w, stride, padding, kw);
+    }
   }
 
   for (int ni = 0; ni < input.n; ++ni) {
@@ -261,7 +273,10 @@ void ComputeConv2dForward(const Tensor& input, const Parameter& weight,
                               static_cast<std::size_t>(kernel_size);
             for (int kw = 0; kw < kernel_size; ++kw) {
               const auto [ow_lo, ow_hi] =
-                  ComputeOutputWidthRange(input.w, out_w, stride, padding, kw);
+                  cache_ranges
+                      ? width_ranges[static_cast<std::size_t>(kw)]
+                      : ComputeOutputWidthRange(input.w, out_w, stride, padding,
+                                                kw);
               if (ow_lo >= ow_hi) {
                 continue;
               }
@@ -374,9 +389,9 @@ Linear::Linear(int in_features, int out_features, std::uint32_t seed,
         "Linear: in_features and out_features must be positive.");
   }
   weight_.name = name_prefix + ".weight";
-  weight_.value = Tensor(out_features, in_features, 1, 1);
+  weight_.value = Tensor(out_features, in_features, 1, 1, false);
   bias_.name = name_prefix + ".bias";
-  bias_.value = Tensor(out_features, 1, 1, 1);
+  bias_.value = Tensor(out_features, 1, 1, 1, false);
 
   const float stddev =
       (init_mode == InitMode::kHe)
@@ -421,7 +436,7 @@ Tensor Linear::Backward(const Tensor& d_out) {
   weight_.value.EnsureGrad();
   bias_.value.EnsureGrad();
 
-  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_);
+  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_, false);
   const float* w_data = weight_.value.data.data();
   const float* x_data = cached_input_.data();
   const float* dy_data = d_out.data.data();
@@ -470,9 +485,10 @@ Conv2d::Conv2d(int in_channels, int out_channels, int kernel_size, int stride,
         "padding non-negative.");
   }
   weight_.name = name_prefix + ".weight";
-  weight_.value = Tensor(out_channels, in_channels, kernel_size, kernel_size);
+  weight_.value =
+      Tensor(out_channels, in_channels, kernel_size, kernel_size, false);
   bias_.name = name_prefix + ".bias";
-  bias_.value = Tensor(out_channels, 1, 1, 1);
+  bias_.value = Tensor(out_channels, 1, 1, 1, false);
 
   const float fan_in =
       static_cast<float>(in_channels * kernel_size * kernel_size);
@@ -511,7 +527,7 @@ Tensor Conv2d::Backward(const Tensor& d_out) {
   weight_.value.EnsureGrad();
   bias_.value.EnsureGrad();
 
-  Tensor d_input(cached_n_, in_channels_, cached_h_, cached_w_);
+  Tensor d_input(cached_n_, in_channels_, cached_h_, cached_w_, false);
   const float* x_data = cached_input_.data();
   const float* w_data = weight_.value.data.data();
   const float* dy_data = d_out.data.data();
@@ -644,7 +660,7 @@ Tensor MaxPool2d2x2::Forward(const Tensor& input) {
   cached_out_h_ = out_h;
   cached_out_w_ = out_w;
 
-  Tensor out(input.n, input.c, out_h, out_w);
+  Tensor out(input.n, input.c, out_h, out_w, false);
   argmax_indices_.resize(out.size());
 
   const std::size_t in_hw =
@@ -739,7 +755,7 @@ void MaxPool2d2x2::ForwardInference(const Tensor& input, Tensor& out) const {
 Tensor MaxPool2d2x2::Backward(const Tensor& d_out) {
   CheckCachedShapeMatches(cached_n_, cached_c_, cached_out_h_, cached_out_w_,
                           d_out, "MaxPool2d2x2::Backward");
-  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_);
+  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_, false);
   const std::size_t total = d_out.size();
   for (std::size_t i = 0; i < total; ++i) {
     d_input.data[argmax_indices_[i]] += d_out.data[i];
@@ -794,7 +810,7 @@ Tensor Upsample2dNearest::Backward(const Tensor& d_out) {
   CheckCachedShapeMatches(cached_n_, cached_c_, cached_out_h_, cached_out_w_,
                           d_out, "Upsample2dNearest::Backward");
 
-  Tensor d_input(cached_n_, cached_c_, cached_in_h_, cached_in_w_);
+  Tensor d_input(cached_n_, cached_c_, cached_in_h_, cached_in_w_, false);
   std::vector<int> src_h(static_cast<std::size_t>(cached_out_h_));
   std::vector<int> src_w(static_cast<std::size_t>(cached_out_w_));
   for (int oh = 0; oh < cached_out_h_; ++oh) {
@@ -846,7 +862,7 @@ Tensor ConcatChannels(const Tensor& a, const Tensor& b) {
         "ConcatChannels: tensors must share N, H, and W dimensions.");
   }
 
-  Tensor out(a.n, a.c + b.c, a.h, a.w);
+  Tensor out(a.n, a.c + b.c, a.h, a.w, false);
   const std::size_t hw =
       static_cast<std::size_t>(a.h) * static_cast<std::size_t>(a.w);
   const std::size_t block_a = static_cast<std::size_t>(a.c) * hw;
@@ -871,8 +887,8 @@ void SplitChannelsGrad(const Tensor& d_out, int ch_a, Tensor& d_a,
         "SplitChannelsGrad: ch_a must be in [0, d_out.c].");
   }
   const int ch_b = d_out.c - ch_a;
-  d_a = Tensor(d_out.n, ch_a, d_out.h, d_out.w);
-  d_b = Tensor(d_out.n, ch_b, d_out.h, d_out.w);
+  d_a = Tensor(d_out.n, ch_a, d_out.h, d_out.w, false);
+  d_b = Tensor(d_out.n, ch_b, d_out.h, d_out.w, false);
 
   const std::size_t hw =
       static_cast<std::size_t>(d_out.h) * static_cast<std::size_t>(d_out.w);
@@ -898,7 +914,7 @@ Tensor ReLu::Forward(const Tensor& input) {
   cached_w_ = input.w;
   cached_input_ = input.data;
 
-  Tensor out(input.n, input.c, input.h, input.w);
+  Tensor out(input.n, input.c, input.h, input.w, false);
   const std::size_t total = input.size();
   for (std::size_t i = 0; i < total; ++i) {
     out.data[i] = cached_input_[i] > 0.0f ? cached_input_[i] : 0.0f;
@@ -916,7 +932,7 @@ void ReLu::ForwardInPlace(Tensor& x) const {
 Tensor ReLu::Backward(const Tensor& d_out) {
   CheckCachedShapeMatches(cached_n_, cached_c_, cached_h_, cached_w_, d_out,
                           "ReLu::Backward");
-  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_);
+  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_, false);
   const std::size_t total = d_out.size();
   for (std::size_t i = 0; i < total; ++i) {
     d_input.data[i] = cached_input_[i] > 0.0f ? d_out.data[i] : 0.0f;
@@ -938,7 +954,7 @@ Tensor LeakyReLu::Forward(const Tensor& input) {
   cached_w_ = input.w;
   cached_input_ = input.data;
 
-  Tensor out(input.n, input.c, input.h, input.w);
+  Tensor out(input.n, input.c, input.h, input.w, false);
   const std::size_t total = input.size();
   for (std::size_t i = 0; i < total; ++i) {
     const float x = cached_input_[i];
@@ -957,7 +973,7 @@ void LeakyReLu::ForwardInPlace(Tensor& x) const {
 Tensor LeakyReLu::Backward(const Tensor& d_out) {
   CheckCachedShapeMatches(cached_n_, cached_c_, cached_h_, cached_w_, d_out,
                           "LeakyReLu::Backward");
-  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_);
+  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_, false);
   const std::size_t total = d_out.size();
   for (std::size_t i = 0; i < total; ++i) {
     d_input.data[i] =
@@ -973,7 +989,7 @@ Tensor Sigmoid::Forward(const Tensor& input) {
   cached_h_ = input.h;
   cached_w_ = input.w;
 
-  Tensor out(input.n, input.c, input.h, input.w);
+  Tensor out(input.n, input.c, input.h, input.w, false);
   const std::size_t total = input.size();
   cached_output_.resize(total);
   for (std::size_t i = 0; i < total; ++i) {
@@ -994,7 +1010,7 @@ void Sigmoid::ForwardInPlace(Tensor& x) const {
 Tensor Sigmoid::Backward(const Tensor& d_out) {
   CheckCachedShapeMatches(cached_n_, cached_c_, cached_h_, cached_w_, d_out,
                           "Sigmoid::Backward");
-  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_);
+  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_, false);
   const std::size_t total = d_out.size();
   for (std::size_t i = 0; i < total; ++i) {
     const float s = cached_output_[i];
@@ -1010,7 +1026,7 @@ Tensor Tanh::Forward(const Tensor& input) {
   cached_h_ = input.h;
   cached_w_ = input.w;
 
-  Tensor out(input.n, input.c, input.h, input.w);
+  Tensor out(input.n, input.c, input.h, input.w, false);
   const std::size_t total = input.size();
   cached_output_.resize(total);
   for (std::size_t i = 0; i < total; ++i) {
@@ -1031,7 +1047,7 @@ void Tanh::ForwardInPlace(Tensor& x) const {
 Tensor Tanh::Backward(const Tensor& d_out) {
   CheckCachedShapeMatches(cached_n_, cached_c_, cached_h_, cached_w_, d_out,
                           "Tanh::Backward");
-  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_);
+  Tensor d_input(cached_n_, cached_c_, cached_h_, cached_w_, false);
   const std::size_t total = d_out.size();
   for (std::size_t i = 0; i < total; ++i) {
     const float t = cached_output_[i];

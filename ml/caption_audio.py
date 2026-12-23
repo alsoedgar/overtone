@@ -29,6 +29,39 @@ def caption_lines(segments):
             yield {"time_sec": start, "end_sec": end, "text": line.strip()}
 
 
+def transcribe_audio(model, audio, language):
+    """Transcribe audio tuned for singing over music, with a permissive retry."""
+    segments, _ = model.transcribe(
+        audio,
+        language=language,
+        word_timestamps=True,
+        beam_size=5,
+        condition_on_previous_text=False,
+        vad_filter=False,
+        no_speech_threshold=0.9,
+        log_prob_threshold=-1.5,
+    )
+    cues = list(caption_lines(segments))
+    if cues:
+        print(f"pass=primary cues={len(cues)}", file=sys.stderr)
+        return cues
+    if hasattr(audio, "seek"):
+        audio.seek(0)
+    segments, _ = model.transcribe(
+        audio,
+        language=language,
+        word_timestamps=True,
+        beam_size=5,
+        condition_on_previous_text=False,
+        vad_filter=False,
+        no_speech_threshold=None,
+        log_prob_threshold=None,
+    )
+    cues = list(caption_lines(segments))
+    print(f"pass=fallback cues={len(cues)}", file=sys.stderr)
+    return cues
+
+
 def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
@@ -40,12 +73,8 @@ def main():
                          local_files_only=True)
     if not model.model.is_multilingual and language != "en":
         sys.exit(2)
-    segments, _ = model.transcribe(
-        audio, language=language, word_timestamps=True, beam_size=3,
-        condition_on_previous_text=False, vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 650},
-    )
-    print(json.dumps(list(caption_lines(segments)), allow_nan=False))
+    print(json.dumps(transcribe_audio(model, audio, language),
+                     allow_nan=False))
 
 
 if __name__ == "__main__":

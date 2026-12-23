@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -446,6 +447,13 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
                   std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"curl_available\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"onnx_available\":false") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"onnx_compiled\":false") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      status.find("\"onnx_sep_model_found\":false") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      status.find("\"onnx_transcribe_model_found\":false") !=
+      std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"onnx_providers\":[]") != std::string::npos);
   OVT_EXPECT_TRUE(
       status.find("\"onnx_sep_available\":false") != std::string::npos);
   OVT_EXPECT_TRUE(
@@ -458,6 +466,20 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(status.find("\"detected_stems\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"stem_presence\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"pipeline_info\":") != std::string::npos);
+  {
+    const auto body_pos = status.find("\r\n\r\n");
+    OVT_EXPECT_TRUE(body_pos != std::string::npos);
+    overtone::web_ui::JsonValue sdoc;
+    std::string serr;
+    OVT_EXPECT_TRUE(overtone::web_ui::ParseJson(
+        status.substr(body_pos + 4), &sdoc, &serr));
+    const auto* pipe = sdoc.Find("pipeline_info");
+    OVT_EXPECT_TRUE(pipe && pipe->IsObject());
+    OVT_EXPECT_TRUE(pipe->Find("provider") != nullptr &&
+                    pipe->Find("provider")->IsString());
+    OVT_EXPECT_TRUE(pipe->Find("gpu_device_name") != nullptr &&
+                    pipe->Find("gpu_device_name")->IsString());
+  }
   OVT_EXPECT_TRUE(status.find("\"album\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"separator\":\"hpss\"") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"transcriber\":\"poly\"") != std::string::npos);
@@ -506,6 +528,13 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(
       SendPost(port, "/api/captions", "{}").find("400 Bad Request") !=
       std::string::npos);
+  OVT_EXPECT_TRUE(
+      SendPost(port, "/api/captions/youtube", "{}", "application/json", false)
+          .find("403 Forbidden") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      SendPost(port, "/api/captions/youtube",
+               R"({"url":"https://youtu.be/dQw4w9WgXcQ"})")
+          .find("403 Forbidden") != std::string::npos);
   const std::string stale = R"({"session_rev":0,"lines":[]})";
   OVT_EXPECT_TRUE(SendPost(port, "/api/lyrics", stale).find("409 Conflict") !=
                   std::string::npos);
@@ -833,6 +862,55 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(nf.find("404 Not Found") != std::string::npos);
 
   server.Stop();
+}
+
+OVT_TEST(ParseWebVttCuesStripsTagsEntitiesAndDeduplicatesRollingSubs) {
+  const std::string vtt =
+      "\xEF\xBB\xBFWEBVTT\r\n"
+      "Kind: captions\r\n"
+      "Language: en\r\n"
+      "\r\n"
+      "NOTE ignore this comment\r\n"
+      "still a comment\r\n"
+      "\r\n"
+      "STYLE\r\n"
+      "::cue { color: white; }\r\n"
+      "\r\n"
+      "1\r\n"
+      "00:00:00.000 --> 00:00:02.500 align:start position:0%\r\n"
+      "hello<00:00:00.500><c> world</c> &amp; &#39;friends&#39;\r\n"
+      "\r\n"
+      "00:00:02.500 --> 00:00:02.510 align:start position:0%\r\n"
+      "hello world & 'friends'\r\n"
+      "\r\n"
+      "00:00:02.510 --> 00:00:05.000 align:start position:0%\r\n"
+      "hello world & 'friends'\r\n"
+      "<i>rock &lt;roll&gt;</i> &quot;now&quot;\r\n"
+      "\r\n"
+      "01:02.250 --> 01:04.750\r\n"
+      "next line\r\n"
+      "\r\n"
+      "01:04.750 --> 01:06.000\r\n"
+      "next line keeps growing\r\n"
+      "\r\n"
+      "01:30.000 --> 01:32.000\r\n"
+      "next line keeps growing\r\n";
+
+  const auto cues = overtone::web_ui::ParseWebVttCues(vtt);
+  OVT_EXPECT_EQ(cues.size(), std::size_t{4});
+  OVT_EXPECT_EQ(cues[0].text, std::string("hello world & 'friends'"));
+  OVT_EXPECT_TRUE(std::abs(cues[0].time_sec - 0.0) < 1e-6 &&
+                  std::abs(cues[0].end_sec - 2.51) < 1e-6);
+  OVT_EXPECT_EQ(cues[1].text, std::string("rock <roll> \"now\""));
+  OVT_EXPECT_TRUE(std::abs(cues[1].time_sec - 2.51) < 1e-6 &&
+                  std::abs(cues[1].end_sec - 5.0) < 1e-6);
+  OVT_EXPECT_EQ(cues[2].text, std::string("next line keeps growing"));
+  OVT_EXPECT_TRUE(std::abs(cues[2].time_sec - 62.25) < 1e-6 &&
+                  std::abs(cues[2].end_sec - 66.0) < 1e-6);
+  // Same line after a long gap (>1.5s) is preserved (e.g., repeated chorus).
+  OVT_EXPECT_EQ(cues[3].text, std::string("next line keeps growing"));
+  OVT_EXPECT_TRUE(std::abs(cues[3].time_sec - 90.0) < 1e-6 &&
+                  std::abs(cues[3].end_sec - 92.0) < 1e-6);
 }
 
 OVT_MAIN()

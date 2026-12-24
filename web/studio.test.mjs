@@ -372,15 +372,16 @@ test('mixer streams only audible ranges with a shared clock, exact mute and seek
   assert.equal(sources[2].when, 10 + (8 - 2) / 1.25);
   assert.equal(sources[2].skip, 0);
   // Per-source click-free fade-in applies only when skip > 0.
-  assert.ok(gains.length >= 5);
-  assert.deepEqual(gains[3].ramps[0], ['set', 0, sources[0].when]);
-  assert.equal(gains[3].ramps[1][0], 'ramp');
-  assert.equal(gains[3].ramps[1][1], 1);
-  assert.ok(Math.abs(gains[3].ramps[1][2] - (sources[0].when + 0.01)) < 1e-9);
+  assert.ok(gains.length >= 6);
+  assert.equal(gains[0].value, 1); // masterGain sits between stem gains and limiter
+  assert.deepEqual(gains[4].ramps[0], ['set', 0, sources[0].when]);
+  assert.equal(gains[4].ramps[1][0], 'ramp');
+  assert.equal(gains[4].ramps[1][1], 1);
+  assert.ok(Math.abs(gains[4].ramps[1][2] - (sources[0].when + 0.01)) < 1e-9);
   assert.equal(sources[0].buffer.getChannelData(1)[0], -0.5);
   mixer.setVolume('bass', 0);
-  assert.equal(gains[1].value, 0);
-  assert.equal(gains[1].end, ctx.currentTime + 0.01);
+  assert.equal(gains[2].value, 0);
+  assert.equal(gains[2].end, ctx.currentTime + 0.01);
   audio.currentTime = 19;
   mixer.sync();
   assert.ok(sources.every(s => s.stopped));
@@ -467,6 +468,89 @@ test('mixer rejects stale song ranges before playing them', async t => {
   assert.equal(errors.length, 1);
   assert.equal(sources.length, 0);
   mixer.close();
+});
+
+test('mixer masterGain scales output cleanly while preserving stem fader ratios and global sync', () => {
+  const createdNodes = [];
+  const makeCtx = () => {
+    const gains = [];
+    const limiters = [];
+    const ctx = {
+      currentTime: 5,
+      destination: { id: 'dest' },
+      createDynamicsCompressor() {
+        const node = {
+          threshold: { value: 0 }, knee: { value: 0 }, ratio: { value: 1 },
+          attack: { value: 0 }, release: { value: 0 },
+          connect(dest) { this.dest = dest; }, disconnect() { this.disconnected = true; },
+        };
+        limiters.push(node);
+        return node;
+      },
+      createGain() {
+        const gain = { value: 0, ramps: [],
+          setValueAtTime(v, t) { this.value = v; this.ramps.push(['set', v, t]); },
+          cancelScheduledValues() {},
+          linearRampToValueAtTime(v, t) { this.value = v; this.end = t; this.ramps.push(['ramp', v, t]); } };
+        const node = { gain, connect(dest) { this.dest = dest; }, disconnect() { this.disconnected = true; } };
+        gains.push(node);
+        return node;
+      },
+      close() {},
+    };
+    createdNodes.push({ ctx, gains, limiters });
+    return ctx;
+  };
+  const audio = { currentTime: 0, duration: 20, playbackRate: 1, paused: true, readyState: 4 };
+  try {
+    StemMixer.setGlobalMasterVolume(0.8);
+    const mixer = new StemMixer(makeCtx(), audio, 1, () => {}, () => {});
+    const { ctx, gains, limiters } = createdNodes[0];
+    const masterNode = gains[0];
+    assert.equal(masterNode.gain.value, 0.8);
+    assert.equal(masterNode.dest, limiters[0]);
+    assert.equal(limiters[0].dest, ctx.destination);
+
+    // Stem gains route into masterGain, preserving relative fader ratios.
+    mixer.setVolume('vocals', 0.5);
+    mixer.setVolume('bass', 1.0);
+    assert.equal(gains[1].dest, masterNode);
+    assert.equal(gains[2].dest, masterNode);
+    assert.equal(gains[1].gain.value, 0.5);
+    assert.equal(gains[2].gain.value, 1.0);
+
+    // Clamps out-of-range inputs and ramps smoothly to exact digital 0.
+    mixer.setMasterVolume(1.7);
+    assert.equal(masterNode.gain.value, 1);
+    assert.deepEqual(masterNode.gain.ramps.at(-2), ['set', 0.8, 5]);
+    assert.equal(masterNode.gain.ramps.at(-1)[1], 1);
+    assert.ok(Math.abs(masterNode.gain.ramps.at(-1)[2] - 5.01) < 1e-9);
+
+    ctx.currentTime = 6;
+    mixer.setMasterVolume(-0.4);
+    assert.equal(masterNode.gain.value, 0);
+    assert.deepEqual(masterNode.gain.ramps.at(-2), ['set', 1, 6]);
+    assert.equal(masterNode.gain.ramps.at(-1)[1], 0);
+    assert.ok(Math.abs(masterNode.gain.ramps.at(-1)[2] - 6.01) < 1e-9);
+    // Relative stem ratios are untouched by master mute.
+    assert.equal(gains[1].gain.value, 0.5);
+    assert.equal(gains[2].gain.value, 1.0);
+
+    // Global master volume updates existing mixers and initializes new ones (e.g. karaoke).
+    StemMixer.setGlobalMasterVolume(0.35);
+    assert.equal(masterNode.gain.value, 0.35);
+    const second = new StemMixer(makeCtx(), audio, 1, () => {}, () => {});
+    assert.equal(createdNodes[1].gains[0].gain.value, 0.35);
+    second.setVolume('drums', 0.7);
+    assert.equal(createdNodes[1].gains[1].dest, createdNodes[1].gains[0]);
+    assert.equal(createdNodes[1].gains[1].gain.value, 0.7);
+
+    mixer.close();
+    assert.equal(masterNode.disconnected, true);
+    second.close();
+  } finally {
+    StemMixer.setGlobalMasterVolume(1);
+  }
 });
 
 const cues = [

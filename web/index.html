@@ -764,6 +764,18 @@
           <span id="timeTot" class="time-stamp time-tot">00:00.0</span>
         </div>
         <div class="player-tools">
+          <div class="volume-control" role="group" aria-label="Master volume">
+            <button type="button" id="btnMute" class="btn-ghost vol-mute" data-level="high" aria-label="Mute audio" aria-pressed="false" title="Mute audio (M)">
+              <svg class="icon vol-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                <path class="vol-wave-low" d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                <path class="vol-wave-high" d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                <path class="vol-slash" d="M22 9l-6 6M16 9l6 6" />
+              </svg>
+            </button>
+            <input id="volSlider" type="range" min="0" max="100" step="1" value="80" aria-label="Master volume" style="--vol-pct: 80%;" />
+            <span id="volReadout" class="vol-readout mono" aria-hidden="true">80%</span>
+          </div>
           <button type="button" id="ccToggle" aria-label="Show captions" title="Show captions" aria-pressed="true">CC</button>
           <button type="button" id="toggleOptions" aria-expanded="false" aria-controls="playOptions" title="Loop, stems and playback source">
             <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"

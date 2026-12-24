@@ -106,6 +106,8 @@ const state = {
   stem: 'mix',
   availableStems: ['mix', 'vocals', 'bass', 'drums', 'other'] as string[],
   playbackMode: 'original' as PlaybackSourceMode,
+  masterVolume: 0.8,
+  masterMuted: false,
   scoreView: 'both' as ScoreViewMode,
   capo: 0,
   score: null as ScoreData | null,
@@ -2850,6 +2852,79 @@ function seekTo(sec: number): void {
   if (!audioEl.paused && !audioEl.ended) startTransport();
 }
 
+const VOL_STORAGE_KEY = 'overtone.masterVolume';
+const MUTE_STORAGE_KEY = 'overtone.masterMuted';
+
+function loadMasterAudioPrefs(): void {
+  try {
+    const savedVol = localStorage.getItem(VOL_STORAGE_KEY);
+    if (savedVol !== null) {
+      const parsed = parseFloat(savedVol);
+      if (Number.isFinite(parsed)) state.masterVolume = clamp(parsed, 0, 1);
+    }
+    const savedMute = localStorage.getItem(MUTE_STORAGE_KEY);
+    if (savedMute !== null) state.masterMuted = savedMute === 'true';
+  } catch {
+    // Private browsing or blocked storage.
+  }
+}
+
+function saveMasterAudioPrefs(): void {
+  try {
+    localStorage.setItem(VOL_STORAGE_KEY, String(state.masterVolume));
+    localStorage.setItem(MUTE_STORAGE_KEY, String(state.masterMuted));
+  } catch {
+    // Session-only fallback.
+  }
+}
+
+function effectiveMasterVolume(): number {
+  return state.masterMuted ? 0 : clamp(state.masterVolume, 0, 1);
+}
+
+function updateVolumeUi(): void {
+  const eff = effectiveMasterVolume();
+  const pct = Math.round(eff * 100);
+  const slider = document.getElementById('volSlider') as HTMLInputElement | null;
+  const readout = document.getElementById('volReadout');
+  const btnMute = document.getElementById('btnMute') as HTMLButtonElement | null;
+  if (slider) {
+    slider.value = String(pct);
+    slider.style.setProperty('--vol-pct', `${pct}%`);
+  }
+  if (readout) readout.textContent = `${pct}%`;
+  if (btnMute) {
+    const muted = state.masterMuted || state.masterVolume <= 0;
+    btnMute.dataset.level = muted ? 'muted' : eff < 0.5 ? 'low' : 'high';
+    btnMute.setAttribute('aria-pressed', String(muted));
+    btnMute.setAttribute('aria-label', muted ? 'Unmute audio' : 'Mute audio');
+    btnMute.title = muted ? 'Unmute audio (M)' : 'Mute audio (M)';
+  }
+}
+
+function applyMasterVolume(): void {
+  const eff = effectiveMasterVolume();
+  const mode = state.playbackMode;
+  const modeScale = mode === 'simulated' ? 0 : mode === 'blend' ? 0.6 : 1;
+  audioEl.volume = clamp(modeScale * eff, 0, 1);
+  recPreviewAudio.volume = eff;
+  synthEngine.setMasterVolume(eff);
+  StemMixer.setGlobalMasterVolume(eff);
+  state.studioMixer?.setMasterVolume(eff);
+  updateVolumeUi();
+}
+
+function toggleMasterMute(): void {
+  if (state.masterMuted || state.masterVolume <= 0) {
+    state.masterMuted = false;
+    if (state.masterVolume <= 0) state.masterVolume = 0.8;
+  } else {
+    state.masterMuted = true;
+  }
+  saveMasterAudioPrefs();
+  applyMasterVolume();
+}
+
 function closeStudioMixer(): void {
   if (!state.studioMixer) return;
   state.studioMixer.close();
@@ -2882,6 +2957,7 @@ function getOrCreateStudioMixer(): StemMixer | null {
         }
       },
     );
+    mixer.setMasterVolume(effectiveMasterVolume());
     state.studioMixer = mixer;
     state.studioMixerRev = rev;
     return mixer;
@@ -4457,6 +4533,15 @@ function bindEvents(): void {
     button.addEventListener('click', () => setDrawer(el(id).hidden ? id : ''));
   });
   el('toggleOptions').addEventListener('click', () => setOptions(el('playOptions').hidden));
+  el('btnMute').addEventListener('click', toggleMasterMute);
+  const volSlider = el<HTMLInputElement>('volSlider');
+  volSlider.addEventListener('input', () => {
+    const next = clamp((parseFloat(volSlider.value) || 0) / 100, 0, 1);
+    state.masterVolume = next;
+    state.masterMuted = next <= 0;
+    saveMasterAudioPrefs();
+    applyMasterVolume();
+  });
   el('fullMix').addEventListener('click', () => switchStem('mix'));
   el('expandScope').addEventListener('click', () => {
     expandChart(!el('dropHost').classList.contains('expanded'));
@@ -4878,7 +4963,11 @@ function bindEvents(): void {
       document
         .querySelectorAll('#playbackModeSwitcher button')
         .forEach((x) => x.classList.toggle('is-active', x === b));
-      audioEl.volume = mode === 'simulated' ? 0 : mode === 'blend' ? 0.6 : 1;
+      audioEl.volume = clamp(
+        (mode === 'simulated' ? 0 : mode === 'blend' ? 0.6 : 1) * effectiveMasterVolume(),
+        0,
+        1,
+      );
       synthEngine.setVolume(mode === 'simulated' ? 0.95 : mode === 'blend' ? 0.55 : 0);
       if (mode === 'original') synthEngine.stop();
     });
@@ -4899,7 +4988,7 @@ function bindEvents(): void {
         startMainSynth('simulated', startSec, speed);
         return;
       }
-      audioEl.volume = mode === 'blend' ? 0.6 : 1;
+      audioEl.volume = clamp((mode === 'blend' ? 0.6 : 1) * effectiveMasterVolume(), 0, 1);
       audioEl.playbackRate = speed;
       try {
         if (Math.abs(audioEl.currentTime - startSec) > 0.001) audioEl.currentTime = startSec;
@@ -5261,6 +5350,11 @@ function bindEvents(): void {
       expandChart(false);
       return;
     }
+    if (ev.key.toLowerCase() === 'm' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      toggleMasterMute();
+      return;
+    }
     if (state.view !== 'score' && !['Space', 'BracketLeft', 'BracketRight'].includes(ev.code)) return;
     if (ev.code === 'Space') {
       if (onInteractive) return;
@@ -5309,6 +5403,8 @@ async function boot(): Promise<void> {
   drawWaveform(undefined);
   setupResizeObservers();
   bindEvents();
+  loadMasterAudioPrefs();
+  applyMasterVolume();
   pianoRoll.setMode(state.rollMode);
   pianoRoll.setCapo(state.capo);
   pianoRoll.setLookAheadSec(Number(el<HTMLSelectElement>('selRollLookahead').value) || 3);

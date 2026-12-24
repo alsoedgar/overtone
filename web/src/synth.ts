@@ -137,6 +137,8 @@ export class ScoreSynthEngine {
   private sortedNotes: ScheduledNoteItem[] = [];
   private pianoTone = 'grand';
   private articulation = 'auto';
+  private baseVolume = 0.85;
+  private masterVolume = 0.8;
 
   setExpression(pianoTone: string, articulation: string): void {
     this.pianoTone = pianoTone;
@@ -151,7 +153,7 @@ export class ScoreSynthEngine {
     if (!this.ctx || this.ctx.state === 'closed') {
       this.ctx = new AudioContext();
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = 0.85;
+      this.masterGain.gain.value = this.baseVolume * this.masterVolume;
       // Preserve soft notes while taming the peaks of dense chords.
       const compressor = this.ctx.createDynamicsCompressor();
       compressor.threshold.value = -12;
@@ -164,10 +166,25 @@ export class ScoreSynthEngine {
     return this.ctx;
   }
 
-  setVolume(vol: number): void {
+  private applyGain(): void {
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(clamp(vol, 0, 1.2), this.ctx.currentTime, 0.02);
+      const target = this.baseVolume * this.masterVolume;
+      const param = this.masterGain.gain;
+      const now = this.ctx.currentTime;
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(param.value, now);
+      param.linearRampToValueAtTime(target, now + 0.01);
     }
+  }
+
+  setMasterVolume(vol: number): void {
+    this.masterVolume = clamp(Number.isFinite(vol) ? vol : 0, 0, 1);
+    this.applyGain();
+  }
+
+  setVolume(vol: number): void {
+    this.baseVolume = clamp(vol, 0, 1.2);
+    this.applyGain();
   }
 
   stop(): void {

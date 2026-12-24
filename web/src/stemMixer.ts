@@ -163,11 +163,22 @@ async function readClip(ctx: AudioContext, stem: Stem, revision: number, start: 
 }
 
 export class StemMixer {
+  private static active = new Set<StemMixer>();
+  private static globalMasterVolume = 1;
+
+  static setGlobalMasterVolume(volume: number): void {
+    const clamped = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0;
+    StemMixer.globalMasterVolume = clamped;
+    for (const mixer of StemMixer.active) mixer.setMasterVolume(clamped);
+  }
+
   private stems = new Map<string, Stem>();
   private windows = new Map<number, Map<Stem, Clip>>();
   private pending?: AbortController;
   private clock?: { time: number; offset: number; rate: number };
   private driftStrikes = 0;
+  private masterGain: GainNode;
+  private masterVolume: number;
   private limiter?: DynamicsCompressorNode;
   private output: AudioNode;
 
@@ -178,6 +189,9 @@ export class StemMixer {
     private onLoading: (loading: boolean) => void,
     private onError: () => void,
   ) {
+    this.masterVolume = StemMixer.globalMasterVolume;
+    this.masterGain = ctx.createGain();
+    this.masterGain.gain.value = this.masterVolume;
     if (typeof ctx.createDynamicsCompressor === 'function') {
       // Transparent safety ceiling so summing/boosting stems never harshly clips.
       const limiter = ctx.createDynamicsCompressor();
@@ -186,12 +200,27 @@ export class StemMixer {
       limiter.ratio.value = 20;
       limiter.attack.value = 0.002;
       limiter.release.value = 0.05;
+      this.masterGain.connect(limiter);
       limiter.connect(ctx.destination);
       this.limiter = limiter;
-      this.output = limiter;
     } else {
-      this.output = ctx.destination;
+      this.masterGain.connect(ctx.destination);
     }
+    this.output = this.masterGain;
+    StemMixer.active.add(this);
+  }
+
+  setMasterVolume(volume: number): void {
+    const clamped = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0;
+    if (clamped === this.masterVolume) return;
+    this.masterVolume = clamped;
+    // Smooth 10 ms ramp prevents clicks and reaches exact digital silence at 0.
+    const param = this.masterGain.gain;
+    const now = this.ctx.currentTime;
+    const value = param.value;
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(value, now);
+    param.linearRampToValueAtTime(clamped, now + 0.01);
   }
 
   setVolume(name: string, volume: number): void {
@@ -265,9 +294,11 @@ export class StemMixer {
   }
 
   close(): void {
+    StemMixer.active.delete(this);
     this.stop();
     this.windows.clear();
     for (const stem of this.stems.values()) stem.gain.disconnect();
+    this.masterGain.disconnect();
     this.limiter?.disconnect();
     void this.ctx.close();
   }

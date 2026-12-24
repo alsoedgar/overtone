@@ -73,6 +73,7 @@ body:not(.at-home) .workspace {
 .panel .panel-head h2, .score-desk .score-head h2, .lyrics-panel .lyrics-head h2,
 .piano-roll-head h2 { font: 600 19px/1.3 var(--font-sans); letter-spacing: -.035em; }
 .transport { padding-inline: clamp(16px, 2.5vw, 42px); box-shadow: 0 -6px 24px #21251b05; }
+.volume-control { border-color: var(--hairline-strong); background: var(--surface-subtle); }
 .expression-controls, .import-preferences { display: flex; flex-wrap: wrap; gap: 12px 20px; }
 .expression-controls label, .import-preferences label {
   display: inline-flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 13px;

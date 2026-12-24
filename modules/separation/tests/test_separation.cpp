@@ -22,6 +22,8 @@ using overtone::core::ComputeMedian;
 using overtone::core::MidiToHz;
 using overtone::core::StemSet;
 using overtone::core::SynthNotes;
+using overtone::separation::ApplySoftBleedGate;
+using overtone::separation::ApplyStemEnsembleOverride;
 using overtone::separation::ApplyVocalSpecialistOverride;
 using overtone::separation::DemucsConfig;
 using overtone::separation::HpssConfig;
@@ -798,6 +800,11 @@ OVT_TEST(demucs_config_defaults_and_shift_validation) {
   OVT_EXPECT_TRUE(cfg.reflect_pad);
   OVT_EXPECT_TRUE(cfg.residual_to_other);
   OVT_EXPECT_TRUE(cfg.vocal_specialist_model_path.empty());
+  OVT_EXPECT_TRUE(cfg.secondary_separator_model_path.empty());
+  OVT_EXPECT_NEAR(cfg.secondary_bass_weight, 1.0, 1e-6);
+  OVT_EXPECT_NEAR(cfg.secondary_drums_weight, 1.0, 1e-6);
+  OVT_EXPECT_TRUE(!cfg.soft_bleed_gate);
+  OVT_EXPECT_NEAR(cfg.bleed_gate_db, -50.0, 1e-6);
 
   DemucsConfig bad;
   bad.shifts = -1;
@@ -809,6 +816,217 @@ OVT_TEST(demucs_config_defaults_and_shift_validation) {
     threw = true;
   }
   OVT_EXPECT_TRUE(threw);
+}
+
+OVT_TEST(demucs_config_ensemble_and_gate_validation) {
+  auto expect_invalid = [](const DemucsConfig& cfg) {
+    bool threw = false;
+    try {
+      const OnnxDemucsSeparator sep("unused.onnx", cfg);
+      (void)sep;
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    OVT_EXPECT_TRUE(threw);
+  };
+
+  const float nan_val = std::numeric_limits<float>::quiet_NaN();
+  const float inf_val = std::numeric_limits<float>::infinity();
+
+  for (float bad_w : {-0.1f, 1.1f, nan_val, inf_val, -inf_val}) {
+    DemucsConfig c1;
+    c1.secondary_bass_weight = bad_w;
+    expect_invalid(c1);
+    DemucsConfig c2;
+    c2.secondary_drums_weight = bad_w;
+    expect_invalid(c2);
+  }
+  for (float bad_db : {-121.0f, -9.5f, 0.0f, nan_val, inf_val, -inf_val}) {
+    DemucsConfig c;
+    c.bleed_gate_db = bad_db;
+    expect_invalid(c);
+  }
+
+  DemucsConfig valid;
+  valid.secondary_bass_weight = 0.0f;
+  valid.secondary_drums_weight = 1.0f;
+  valid.bleed_gate_db = -120.0f;
+  const OnnxDemucsSeparator sep_lo("unused.onnx", valid);
+  OVT_EXPECT_NEAR(sep_lo.config().bleed_gate_db, -120.0, 1e-6);
+
+  valid.bleed_gate_db = -10.0f;
+  const OnnxDemucsSeparator sep_hi("unused.onnx", valid);
+  OVT_EXPECT_NEAR(sep_hi.config().bleed_gate_db, -10.0, 1e-6);
+}
+
+OVT_TEST(stem_ensemble_override_blends_and_preserves_6s_consistency) {
+  auto make_buf = [](const std::vector<float>& vals, int sr = 44100,
+                     int ch = 2) {
+    AudioBuffer buf;
+    buf.sample_rate = sr;
+    buf.channels = ch;
+    buf.samples = vals;
+    return buf;
+  };
+
+  StemSet primary;
+  primary.vocals = make_buf({0.3f, -0.3f, 0.1f, 0.2f});
+  primary.bass = make_buf({0.2f, 0.2f, 0.0f, 0.0f});
+  primary.drums = make_buf({0.4f, -0.4f, 0.2f, -0.2f});
+  primary.guitar = make_buf({0.1f, 0.05f, -0.1f, 0.0f});
+  primary.piano = make_buf({-0.05f, 0.1f, 0.05f, -0.1f});
+  primary.other = make_buf({0.0f, 0.0f, 0.0f, 0.0f});
+
+  StemSet secondary;
+  secondary.bass = make_buf({0.6f, -0.2f, 0.4f, 0.2f});
+  secondary.drums = make_buf({0.0f, 0.4f, 0.6f, 0.2f});
+
+  const AudioBuffer mix = make_buf({0.95f, 0.05f, 0.55f, 0.35f});
+  ApplyStemEnsembleOverride(mix, secondary, 0.25f, 0.75f, true, &primary);
+
+  const std::vector<float> expected_bass = {0.3f, 0.1f, 0.1f, 0.05f};
+  const std::vector<float> expected_drums = {0.1f, 0.2f, 0.5f, 0.1f};
+  for (std::size_t i = 0; i < 4; ++i) {
+    OVT_EXPECT_NEAR(primary.bass.samples[i], expected_bass[i], 1e-6);
+    OVT_EXPECT_NEAR(primary.drums.samples[i], expected_drums[i], 1e-6);
+    // Guitar, piano, and vocals remain preserved from primary.
+    const float sum = primary.vocals.samples[i] + primary.bass.samples[i] +
+                      primary.drums.samples[i] + primary.guitar.samples[i] +
+                      primary.piano.samples[i] + primary.other.samples[i];
+    OVT_EXPECT_NEAR(sum, mix.samples[i], 1e-6);
+  }
+  OVT_EXPECT_NEAR(primary.guitar.samples[0], 0.1, 1e-6);
+  OVT_EXPECT_NEAR(primary.piano.samples[0], -0.05, 1e-6);
+
+  // Format mismatch throws invalid_argument.
+  StemSet bad_sr;
+  bad_sr.bass = make_buf({0.1f, 0.2f, 0.3f, 0.4f}, 48000, 2);
+  bool threw = false;
+  try {
+    ApplyStemEnsembleOverride(mix, bad_sr, 1.0f, 1.0f, true, &primary);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  OVT_EXPECT_TRUE(threw);
+
+  // Frame count mismatch throws invalid_argument.
+  StemSet bad_len;
+  bad_len.drums = make_buf({0.1f, 0.2f}, 44100, 2);
+  threw = false;
+  try {
+    ApplyStemEnsembleOverride(mix, bad_len, 1.0f, 1.0f, true, &primary);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  OVT_EXPECT_TRUE(threw);
+}
+
+OVT_TEST(soft_bleed_gate_leaves_active_untouched_and_suppresses_hiss) {
+  constexpr int kSampleRate = 44100;
+  constexpr double kDurationSec = 0.6;
+  const std::size_t frames =
+      static_cast<std::size_t>(kSampleRate * kDurationSec);
+  const double two_pi = 2.0 * std::numbers::pi_v<double>;
+
+  // Active signal at ~ -20 dBFS (peak 0.141 -> RMS ~0.10 = -20 dBFS).
+  AudioBuffer active;
+  active.sample_rate = kSampleRate;
+  active.channels = 2;
+  active.samples.resize(frames * 2, 0.0f);
+  for (std::size_t i = 0; i < frames; ++i) {
+    const float v = static_cast<float>(
+        0.1414 * std::sin(two_pi * 440.0 * static_cast<double>(i) /
+                          static_cast<double>(kSampleRate)));
+    active.at(i, 0) = v;
+    active.at(i, 1) = v;
+  }
+
+  // Quiet residual bleed at ~ -65 dBFS (RMS ~0.000562 -> peak ~0.000795).
+  AudioBuffer bleed;
+  bleed.sample_rate = kSampleRate;
+  bleed.channels = 2;
+  bleed.samples.resize(frames * 2, 0.0f);
+  for (std::size_t i = 0; i < frames; ++i) {
+    const float v = static_cast<float>(
+        0.000795 * std::sin(two_pi * 1000.0 * static_cast<double>(i) /
+                            static_cast<double>(kSampleRate)));
+    bleed.at(i, 0) = v;
+    bleed.at(i, 1) = v;
+  }
+
+  AudioBuffer mix;
+  mix.sample_rate = kSampleRate;
+  mix.channels = 2;
+  mix.samples.resize(frames * 2, 0.0f);
+  for (std::size_t i = 0; i < mix.samples.size(); ++i) {
+    mix.samples[i] = active.samples[i] + bleed.samples[i];
+  }
+
+  StemSet stems;
+  stems.vocals = active;
+  stems.bass = bleed;
+  stems.drums =
+      AudioBuffer{kSampleRate, 2, std::vector<float>(frames * 2, 0.0f)};
+  stems.other =
+      AudioBuffer{kSampleRate, 2, std::vector<float>(frames * 2, 0.0f)};
+
+  const double bleed_rms_before = stems.bass.Rms();
+  ApplySoftBleedGate(mix, -50.0f, true, &stems);
+
+  // Active signal >= gate_db must remain bit-identical.
+  bool bit_identical = true;
+  for (std::size_t i = 0; i < active.samples.size(); ++i) {
+    if (stems.vocals.samples[i] != active.samples[i]) {
+      bit_identical = false;
+      break;
+    }
+  }
+  OVT_EXPECT_TRUE(bit_identical);
+
+  // -65 dBFS bleed must be substantially attenuated with zero NaNs.
+  const double bleed_rms_after = stems.bass.Rms();
+  OVT_EXPECT_TRUE(std::isfinite(bleed_rms_after));
+  OVT_EXPECT_TRUE(bleed_rms_after < bleed_rms_before * 0.25);
+
+  // Mixture consistency must remain exact.
+  double max_err = 0.0;
+  for (std::size_t i = 0; i < mix.samples.size(); ++i) {
+    const double sum = static_cast<double>(stems.vocals.samples[i]) +
+                       static_cast<double>(stems.bass.samples[i]) +
+                       static_cast<double>(stems.drums.samples[i]) +
+                       static_cast<double>(stems.other.samples[i]);
+    OVT_EXPECT_TRUE(std::isfinite(sum));
+    max_err = std::max(max_err, std::abs(sum - mix.samples[i]));
+  }
+  OVT_EXPECT_TRUE(max_err < 1e-6);
+
+  // Transition test: 0.2 s active (-20 dBFS) -> 0.2 s bleed (-65 dBFS)
+  // -> 0.2 s active (-20 dBFS) must have smooth zero-click envelope.
+  AudioBuffer pulsed;
+  pulsed.sample_rate = kSampleRate;
+  pulsed.channels = 2;
+  pulsed.samples.resize(frames * 2, 0.0f);
+  const std::size_t seg = frames / 3u;
+  for (std::size_t i = 0; i < frames; ++i) {
+    const float amp = (i >= seg && i < 2u * seg) ? 0.000795f : 0.1414f;
+    const float v = static_cast<float>(
+        amp * std::sin(two_pi * 440.0 * static_cast<double>(i) /
+                       static_cast<double>(kSampleRate)));
+    pulsed.at(i, 0) = v;
+    pulsed.at(i, 1) = v;
+  }
+  StemSet pulsed_stems;
+  pulsed_stems.vocals = pulsed;
+  pulsed_stems.other =
+      AudioBuffer{kSampleRate, 2, std::vector<float>(frames * 2, 0.0f)};
+  ApplySoftBleedGate(pulsed, -50.0f, true, &pulsed_stems);
+  for (float s : pulsed_stems.vocals.samples) {
+    OVT_EXPECT_TRUE(std::isfinite(s));
+  }
+  const AudioBuffer mid_bleed = pulsed_stems.vocals.Slice(0.30, 0.36);
+  const AudioBuffer start_active = pulsed_stems.vocals.Slice(0.02, 0.12);
+  OVT_EXPECT_TRUE(mid_bleed.Rms() < 0.0002f);
+  OVT_EXPECT_NEAR(start_active.Rms(), 0.1, 0.01);
 }
 
 OVT_TEST(onnx_demucs_availability_matches_build_flag) {

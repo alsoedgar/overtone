@@ -35,6 +35,83 @@ namespace {
 
 inline float FiniteOrZero(float v) { return std::isfinite(v) ? v : 0.0f; }
 
+void ValidateStemMatchesMix(const overtone::core::AudioBuffer& stem,
+                            const overtone::core::AudioBuffer& mix,
+                            const char* message) {
+  if (!stem.empty() && (stem.channels != mix.channels ||
+                        stem.sample_rate != mix.sample_rate ||
+                        stem.samples.size() != mix.samples.size())) {
+    throw std::invalid_argument(message);
+  }
+}
+
+void AssignResidualToOther(const overtone::core::AudioBuffer& mix,
+                           overtone::core::StemSet* stems) {
+  const std::size_t total = mix.samples.size();
+  const std::array<const overtone::core::AudioBuffer*, 5> active = {
+      &stems->vocals, &stems->drums, &stems->bass, &stems->guitar,
+      &stems->piano};
+  stems->other.sample_rate = mix.sample_rate;
+  stems->other.channels = mix.channels;
+  stems->other.samples.resize(total);
+  for (std::size_t i = 0; i < total; ++i) {
+    float sum = 0.0f;
+    for (const auto* track : active) {
+      if (!track->empty()) sum += FiniteOrZero(track->samples[i]);
+    }
+    stems->other.samples[i] = FiniteOrZero(mix.samples[i] - sum);
+  }
+}
+
+#ifdef OVT_USE_ONNXRUNTIME
+overtone::core::AudioBuffer AlignBufferToFormat(
+    const overtone::core::AudioBuffer& src, int target_sr, int target_channels,
+    std::size_t target_frames) {
+  overtone::core::AudioBuffer out;
+  out.sample_rate = target_sr;
+  out.channels = target_channels;
+  const std::size_t ch_sz = static_cast<std::size_t>(target_channels);
+  out.samples.assign(target_frames * ch_sz, 0.0f);
+  if (src.empty() || target_sr <= 0 || target_channels <= 0 ||
+      target_frames == 0u) {
+    return out;
+  }
+  overtone::core::AudioBuffer resampled;
+  const overtone::core::AudioBuffer* work = &src;
+  if (src.sample_rate != target_sr) {
+    resampled = overtone::core::ResampleAudio(src, target_sr);
+    work = &resampled;
+  }
+  const std::size_t copy_frames = std::min(target_frames, work->num_frames());
+  for (std::size_t i = 0; i < copy_frames; ++i) {
+    if (work->channels == target_channels) {
+      for (int ch = 0; ch < target_channels; ++ch) {
+        out.at(i, ch) = FiniteOrZero(work->at(i, ch));
+      }
+    } else if (work->channels == 1 && target_channels == 2) {
+      const float s = FiniteOrZero(work->at(i, 0));
+      out.at(i, 0) = s;
+      out.at(i, 1) = s;
+    } else if (work->channels == 2 && target_channels == 1) {
+      out.at(i, 0) = FiniteOrZero(0.5f * (work->at(i, 0) + work->at(i, 1)));
+    } else {
+      const int copy_ch = std::min(work->channels, target_channels);
+      for (int ch = 0; ch < copy_ch; ++ch) {
+        out.at(i, ch) = FiniteOrZero(work->at(i, ch));
+      }
+    }
+  }
+  return out;
+}
+
+void SanitizeStemInPlace(overtone::core::AudioBuffer* track) {
+  if (!track) return;
+  for (float& s : track->samples) {
+    s = FiniteOrZero(s);
+  }
+}
+#endif
+
 #ifdef OVT_USE_ONNXRUNTIME
 constexpr std::uint32_t kShiftRngSeed = 0x4F565444u;
 
@@ -214,16 +291,7 @@ void ApplyVocalSpecialistOverride(
   }
 
   if (residual_to_other) {
-    stems->other.sample_rate = mix.sample_rate;
-    stems->other.channels = mix.channels;
-    stems->other.samples.resize(total);
-    for (std::size_t i = 0; i < total; ++i) {
-      float sum = stems->vocals.samples[i];
-      for (const auto* track : fixed_backing) {
-        if (!track->empty()) sum += FiniteOrZero(track->samples[i]);
-      }
-      stems->other.samples[i] = FiniteOrZero(mix.samples[i] - sum);
-    }
+    AssignResidualToOther(mix, stems);
     return;
   }
 
@@ -262,6 +330,209 @@ void ApplyVocalSpecialistOverride(
       stems->other.samples[i] =
           FiniteOrZero(mix.samples[i] - stems->vocals.samples[i]);
     }
+  }
+}
+
+void ApplyStemEnsembleOverride(
+    const overtone::core::AudioBuffer& mix,
+    const overtone::core::StemSet& secondary, float bass_weight,
+    float drums_weight, bool residual_to_other,
+    overtone::core::StemSet* primary) {
+  if (!primary) {
+    throw std::invalid_argument(
+        "ApplyStemEnsembleOverride requires a non-null StemSet pointer");
+  }
+  if (!std::isfinite(bass_weight) || bass_weight < 0.0f || bass_weight > 1.0f) {
+    throw std::invalid_argument(
+        "ApplyStemEnsembleOverride: bass_weight must be in [0, 1]");
+  }
+  if (!std::isfinite(drums_weight) || drums_weight < 0.0f ||
+      drums_weight > 1.0f) {
+    throw std::invalid_argument(
+        "ApplyStemEnsembleOverride: drums_weight must be in [0, 1]");
+  }
+  if (mix.empty()) {
+    return;
+  }
+
+  ValidateStemMatchesMix(
+      secondary.bass, mix,
+      "ApplyStemEnsembleOverride: secondary bass format must match mix");
+  ValidateStemMatchesMix(
+      secondary.drums, mix,
+      "ApplyStemEnsembleOverride: secondary drums format must match mix");
+  const std::array<const overtone::core::AudioBuffer*, 6> prim_stems = {
+      &primary->vocals, &primary->drums,  &primary->bass,
+      &primary->other,  &primary->guitar, &primary->piano};
+  for (const auto* track : prim_stems) {
+    ValidateStemMatchesMix(
+        *track, mix,
+        "ApplyStemEnsembleOverride: primary stem format must match mix");
+  }
+
+  const std::size_t total = mix.samples.size();
+  auto blend_stem = [&](overtone::core::AudioBuffer* dst,
+                        const overtone::core::AudioBuffer& sec, float weight) {
+    if (sec.empty() || weight <= 0.0f) return;
+    const bool had_dst = !dst->empty();
+    if (!had_dst) {
+      dst->sample_rate = mix.sample_rate;
+      dst->channels = mix.channels;
+      dst->samples.assign(total, 0.0f);
+    }
+    if (weight >= 1.0f) {
+      for (std::size_t i = 0; i < total; ++i) {
+        dst->samples[i] = FiniteOrZero(sec.samples[i]);
+      }
+      return;
+    }
+    const float prim_w = 1.0f - weight;
+    for (std::size_t i = 0; i < total; ++i) {
+      const float p = had_dst ? FiniteOrZero(dst->samples[i]) : 0.0f;
+      const float s = FiniteOrZero(sec.samples[i]);
+      dst->samples[i] = FiniteOrZero(prim_w * p + weight * s);
+    }
+  };
+
+  blend_stem(&primary->bass, secondary.bass, bass_weight);
+  blend_stem(&primary->drums, secondary.drums, drums_weight);
+
+  if (residual_to_other) {
+    AssignResidualToOther(mix, primary);
+  }
+}
+
+void ApplySoftBleedGate(const overtone::core::AudioBuffer& mix, float gate_db,
+                        bool residual_to_other,
+                        overtone::core::StemSet* stems) {
+  if (!stems) {
+    throw std::invalid_argument(
+        "ApplySoftBleedGate requires a non-null StemSet pointer");
+  }
+  if (!std::isfinite(gate_db) || gate_db < -120.0f || gate_db > -10.0f) {
+    throw std::invalid_argument(
+        "ApplySoftBleedGate: gate_db must be finite and in [-120, -10]");
+  }
+  if (mix.empty()) {
+    return;
+  }
+  if (mix.sample_rate <= 0 || mix.channels <= 0) {
+    throw std::invalid_argument(
+        "ApplySoftBleedGate: mix sample_rate and channels must be positive");
+  }
+  const std::array<overtone::core::AudioBuffer*, 6> all_stems = {
+      &stems->vocals, &stems->drums,  &stems->bass,
+      &stems->other,  &stems->guitar, &stems->piano};
+  for (const auto* track : all_stems) {
+    ValidateStemMatchesMix(
+        *track, mix,
+        "ApplySoftBleedGate: stem format must match mix");
+  }
+
+  constexpr float kRatio = 2.5f;
+  constexpr float kKneeDb = 6.0f;
+  constexpr float kMinGainDb = -60.0f;
+  constexpr double kHopSec = 0.010;
+  constexpr double kWinSec = 0.020;
+  constexpr float kTauSec = 0.020f;
+
+  const std::size_t frames = mix.num_frames();
+  const std::size_t ch_sz = static_cast<std::size_t>(mix.channels);
+  const std::size_t hop_frames = std::max<std::size_t>(
+      1u, static_cast<std::size_t>(
+              std::llround(static_cast<double>(mix.sample_rate) * kHopSec)));
+  const std::size_t win_frames = std::max<std::size_t>(
+      hop_frames,
+      static_cast<std::size_t>(
+          std::llround(static_cast<double>(mix.sample_rate) * kWinSec)));
+  const std::size_t half_win = win_frames / 2u;
+  const std::size_t num_hops = (frames + hop_frames - 1u) / hop_frames;
+  const double thresh_sq =
+      std::pow(10.0, static_cast<double>(gate_db) / 10.0);
+  const float smooth_coeff = std::exp(
+      -static_cast<float>(hop_frames) /
+      (kTauSec * static_cast<float>(mix.sample_rate)));
+
+  const auto target_gain_for_mean_sq = [&](double mean_sq) -> float {
+    if (mean_sq >= thresh_sq) return 1.0f;
+    const double db = 10.0 * std::log10(std::max(mean_sq, 1e-24));
+    const float under_db = gate_db - static_cast<float>(db);
+    float gain_db = 0.0f;
+    if (under_db <= kKneeDb) {
+      const float u = under_db / kKneeDb;
+      gain_db = -(kRatio - 1.0f) * kKneeDb * 0.5f * u * u;
+    } else {
+      gain_db = -(kRatio - 1.0f) * (under_db - 0.5f * kKneeDb);
+    }
+    gain_db = std::max(gain_db, kMinGainDb);
+    return std::clamp(
+        FiniteOrZero(static_cast<float>(std::pow(10.0, gain_db / 20.0))), 0.0f,
+        1.0f);
+  };
+
+  std::vector<float> hop_gains(num_hops, 1.0f);
+  const std::array<overtone::core::AudioBuffer*, 5> isolated = {
+      &stems->vocals, &stems->bass, &stems->drums, &stems->guitar,
+      &stems->piano};
+
+  for (auto* track : isolated) {
+    if (track->empty()) continue;
+    for (std::size_t h = 0u; h < num_hops; ++h) {
+      const std::size_t f0 = h * hop_frames;
+      const std::size_t f1 = std::min(frames, f0 + hop_frames);
+      const std::size_t fc = f0 + (f1 - f0) / 2u;
+      const std::size_t w0 = (fc > half_win) ? (fc - half_win) : 0u;
+      const std::size_t w1 = std::min(frames, fc + win_frames - half_win);
+      const std::size_t sample_count = (w1 - w0) * ch_sz;
+      double sq_sum = 0.0;
+      for (std::size_t f = w0; f < w1; ++f) {
+        const std::size_t base = f * ch_sz;
+        for (std::size_t ch = 0u; ch < ch_sz; ++ch) {
+          const double v = static_cast<double>(
+              FiniteOrZero(track->samples[base + ch]));
+          sq_sum += v * v;
+        }
+      }
+      const double mean_sq =
+          (sample_count > 0u) ? (sq_sum / static_cast<double>(sample_count))
+                              : 0.0;
+      hop_gains[h] = target_gain_for_mean_sq(mean_sq);
+    }
+
+    float g = hop_gains[0];
+    for (std::size_t h = 1u; h < num_hops; ++h) {
+      const float target = hop_gains[h];
+      if (target == 1.0f && g == 1.0f) {
+        hop_gains[h] = 1.0f;
+      } else {
+        g = smooth_coeff * g + (1.0f - smooth_coeff) * target;
+        hop_gains[h] = std::clamp(FiniteOrZero(g), 0.0f, 1.0f);
+      }
+    }
+
+    for (std::size_t h = 0u; h < num_hops; ++h) {
+      const std::size_t f0 = h * hop_frames;
+      const std::size_t f1 = std::min(frames, f0 + hop_frames);
+      const float g0 = (h == 0u) ? hop_gains[0] : hop_gains[h - 1u];
+      const float g1 = hop_gains[h];
+      if (g0 == 1.0f && g1 == 1.0f) continue;
+      const std::size_t span = f1 - f0;
+      const float inv_span =
+          (span > 0u) ? (1.0f / static_cast<float>(span)) : 0.0f;
+      for (std::size_t f = f0; f < f1; ++f) {
+        const float t = static_cast<float>(f - f0) * inv_span;
+        const float gain = g0 + (g1 - g0) * t;
+        const std::size_t base = f * ch_sz;
+        for (std::size_t ch = 0u; ch < ch_sz; ++ch) {
+          track->samples[base + ch] =
+              FiniteOrZero(track->samples[base + ch] * gain);
+        }
+      }
+    }
+  }
+
+  if (residual_to_other) {
+    AssignResidualToOther(mix, stems);
   }
 }
 
@@ -339,6 +610,23 @@ OnnxDemucsSeparator::OnnxDemucsSeparator(std::string model_path,
   }
   if (config_.shifts < 0) {
     throw std::invalid_argument("DemucsConfig::shifts must be non-negative");
+  }
+  if (!std::isfinite(config_.secondary_bass_weight) ||
+      config_.secondary_bass_weight < 0.0f ||
+      config_.secondary_bass_weight > 1.0f) {
+    throw std::invalid_argument(
+        "DemucsConfig::secondary_bass_weight must be in [0, 1]");
+  }
+  if (!std::isfinite(config_.secondary_drums_weight) ||
+      config_.secondary_drums_weight < 0.0f ||
+      config_.secondary_drums_weight > 1.0f) {
+    throw std::invalid_argument(
+        "DemucsConfig::secondary_drums_weight must be in [0, 1]");
+  }
+  if (!std::isfinite(config_.bleed_gate_db) ||
+      config_.bleed_gate_db < -120.0f || config_.bleed_gate_db > -10.0f) {
+    throw std::invalid_argument(
+        "DemucsConfig::bleed_gate_db must be finite and in [-120, -10]");
   }
 }
 
@@ -536,9 +824,10 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
   const int channels = (mix.channels == 1) ? 1 : 2;
 
   std::vector<float> win(seg_len, 1.0f);
+  std::size_t fade = 0u;
   if (seg_len > 2) {
     const std::size_t overlap_len = (seg_len > step) ? (seg_len - step) : 0u;
-    const std::size_t fade = std::min<std::size_t>(seg_len / 2, overlap_len);
+    fade = std::min<std::size_t>(seg_len / 2, overlap_len);
     for (std::size_t i = 0; i < fade; ++i) {
       const double phase = std::numbers::pi_v<double> *
                            (static_cast<double>(i) + 0.5) /
@@ -762,8 +1051,18 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
         throw overtone::core::OnnxModelError(
             true, "ONNX separator output is shorter than its input segment");
       }
+      // Disable raised-cosine fades on non-overlapping clip edges (and entire
+      // short clips where total_segs == 1, e.g. RoFormer 352800-sample windows)
+      // to avoid ~1e-10 edge weights losing precision on normalization.
+      const bool fade_left = (seg_idx > 0);
+      const bool fade_right = (seg_idx + 1 < total_segs);
+      const auto seg_weight = [&](std::size_t i) -> float {
+        if (!fade_left && i < fade) return 1.0f;
+        if (!fade_right && i >= seg_len - fade) return 1.0f;
+        return win[i];
+      };
       for (std::size_t i = 0; i < valid; ++i) {
-        weight_sum[start + i] += win[i];
+        weight_sum[start + i] += seg_weight(i);
       }
       for (std::size_t s = 0; s < num_stems; ++s) {
         if (config_.residual_to_other && s == other_idx) continue;
@@ -772,6 +1071,7 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
             is_stereo_out ? (base_off + out_t) : base_off;
         auto& samples = tracks[s]->samples;
         for (std::size_t i = 0; i < valid; ++i) {
+          const float w = seg_weight(i);
           const float l = FiniteOrZero(
               is_fp32 ? out_ptr_f32[base_off + i]
                       : HalfToFloat(out_ptr_f16[base_off + i]));
@@ -779,10 +1079,10 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
               is_fp32 ? out_ptr_f32[right_off + i]
                       : HalfToFloat(out_ptr_f16[right_off + i]));
           if (channels == 1) {
-            samples[start + i] += 0.5f * (l + r) * win[i];
+            samples[start + i] += 0.5f * (l + r) * w;
           } else {
-            samples[2u * (start + i)] += l * win[i];
-            samples[2u * (start + i) + 1u] += r * win[i];
+            samples[2u * (start + i)] += l * w;
+            samples[2u * (start + i) + 1u] += r * w;
           }
         }
       }
@@ -869,22 +1169,31 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
   }
 
   auto tracks = make_tracks(&stems, num_stems, &other_idx);
+  const std::size_t target_frames = mix.num_frames();
   for (std::size_t s = 0; s < num_stems; ++s) {
     if (config_.residual_to_other && s == other_idx) continue;
     auto& track = *tracks[s];
-    if (track.sample_rate != mix.sample_rate) {
-      track = overtone::core::ResampleAudio(track, mix.sample_rate);
-      track.samples.resize(
-          mix.num_frames() * static_cast<std::size_t>(channels), 0.0f);
+    if (track.sample_rate != mix.sample_rate || track.channels != channels ||
+        track.num_frames() != target_frames) {
+      track = AlignBufferToFormat(track, mix.sample_rate, channels,
+                                  target_frames);
+    } else {
+      SanitizeStemInPlace(&track);
     }
   }
+  overtone::core::AudioBuffer aligned_mix_buf;
+  const overtone::core::AudioBuffer& aligned_mix =
+      (mix.channels == channels)
+          ? mix
+          : (aligned_mix_buf = AlignBufferToFormat(mix, mix.sample_rate,
+                                                   channels, target_frames));
   if (config_.residual_to_other) {
     // Enforce exact mixture consistency by assigning the residual to |other|.
     stems.other.sample_rate = mix.sample_rate;
     stems.other.channels = channels;
     stems.other.samples.resize(
-        mix.num_frames() * static_cast<std::size_t>(channels));
-    for (std::size_t i = 0; i < mix.num_frames(); ++i) {
+        target_frames * static_cast<std::size_t>(channels));
+    for (std::size_t i = 0; i < target_frames; ++i) {
       for (int ch = 0; ch < channels; ++ch) {
         float sum = stems.vocals.at(i, ch);
         if (num_stems >= 4u) {
@@ -893,21 +1202,53 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
         if (num_stems == 6u) {
           sum += stems.guitar.at(i, ch) + stems.piano.at(i, ch);
         }
-        stems.other.at(i, ch) = FiniteOrZero(mix.at(i, ch) - sum);
+        stems.other.at(i, ch) = FiniteOrZero(aligned_mix.at(i, ch) - sum);
       }
     }
+  }
+
+  if (!config_.secondary_separator_model_path.empty() &&
+      config_.secondary_separator_model_path != model_path_) {
+    DemucsConfig sec_cfg = config_;
+    sec_cfg.vocal_specialist_model_path.clear();
+    sec_cfg.secondary_separator_model_path.clear();
+    sec_cfg.soft_bleed_gate = false;
+    sec_cfg.residual_to_other = false;
+    OnnxDemucsSeparator secondary(config_.secondary_separator_model_path,
+                                  sec_cfg);
+    overtone::core::StemSet sec_stems = secondary.Separate(aligned_mix);
+    if (!sec_stems.bass.empty()) {
+      sec_stems.bass = AlignBufferToFormat(sec_stems.bass, mix.sample_rate,
+                                           channels, target_frames);
+    }
+    if (!sec_stems.drums.empty()) {
+      sec_stems.drums = AlignBufferToFormat(sec_stems.drums, mix.sample_rate,
+                                            channels, target_frames);
+    }
+    ApplyStemEnsembleOverride(
+        aligned_mix, sec_stems, config_.secondary_bass_weight,
+        config_.secondary_drums_weight, config_.residual_to_other, &stems);
   }
 
   if (!config_.vocal_specialist_model_path.empty() &&
       config_.vocal_specialist_model_path != model_path_) {
     DemucsConfig spec_cfg = config_;
     spec_cfg.vocal_specialist_model_path.clear();
+    spec_cfg.secondary_separator_model_path.clear();
+    spec_cfg.soft_bleed_gate = false;
     spec_cfg.residual_to_other = false;
     OnnxDemucsSeparator specialist(config_.vocal_specialist_model_path,
                                    spec_cfg);
-    const overtone::core::StemSet spec_stems = specialist.Separate(mix);
-    ApplyVocalSpecialistOverride(mix, spec_stems.vocals,
+    overtone::core::StemSet spec_stems = specialist.Separate(aligned_mix);
+    const overtone::core::AudioBuffer aligned_vocals = AlignBufferToFormat(
+        spec_stems.vocals, mix.sample_rate, channels, target_frames);
+    ApplyVocalSpecialistOverride(aligned_mix, aligned_vocals,
                                  config_.residual_to_other, &stems);
+  }
+
+  if (config_.soft_bleed_gate) {
+    ApplySoftBleedGate(aligned_mix, config_.bleed_gate_db,
+                       config_.residual_to_other, &stems);
   }
   return stems;
 #else

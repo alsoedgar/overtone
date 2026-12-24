@@ -30,6 +30,17 @@ struct DemucsConfig {
   // RoFormer). When set, overrides |vocals| and keeps backing stems consistent
   // with accompaniment = mix - vocals.
   std::string vocal_specialist_model_path;
+  // Optional path to a 4-stem specialist separator (e.g., htdemucs_ft_conv.onnx
+  // alongside htdemucs_6s_conv.onnx). Blends |bass| and |drums| while
+  // preserving |guitar|/|piano| from the primary model.
+  std::string secondary_separator_model_path;
+  float secondary_bass_weight = 1.0f;
+  float secondary_drums_weight = 1.0f;
+  // Optional gentle soft-knee bleed suppressor for isolated stems (vocals,
+  // bass, drums, guitar, piano). Re-enforces mixture consistency into |other|
+  // when |residual_to_other| is true.
+  bool soft_bleed_gate = false;
+  float bleed_gate_db = -50.0f;
 };
 
 // Maps a signed frame index to [0, len) using non-repeating edge reflection
@@ -46,6 +57,25 @@ void ApplyVocalSpecialistOverride(
     const overtone::core::AudioBuffer& mix,
     const overtone::core::AudioBuffer& specialist_vocals,
     bool residual_to_other, overtone::core::StemSet* stems);
+
+// Blends secondary |bass| and |drums| estimates into |primary| using weights
+// in [0, 1] while preserving |vocals|, |guitar|, and |piano| from |primary|.
+// Throws std::invalid_argument on invalid weights or format mismatches. When
+// |residual_to_other| is true, reassigns |primary->other| so sum(stems) == mix.
+void ApplyStemEnsembleOverride(
+    const overtone::core::AudioBuffer& mix,
+    const overtone::core::StemSet& secondary, float bass_weight,
+    float drums_weight, bool residual_to_other,
+    overtone::core::StemSet* primary);
+
+// Applies a soft-knee downward expander (ratio 2.5:1, 6 dB knee below gate_db)
+// with a 20 ms smoothed RMS envelope across 10 ms hops to isolated stems
+// (vocals, bass, drums, guitar, piano). Active audio >= gate_db stays untouched
+// (bit-identical gain = 1.0). When |residual_to_other| is true, reassigns
+// |stems->other| so sum(stems) == mix.
+void ApplySoftBleedGate(const overtone::core::AudioBuffer& mix, float gate_db,
+                        bool residual_to_other,
+                        overtone::core::StemSet* stems);
 
 // Optional HTDemucs / 2-stem vocal specialist backend executed via ONNX Runtime
 // with externalized STFT/ISTFT handled by overtone::core.

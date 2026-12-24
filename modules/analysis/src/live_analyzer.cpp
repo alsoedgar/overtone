@@ -40,6 +40,15 @@ constexpr float kStemPresenceRmsRatio = 0.07f;
 constexpr float kStemPresenceMinDbFs = -40.0f;
 constexpr float kStemPresenceFrameRatio = 0.08f;
 constexpr double kStemPresenceMinCoverage = 0.08;
+constexpr double kSparseStemMinCoverage = 0.03;
+constexpr float kSparseStemMinDbFs = -36.0f;
+constexpr float kSparseStemMinRmsRatio = 0.03f;
+constexpr float kSparseStemMinBandRatio = 0.55f;
+constexpr float kSparseStemMaxFlatness = 0.35f;
+constexpr float kTonalStemMaxFlatness = 0.45f;
+constexpr float kTonalStemMinBandRatio = 0.40f;
+constexpr float kOtherStemMaxFlatness = 0.65f;
+constexpr float kOtherStemMinBandRatio = 0.25f;
 constexpr float kMinFlatnessFloor = 1e-12f;
 constexpr double kMinTranscribedNoteSec = 0.035;
 constexpr float kMinTranscribedConfidence = 0.18f;
@@ -266,7 +275,8 @@ overtone::notation::Tuning ResolveTuning(const std::string& instrument) {
 }
 
 std::unique_ptr<overtone::core::Separator> MakeSeparator(
-    const std::string& backend, const std::string& model_path) {
+    const std::string& backend, const std::string& model_path,
+    const LiveAnalyzerConfig& config) {
   if (backend == "hpss") {
     return std::make_unique<overtone::separation::HpssSeparator>();
   }
@@ -288,8 +298,14 @@ std::unique_ptr<overtone::core::Separator> MakeSeparator(
       throw std::invalid_argument(
           "ONNX separator requires a model path (--sep-model)");
     }
+    overtone::separation::DemucsConfig demucs_cfg;
+    demucs_cfg.shifts = std::max(0, config.separator_shifts);
+    demucs_cfg.overlap = std::clamp(config.separator_overlap, 0.0f, 0.9f);
+    demucs_cfg.stereo_swap_tta = config.separator_stereo_swap;
+    demucs_cfg.vocal_specialist_model_path =
+        config.separator_vocal_model_path;
     return std::make_unique<overtone::separation::OnnxDemucsSeparator>(
-        model_path);
+        model_path, demucs_cfg);
   }
   throw std::invalid_argument("Unknown separator backend: " + backend +
                               " (expected hpss, unet, or onnx)");
@@ -772,7 +788,258 @@ std::vector<VocalPhrase> DetectVocalPhrases(
   return out;
 }
 
+void StemFrequencyBand(const std::string& stem_name, double nyquist,
+                       double* out_lo_hz, double* out_hi_hz) {
+  if (stem_name == "bass") {
+    *out_lo_hz = 35.0;
+    *out_hi_hz = std::min(nyquist, 320.0);
+  } else if (stem_name == "vocals") {
+    *out_lo_hz = 160.0;
+    *out_hi_hz = std::min(nyquist, 4500.0);
+  } else if (stem_name == "guitar") {
+    *out_lo_hz = 80.0;
+    *out_hi_hz = std::min(nyquist, 5000.0);
+  } else if (stem_name == "piano") {
+    *out_lo_hz = 50.0;
+    *out_hi_hz = std::min(nyquist, 6500.0);
+  } else if (stem_name == "drums") {
+    *out_lo_hz = 40.0;
+    *out_hi_hz = nyquist;
+  } else {
+    *out_lo_hz = 50.0;
+    *out_hi_hz = std::min(nyquist, 7500.0);
+  }
+}
+
+float UnitClamp(float v) {
+  return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
+}
+
 }  // namespace
+
+StemAcousticFeatures ComputeStemAcousticFeatures(
+    const overtone::core::AudioBuffer& stem,
+    const overtone::core::AudioBuffer& mix_mono,
+    const std::string& stem_name) {
+  StemAcousticFeatures feat;
+  if (stem.empty() || mix_mono.empty() || mix_mono.sample_rate <= 0) {
+    return feat;
+  }
+  overtone::core::AudioBuffer stem_owned;
+  if (stem.channels > 1) stem_owned = stem.ToMono();
+  const overtone::core::AudioBuffer& s_mono =
+      (stem.channels > 1) ? stem_owned : stem;
+  overtone::core::AudioBuffer mix_owned;
+  if (mix_mono.channels > 1) mix_owned = mix_mono.ToMono();
+  const overtone::core::AudioBuffer& m_mono =
+      (mix_mono.channels > 1) ? mix_owned : mix_mono;
+
+  feat.stem_rms = s_mono.Rms();
+  feat.mix_rms = m_mono.Rms();
+  feat.db_fs = LinearToDbFs(feat.stem_rms);
+  if (feat.stem_rms <= 1e-6f || feat.mix_rms <= 1e-6f) {
+    return feat;
+  }
+  feat.rms_ratio = feat.stem_rms / feat.mix_rms;
+  feat.active_coverage =
+      ComputeActiveFrameCoverage(s_mono, m_mono, feat.mix_rms);
+
+  const std::size_t total = s_mono.samples.size();
+  const int sr = m_mono.sample_rate;
+  const std::size_t crest_len = std::clamp<std::size_t>(
+      static_cast<std::size_t>(std::llround(0.025 * static_cast<double>(sr))),
+      std::min<std::size_t>(64, total), total);
+  std::vector<float> frame_rms;
+  frame_rms.reserve((total + crest_len - 1) / crest_len);
+  float peak_frame_rms = 0.0f;
+  for (std::size_t lo = 0; lo < total; lo += crest_len) {
+    const std::size_t hi = std::min(total, lo + crest_len);
+    double sq = 0.0;
+    for (std::size_t i = lo; i < hi; ++i) {
+      const double v = static_cast<double>(s_mono.samples[i]);
+      sq += v * v;
+    }
+    const float r = static_cast<float>(
+        std::sqrt(sq / static_cast<double>(std::max<std::size_t>(1, hi - lo))));
+    frame_rms.push_back(r);
+    if (r > peak_frame_rms) peak_frame_rms = r;
+  }
+  if (!frame_rms.empty()) {
+    std::vector<float> sorted = frame_rms;
+    const std::size_t mid = sorted.size() / 2;
+    std::nth_element(sorted.begin(),
+                     sorted.begin() + static_cast<std::ptrdiff_t>(mid),
+                     sorted.end());
+    const float median_rms = sorted[mid];
+    feat.crest_factor = peak_frame_rms / std::max(median_rms, 1e-4f);
+  }
+
+  const std::size_t fft_n = (sr >= 32000) ? 2048u : 1024u;
+  const std::size_t hop_n = fft_n / 2u;
+  const std::size_t num_frames =
+      (total > fft_n) ? (1u + (total - fft_n) / hop_n) : 1u;
+  constexpr std::size_t kMaxAnalyzedFrames = 256u;
+  const std::size_t stride =
+      std::max<std::size_t>(1u, num_frames / kMaxAnalyzedFrames);
+
+  const auto hann = overtone::core::MakeWindow(
+      static_cast<int>(fft_n), overtone::core::WindowType::kHann, true);
+  overtone::core::FftPlan plan(fft_n);
+  std::vector<float> windowed(fft_n, 0.0f);
+  std::vector<std::complex<float>> bins(fft_n / 2u + 1u);
+  std::vector<float> mag(fft_n / 2u + 1u);
+
+  const double nyquist = 0.5 * static_cast<double>(sr);
+  double band_lo_hz = 40.0;
+  double band_hi_hz = nyquist;
+  StemFrequencyBand(stem_name, nyquist, &band_lo_hz, &band_hi_hz);
+  const double bin_hz = static_cast<double>(sr) / static_cast<double>(fft_n);
+  const std::size_t max_bin = bins.size() - 1u;
+  const std::size_t lo_bin = std::clamp<std::size_t>(
+      static_cast<std::size_t>(std::floor(band_lo_hz / bin_hz)), 1u, max_bin);
+  const std::size_t hi_bin = std::clamp<std::size_t>(
+      static_cast<std::size_t>(std::ceil(band_hi_hz / bin_hz)), lo_bin,
+      max_bin);
+  const std::size_t high_bin = std::clamp<std::size_t>(
+      static_cast<std::size_t>(std::floor(2000.0 / bin_hz)), 1u, max_bin);
+
+  const float active_floor = std::max(1e-5f, 0.12f * peak_frame_rms);
+  double sum_flatness = 0.0;
+  double sum_in_band = 0.0;
+  double sum_high_band = 0.0;
+  std::size_t used_frames = 0;
+
+  for (std::size_t f = 0; f < num_frames; f += stride) {
+    const std::size_t start = f * hop_n;
+    const std::size_t copy_n =
+        (start < total) ? std::min(fft_n, total - start) : 0u;
+    if (copy_n == 0u) continue;
+    double sq = 0.0;
+    for (std::size_t i = 0; i < copy_n; ++i) {
+      const float sample = s_mono.samples[start + i];
+      sq += static_cast<double>(sample) * static_cast<double>(sample);
+      windowed[i] = sample * hann[i];
+    }
+    if (copy_n < fft_n) {
+      std::fill(windowed.begin() + static_cast<std::ptrdiff_t>(copy_n),
+                windowed.end(), 0.0f);
+    }
+    const float fr_rms =
+        static_cast<float>(std::sqrt(sq / static_cast<double>(copy_n)));
+    if (fr_rms < active_floor || LinearToDbFs(fr_rms) <= -52.0f) continue;
+
+    plan.ExecuteReal(windowed.data(), bins.data());
+    double total_pow = 0.0;
+    double in_band_pow = 0.0;
+    double high_pow = 0.0;
+    mag[0] = std::abs(bins[0]);
+    for (std::size_t k = 1; k < bins.size(); ++k) {
+      const float re = bins[k].real();
+      const float im = bins[k].imag();
+      const double p = static_cast<double>(re) * re +
+                       static_cast<double>(im) * im;
+      mag[k] = static_cast<float>(std::sqrt(p));
+      total_pow += p;
+      if (k >= lo_bin && k <= hi_bin) in_band_pow += p;
+      if (k >= high_bin) high_pow += p;
+    }
+    if (total_pow <= 1e-18) continue;
+    sum_flatness += static_cast<double>(ComputeFlatness(mag));
+    sum_in_band += in_band_pow / total_pow;
+    sum_high_band += high_pow / total_pow;
+    ++used_frames;
+  }
+
+  if (used_frames > 0) {
+    const double inv = 1.0 / static_cast<double>(used_frames);
+    feat.spectral_flatness = UnitClamp(static_cast<float>(sum_flatness * inv));
+    feat.in_band_ratio = UnitClamp(static_cast<float>(sum_in_band * inv));
+    feat.high_band_ratio = UnitClamp(static_cast<float>(sum_high_band * inv));
+  }
+  return feat;
+}
+
+StemPresenceResult EvaluateStemPresence(const StemAcousticFeatures& feat,
+                                        const std::string& stem_name,
+                                        float other_rms) {
+  StemPresenceResult res;
+  if (feat.stem_rms <= 1e-6f || feat.mix_rms <= 1e-6f ||
+      feat.db_fs <= -55.0f) {
+    return res;
+  }
+
+  const float s_db = UnitClamp((feat.db_fs + 44.0f) / 24.0f);
+  const float s_rms = UnitClamp((feat.rms_ratio - 0.04f) / 0.26f);
+  const float s_cov = UnitClamp(static_cast<float>(feat.active_coverage) /
+                                0.25f);
+
+  if (stem_name == "drums") {
+    const float s_crest = UnitClamp((feat.crest_factor - 1.3f) / 3.5f);
+    const float s_high = UnitClamp(feat.high_band_ratio / 0.30f);
+    const float s_dcov = UnitClamp(static_cast<float>(feat.active_coverage) /
+                                   0.20f);
+    float conf = 0.25f * s_db + 0.15f * s_rms + 0.35f * s_crest +
+                 0.15f * s_high + 0.10f * s_dcov;
+    const bool energy_ok =
+        (feat.rms_ratio >= 0.05f) && (feat.db_fs > -42.0f);
+    const bool transient_ok =
+        (feat.crest_factor >= 2.2f && feat.active_coverage >= 0.02) ||
+        (feat.active_coverage >= kStemPresenceMinCoverage &&
+         feat.crest_factor >= 1.6f);
+    res.present = energy_ok && transient_ok;
+    if (!res.present) conf = std::min(conf, 0.25f);
+    res.confidence = UnitClamp(conf);
+    return res;
+  }
+
+  const bool is_other = (stem_name == "other");
+  const float s_band = UnitClamp((feat.in_band_ratio - 0.25f) / 0.55f);
+  const float s_tone = UnitClamp((0.55f - feat.spectral_flatness) / 0.45f);
+  float conf = 0.25f * s_db + 0.15f * s_rms + 0.15f * s_cov +
+               0.20f * s_band + 0.25f * s_tone;
+
+  // Cross-stem dominance check for 6-stem guitar/piano leakage.
+  if ((stem_name == "guitar" || stem_name == "piano") && other_rms > 1e-6f &&
+      feat.stem_rms < 0.15f * other_rms &&
+      (feat.spectral_flatness > 0.30f || feat.in_band_ratio < 0.45f)) {
+    res.present = false;
+    res.confidence = UnitClamp(std::min(conf, 0.20f));
+    return res;
+  }
+
+  const float max_flatness =
+      is_other ? kOtherStemMaxFlatness : kTonalStemMaxFlatness;
+  const float min_band =
+      is_other ? kOtherStemMinBandRatio : kTonalStemMinBandRatio;
+
+  const bool dense_present =
+      (feat.rms_ratio >= kStemPresenceRmsRatio) &&
+      (feat.db_fs > kStemPresenceMinDbFs) &&
+      (feat.active_coverage >= kStemPresenceMinCoverage) &&
+      (feat.spectral_flatness <= max_flatness) &&
+      (feat.in_band_ratio >= min_band);
+
+  const bool sparse_clean_present =
+      !is_other && (feat.active_coverage >= kSparseStemMinCoverage) &&
+      (feat.rms_ratio >= kSparseStemMinRmsRatio) &&
+      (feat.db_fs > kSparseStemMinDbFs) &&
+      (feat.in_band_ratio >= kSparseStemMinBandRatio) &&
+      (feat.spectral_flatness <= kSparseStemMaxFlatness);
+
+  res.present = dense_present || sparse_clean_present;
+  if (sparse_clean_present) {
+    const float sparse_conf = 0.35f * s_db + 0.30f * s_band + 0.35f * s_tone;
+    conf = std::max(conf, sparse_conf);
+  }
+  if (!res.present && (feat.spectral_flatness > max_flatness ||
+                       feat.in_band_ratio < min_band)) {
+    conf = std::min(conf, 0.25f * s_tone);
+  } else if (!res.present) {
+    conf = std::min(conf, 0.45f);
+  }
+  res.confidence = UnitClamp(conf);
+  return res;
+}
 
 int ComputeMeasureTicks(int divisions,
                         const overtone::core::TimeSignature& time_signature) {
@@ -817,7 +1084,7 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
 
   if (!mix_mono.empty() && mix_mono.sample_rate > 0) {
     auto separator = MakeSeparator(config_.separator_backend,
-                                   config_.separator_model_path);
+                                   config_.separator_model_path, config_);
     separator_name_ = separator->Name();
     auto* onnx_sep =
         dynamic_cast<overtone::separation::OnnxDemucsSeparator*>(
@@ -896,27 +1163,25 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
         vocals_mono, bass_mono, other_mono, guitar_mono, piano_mono, mix_mono);
 
     const float mix_rms = mix_mono.Rms();
-    auto is_stem_present = [&mix_mono, mix_rms](
-                               const overtone::core::AudioBuffer& buf) {
-      if (buf.empty() || mix_rms <= 1e-6f) return false;
-      const float stem_rms = buf.Rms();
-      if (stem_rms < kStemPresenceRmsRatio * mix_rms ||
-          LinearToDbFs(stem_rms) <= kStemPresenceMinDbFs) {
-        return false;
-      }
-      return ComputeActiveFrameCoverage(buf, mix_mono, mix_rms) >=
-             kStemPresenceMinCoverage;
+    const float other_rms = other_mono.empty() ? 0.0f : other_mono.Rms();
+    auto evaluate_stem = [&](const std::string& name,
+                             const overtone::core::AudioBuffer& buf) {
+      const auto feats = ComputeStemAcousticFeatures(buf, mix_mono, name);
+      const auto res = EvaluateStemPresence(feats, name, other_rms);
+      stem_presence_[name] = res.present;
+      stem_confidence_[name] = res.confidence;
     };
     stem_presence_.clear();
-    stem_presence_["vocals"] = is_stem_present(vocals_mono);
-    stem_presence_["bass"] = is_stem_present(bass_mono);
-    stem_presence_["drums"] = is_stem_present(drums_mono);
-    stem_presence_["other"] = is_stem_present(other_mono);
+    stem_confidence_.clear();
+    evaluate_stem("vocals", vocals_mono);
+    evaluate_stem("bass", bass_mono);
+    evaluate_stem("drums", drums_mono);
+    evaluate_stem("other", other_mono);
     if (!guitar_mono.empty()) {
-      stem_presence_["guitar"] = is_stem_present(guitar_mono);
+      evaluate_stem("guitar", guitar_mono);
     }
     if (!piano_mono.empty()) {
-      stem_presence_["piano"] = is_stem_present(piano_mono);
+      evaluate_stem("piano", piano_mono);
     }
 
     // Track beats once, using drum-weighted audio when drums are prominent.
@@ -1159,6 +1424,12 @@ LiveAnalyzer::LiveAnalyzer(overtone::core::AudioBuffer mix,
         {"bass", false},
         {"drums", false},
         {"other", false},
+    };
+    stem_confidence_ = {
+        {"vocals", 0.0f},
+        {"bass", 0.0f},
+        {"drums", 0.0f},
+        {"other", 0.0f},
     };
   }
   EmitProgress(on_progress, &progress_mu, 100, "Complete");

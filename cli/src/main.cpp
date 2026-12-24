@@ -163,7 +163,8 @@ std::string FindLivePositionalArg(int argc, char** argv) {
     if (a == "--input" || a == "--device" || a == "--viz" ||
         a == "--json-out" || a == "--fps" || a == "--window-sec" ||
         a == "--speed" || a == "--max-frames" || a == "--sep" ||
-        a == "--sep-model" || a == "--transcribe" ||
+        a == "--sep-model" || a == "--vocal-model" || a == "--shifts" ||
+        a == "--overlap" || a == "--transcribe" ||
         a == "--transcribe-model" || a == "--instrument") {
       ++i;
       continue;
@@ -181,6 +182,7 @@ std::string FindServePositionalArg(int argc, char** argv) {
     if (a == "--host" || a == "--port" || a == "--ytdlp-path" ||
         a == "--caption-python" || a == "--caption-model" ||
         a == "--ffmpeg-path" || a == "--sep" || a == "--sep-model" ||
+        a == "--vocal-model" || a == "--shifts" || a == "--overlap" ||
         a == "--transcribe" || a == "--transcribe-model" ||
         a == "--instrument" || a == "--fps" || a == "--window-sec") {
       ++i;
@@ -348,6 +350,63 @@ std::string DiscoverOnnxModelPath(bool is_separator,
   return {};
 }
 
+std::string ReadEnvVar(const char* name) {
+#ifdef _WIN32
+  char* value = nullptr;
+  if (_dupenv_s(&value, nullptr, name) != 0 || value == nullptr) return {};
+  std::string out(value);
+  std::free(value);
+  return out;
+#else
+  const char* value = std::getenv(name);
+  return value ? std::string(value) : std::string{};
+#endif
+}
+
+std::string ToLowerTrim(std::string_view s) {
+  std::size_t lo = 0;
+  std::size_t hi = s.size();
+  while (lo < hi && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r' ||
+                     s[lo] == '\n')) {
+    ++lo;
+  }
+  while (hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == '\t' ||
+                     s[hi - 1] == '\r' || s[hi - 1] == '\n')) {
+    --hi;
+  }
+  std::string out;
+  out.reserve(hi - lo);
+  for (std::size_t i = lo; i < hi; ++i) {
+    out.push_back(static_cast<char>(
+        std::tolower(static_cast<unsigned char>(s[i]))));
+  }
+  return out;
+}
+
+std::string DiscoverVocalSpecialistModelPath(
+    const std::string& explicit_path, const fs::path& exe_dir = {},
+    const std::string& studio_root = {}) {
+  const std::string raw = !explicit_path.empty()
+                              ? explicit_path
+                              : ReadEnvVar("OVERTONE_VOCAL_MODEL");
+  if (!raw.empty()) {
+    const std::string norm = ToLowerTrim(raw);
+    if (norm == "off" || norm == "none" || norm == "0") return {};
+    if (norm != "auto") return raw;
+  }
+  const std::vector<const char*> candidates = {
+      "models/onnx/melband_roformer_vocals_fp16_fused.onnx"};
+  const auto roots = BuildAssetRoots(exe_dir, studio_root);
+  for (const auto& root : roots) {
+    if (root.empty()) continue;
+    for (const char* rel : candidates) {
+      const fs::path cand = root / rel;
+      if (IsRegularFileNoThrow(cand)) return PathToUtf8String(cand);
+    }
+  }
+  return {};
+}
+
 std::string ResolveModelPath(const std::string& backend,
                              const std::string& explicit_path,
                              const char* default_path, bool is_separator,
@@ -397,12 +456,14 @@ void ValidateOnnxTranscriber(const std::string& model_path) {
   }
 }
 
-std::unique_ptr<Separator> MakeSeparator(const std::string& backend,
-                                         const std::string& model_path,
-                                         int argc = 0, char** argv = nullptr) {
+std::unique_ptr<Separator> MakeSeparator(
+    const std::string& backend, const std::string& model_path, int argc = 0,
+    char** argv = nullptr, const fs::path& exe_dir = {},
+    const std::string& studio_root = {}) {
   if (backend == "unet") {
     const std::string path =
-        ResolveModelPath(backend, model_path, OVT_DEFAULT_UNET_MODEL, true);
+        ResolveModelPath(backend, model_path, OVT_DEFAULT_UNET_MODEL, true,
+                         exe_dir, studio_root);
     return std::make_unique<UNetSeparator>(path);
   }
   if (backend == "hpss") {
@@ -413,9 +474,11 @@ std::unique_ptr<Separator> MakeSeparator(const std::string& backend,
     return std::make_unique<HpssSeparator>(cfg);
   }
   if (backend == "onnx") {
-    const std::string path = DiscoverOnnxModelPath(true, model_path);
+    const std::string path =
+        DiscoverOnnxModelPath(true, model_path, exe_dir, studio_root);
     ValidateOnnxSeparator(path);
     overtone::separation::DemucsConfig cfg;
+    std::string explicit_vocal;
     if (argv) {
       if (HasFlag(argc, argv, "--shifts")) {
         cfg.shifts = static_cast<int>(ParseStrictDouble(
@@ -431,10 +494,12 @@ std::unique_ptr<Separator> MakeSeparator(const std::string& backend,
       if (HasFlag(argc, argv, "--raw-other")) {
         cfg.residual_to_other = false;
       }
-      const std::string vocal_model = GetFlagValue(argc, argv, "--vocal-model");
-      if (!vocal_model.empty()) {
-        cfg.vocal_specialist_model_path = vocal_model;
-      }
+      explicit_vocal = GetFlagValue(argc, argv, "--vocal-model");
+    }
+    const std::string vocal_model =
+        DiscoverVocalSpecialistModelPath(explicit_vocal, exe_dir, studio_root);
+    if (!vocal_model.empty() && vocal_model != path) {
+      cfg.vocal_specialist_model_path = vocal_model;
     }
     return std::make_unique<OnnxDemucsSeparator>(path, cfg);
   }
@@ -480,7 +545,8 @@ void PrintUsage() {
       << "  overtone index <db_path> <audio_path> <title>\n"
       << "  overtone recognize <db_path> <query_audio>\n"
       << "  overtone separate <input_audio> <out_dir> "
-         "[--backend hpss|unet|onnx] [--model path] [--vocal-model path] "
+         "[--backend hpss|unet|onnx] [--model path] "
+         "[--vocal-model off|auto|path] "
          "[--shifts N] [--overlap F] [--stereo-swap] [--raw-other] "
          "[--include-vocal-sibilance] "
          "[--mix-out path] [--stem-gain name=F]\n"
@@ -491,12 +557,13 @@ void PrintUsage() {
          "[--backend yin|poly|cnn|onnx] [--model path] [--chords]\n"
       << "  overtone pipeline <input_audio> <out_dir> "
          "[--instrument guitar|dropd|bass|ukulele|vocals|piano|full] "
-         "[--sep hpss|unet|onnx] "
+         "[--sep hpss|unet|onnx] [--vocal-model off|auto|path] "
          "[--transcribe yin|poly|cnn|onnx] [--sep-model path] "
          "[--transcribe-model path] [--chords]\n"
       << "  overtone live [<input_audio> | --input mic|loopback [--device N]] "
          "[--viz ansi|plain] [--no-color] [--no-tab] "
          "[--sep hpss|unet|onnx] [--sep-model path] "
+         "[--vocal-model off|auto|path] "
          "[--transcribe yin|poly|cnn|onnx] [--transcribe-model path] "
          "[--instrument guitar|dropd|bass|ukulele|vocals|piano|full] [--fps N] "
          "[--window-sec F] [--speed F] [--loop] [--json-out path|-] "
@@ -505,6 +572,7 @@ void PrintUsage() {
          "[--caption-python path] [--caption-model name-or-path] "
          "[--no-open] [--no-ytdlp] [--ytdlp-path path] [--ffmpeg-path path] "
          "[--sep hpss|unet|onnx] [--sep-model path] "
+         "[--vocal-model off|auto|path] "
          "[--transcribe yin|poly|cnn|onnx] [--transcribe-model path] "
          "[--instrument guitar|dropd|bass|ukulele|vocals|piano|full] [--fps N] "
          "[--window-sec F]\n"
@@ -658,7 +726,8 @@ AudioBuffer MixSeparatedStems(const StemSet& stems,
   return out;
 }
 
-int CmdSeparate(int argc, char** argv, const std::string& studio_root) {
+int CmdSeparate(int argc, char** argv, const fs::path& exe_dir,
+                const std::string& studio_root) {
   if (argc < 4) {
     PrintUsage();
     return 1;
@@ -673,7 +742,8 @@ int CmdSeparate(int argc, char** argv, const std::string& studio_root) {
   const auto gains = ParseStemGains(argc, argv);
   const AudioBuffer mix =
       ReadAudio(argv[2], MakeDecodeOptions(argc, argv, studio_root));
-  const auto sep = MakeSeparator(backend, model, argc, argv);
+  const auto sep =
+      MakeSeparator(backend, model, argc, argv, exe_dir, studio_root);
   const StemSet stems = sep->Separate(mix);
   SaveStems(stems, argv[3]);
   std::cout << "Separated stems with " << sep->Name() << " into " << argv[3]
@@ -777,7 +847,8 @@ int CmdScore(int argc, char** argv, const std::string& studio_root) {
   return 0;
 }
 
-int CmdPipeline(int argc, char** argv, const std::string& studio_root) {
+int CmdPipeline(int argc, char** argv, const fs::path& exe_dir,
+                const std::string& studio_root) {
   if (argc < 4) {
     PrintUsage();
     return 1;
@@ -795,7 +866,8 @@ int CmdPipeline(int argc, char** argv, const std::string& studio_root) {
 
   const AudioBuffer mix =
       ReadAudio(argv[2], MakeDecodeOptions(argc, argv, studio_root));
-  const auto separator = MakeSeparator(sep_backend, sep_model, argc, argv);
+  const auto separator =
+      MakeSeparator(sep_backend, sep_model, argc, argv, exe_dir, studio_root);
   const StemSet stems = separator->Separate(mix);
   SaveStems(stems, out_dir / "stems");
 
@@ -1020,6 +1092,23 @@ int CmdLive(int argc, char** argv, const fs::path& exe_dir,
   cfg.separator_model_path = ResolveModelPath(
       cfg.separator_backend, GetFlagValue(argc, argv, "--sep-model"),
       OVT_DEFAULT_UNET_MODEL, true, exe_dir, studio_root);
+  const std::string live_vocal_model = DiscoverVocalSpecialistModelPath(
+      GetFlagValue(argc, argv, "--vocal-model"), exe_dir, studio_root);
+  if (cfg.separator_backend == "onnx" && !live_vocal_model.empty() &&
+      live_vocal_model != cfg.separator_model_path) {
+    cfg.separator_vocal_model_path = live_vocal_model;
+  }
+  if (HasFlag(argc, argv, "--shifts")) {
+    cfg.separator_shifts = static_cast<int>(ParseStrictDouble(
+        GetFlagValue(argc, argv, "--shifts"), "--shifts", 0.0, 16.0));
+  }
+  if (HasFlag(argc, argv, "--overlap")) {
+    cfg.separator_overlap = static_cast<float>(ParseStrictDouble(
+        GetFlagValue(argc, argv, "--overlap"), "--overlap", 0.0, 0.9));
+  }
+  if (HasFlag(argc, argv, "--stereo-swap")) {
+    cfg.separator_stereo_swap = true;
+  }
   cfg.transcriber_backend = GetFlagValue(argc, argv, "--transcribe", "poly");
   cfg.transcriber_model_path = ResolveModelPath(
       cfg.transcriber_backend, GetFlagValue(argc, argv, "--transcribe-model"),
@@ -1294,6 +1383,8 @@ int CmdServe(int argc, char** argv, const fs::path& exe_dir,
 
   const std::string explicit_sep_model =
       GetFlagValue(argc, argv, "--sep-model");
+  const std::string explicit_vocal_model =
+      GetFlagValue(argc, argv, "--vocal-model");
   const std::string explicit_tr_model =
       GetFlagValue(argc, argv, "--transcribe-model");
 
@@ -1302,6 +1393,8 @@ int CmdServe(int argc, char** argv, const fs::path& exe_dir,
                                   : "Demo C Major";
   const std::string auto_sep_model =
       DiscoverOnnxModelPath(true, {}, exe_dir, studio_root);
+  const std::string auto_vocal_model = DiscoverVocalSpecialistModelPath(
+      explicit_vocal_model, exe_dir, studio_root);
   const std::string auto_tr_model =
       DiscoverOnnxModelPath(false, {}, exe_dir, studio_root);
   const std::string default_sep =
@@ -1317,6 +1410,21 @@ int CmdServe(int argc, char** argv, const fs::path& exe_dir,
   cfg.separator_model_path =
       ResolveModelPath(cfg.separator_backend, explicit_sep_model,
                        OVT_DEFAULT_UNET_MODEL, true, exe_dir, studio_root);
+  if (cfg.separator_backend == "onnx" && !auto_vocal_model.empty() &&
+      auto_vocal_model != cfg.separator_model_path) {
+    cfg.separator_vocal_model_path = auto_vocal_model;
+  }
+  if (HasFlag(argc, argv, "--shifts")) {
+    cfg.separator_shifts = static_cast<int>(ParseStrictDouble(
+        GetFlagValue(argc, argv, "--shifts"), "--shifts", 0.0, 16.0));
+  }
+  if (HasFlag(argc, argv, "--overlap")) {
+    cfg.separator_overlap = static_cast<float>(ParseStrictDouble(
+        GetFlagValue(argc, argv, "--overlap"), "--overlap", 0.0, 0.9));
+  }
+  if (HasFlag(argc, argv, "--stereo-swap")) {
+    cfg.separator_stereo_swap = true;
+  }
   cfg.transcriber_backend =
       HasFlag(argc, argv, "--transcribe")
           ? GetFlagValue(argc, argv, "--transcribe", "poly")
@@ -1423,6 +1531,10 @@ int CmdServe(int argc, char** argv, const fs::path& exe_dir,
     wcfg.default_onnx_sep_model = cfg.separator_backend == "onnx"
                                       ? cfg.separator_model_path
                                       : auto_sep_model;
+    if (!auto_vocal_model.empty() &&
+        auto_vocal_model != wcfg.default_onnx_sep_model) {
+      wcfg.default_onnx_vocal_model = auto_vocal_model;
+    }
   }
   if (!skip_tr_model) {
     wcfg.default_onnx_transcribe_model = cfg.transcriber_backend == "onnx"
@@ -1487,6 +1599,12 @@ int CmdServe(int argc, char** argv, const fs::path& exe_dir,
                  !wcfg.default_onnx_sep_model.empty())
                     ? wcfg.default_onnx_sep_model
                     : (OnnxDemucsSeparator::IsAvailable() ? "no model"
+                                                          : "disabled"))
+            << " | onnx_vocal="
+            << ((OnnxDemucsSeparator::IsAvailable() &&
+                 !wcfg.default_onnx_vocal_model.empty())
+                    ? wcfg.default_onnx_vocal_model
+                    : (OnnxDemucsSeparator::IsAvailable() ? "off"
                                                           : "disabled"))
             << " | onnx_transcribe="
             << ((OnnxBasicPitchTranscriber::IsAvailable() &&
@@ -1648,10 +1766,10 @@ int main(int argc, char** argv) {
   try {
     if (cmd == "index") return CmdIndex(argc, argv, studio_root);
     if (cmd == "recognize") return CmdRecognize(argc, argv, studio_root);
-    if (cmd == "separate") return CmdSeparate(argc, argv, studio_root);
+    if (cmd == "separate") return CmdSeparate(argc, argv, exe_dir, studio_root);
     if (cmd == "transcribe") return CmdTranscribe(argc, argv, studio_root);
     if (cmd == "score") return CmdScore(argc, argv, studio_root);
-    if (cmd == "pipeline") return CmdPipeline(argc, argv, studio_root);
+    if (cmd == "pipeline") return CmdPipeline(argc, argv, exe_dir, studio_root);
     if (cmd == "live") return CmdLive(argc, argv, exe_dir, studio_root);
     if (cmd == "serve") return CmdServe(argc, argv, exe_dir, studio_root);
     if (cmd == "demo") return CmdDemo(argc, argv);

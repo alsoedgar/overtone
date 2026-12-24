@@ -54,6 +54,7 @@ struct WebServerConfig {
   std::string caption_python;
   std::string caption_script;
   std::string caption_model = "tiny.en";
+  std::string default_onnx_vocal_model;
 };
 
 struct ByteRange {

@@ -5,8 +5,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -22,6 +25,53 @@
 #endif
 
 namespace overtone::transcription {
+namespace {
+
+bool ParseJsonNumberField(const std::string& json, const char* key,
+                          float* out_value) {
+  const std::string token = std::string("\"") + key + "\"";
+  const std::size_t kpos = json.find(token);
+  if (kpos == std::string::npos) return false;
+  std::size_t pos = json.find(':', kpos + token.size());
+  if (pos == std::string::npos) return false;
+  ++pos;
+  while (pos < json.size() &&
+         (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' ||
+          json[pos] == '\n')) {
+    ++pos;
+  }
+  const char* begin = json.c_str() + pos;
+  char* end = nullptr;
+  const float val = std::strtof(begin, &end);
+  if (end == begin || !std::isfinite(val) || val <= 0.0f || val >= 1.0f) {
+    return false;
+  }
+  *out_value = val;
+  return true;
+}
+
+BasicPitchConfig ApplyCalibrationSidecar(const std::string& model_path,
+                                         BasicPitchConfig config) {
+  const std::filesystem::path sidecar(model_path + ".calibration.json");
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(sidecar, ec) || ec) return config;
+  std::ifstream in(sidecar);
+  if (!in) return config;
+  std::ostringstream buf;
+  buf << in.rdbuf();
+  const std::string json = buf.str();
+  float note_thresh = 0.0f;
+  float onset_thresh = 0.0f;
+  if (ParseJsonNumberField(json, "note_thresh", &note_thresh)) {
+    config.frame_threshold = note_thresh;
+  }
+  if (ParseJsonNumberField(json, "onset_thresh", &onset_thresh)) {
+    config.onset_threshold = onset_thresh;
+  }
+  return config;
+}
+
+}  // namespace
 
 std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
     const BasicPitchOutputs& out, const BasicPitchConfig& config,
@@ -676,7 +726,9 @@ OnnxBasicPitchTranscriber::TranscribeWithProgress(
     }
     if (is_last) break;
   }
-  return DecodeBasicPitchOutputs(merged, config_, instrument);
+  const BasicPitchConfig effective_config =
+      ApplyCalibrationSidecar(model_path_, config_);
+  return DecodeBasicPitchOutputs(merged, effective_config, instrument);
 #endif
 #ifdef OVT_USE_ONNXRUNTIME
 } catch (const Ort::Exception& error) {

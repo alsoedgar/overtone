@@ -48,10 +48,55 @@ HTDemucs misses it. Muted-vocal SDR improved for speech over accompaniment
 vocal multitracks before drawing conclusions about singing.
 
 The compact CNN was evaluated on 12 independently rendered clips with 192
-notes. Frame F1 went from 0.925 to 0.967. Note-start F1 went from 0.951
-to 0.995 (192 matches, two extra detections). Basic Pitch scored 0.877
-note-start F1 on the same short synthetic lines, intervals and triads
-within the compact model's range.
+notes. Frame F1 went from 0.925 to 0.967, and after the v6 retraining with
+soft onsets, cosine LR, and richer harmonic/vibrato/EQ/reverb augmentation,
+reached **0.974** (192 matches, two extra detections; onset F1 0.995). Basic
+Pitch scored 0.877 note-start F1 on the same short synthetic lines.
+
+## Real External Dataset Benchmarks (v6, RTX 5080 CUDA 13)
+
+### MUSDB18-HQ Test Split (16 tracks, 15s excerpts)
+
+Evaluated with `eval_overtone.py` (including per-stem `mute_*`/`half_*` remix
+SDR and silent-stem leakage). All ONNX models are MIT-licensed.
+
+| Configuration | Vocals | Bass | Drums | Other | Mean SDR | Mean SI-SDR | Mute Vocals | Half Vocals | Mute Bass | Silent Leak | RTF |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HPSS baseline | -1.17 | -6.96 | -0.64 | 1.30 | -1.79 | -6.99 | 9.83 | 16.19 | 4.75 | -36.03 | 0.017 |
+| HPSS + `--include-vocal-sibilance` | -1.24 | -6.96 | -0.64 | 1.33 | -1.80 | -6.94 | 9.74 | 16.10 | 4.75 | -35.87 | 0.021 |
+| U-Net (`unet_synth` before v6) | -0.98 | -6.37 | 0.28 | 1.16 | -1.40 | -5.86 | 9.74 | 16.10 | 5.34 | -34.04 | 0.024 |
+| U-Net v6 (promoted) | -1.20 | -5.47 | 0.68 | 1.31 | -1.04 | -5.32 | 9.37 | 15.73 | 6.24 | -32.61 | 0.031 |
+| Custom `separator_musdb_v6.onnx` (85 tracks, 25 ep) | -2.03 | -3.75 | -1.44 | -0.38 | -1.81 | -6.99 | 9.08 | 15.44 | 7.96 | -36.10 | 0.066 |
+| HTDemucs 6-stem (`htdemucs_6s_conv.onnx`) | 10.09 | 1.94 | 10.08 | 7.59 | 7.42 | 5.31 | 25.24 | 31.46 | 13.65 | -80.82 | 0.183 |
+| HTDemucs-ft (`htdemucs_ft_conv.onnx`) | 7.94 | 4.28 | 10.32 | 7.25 | 7.47 | 5.94 | 23.16 | 29.42 | 15.99 | -79.10 | 0.490 |
+| HTDemucs-6s + Mel-Band RoFormer | **13.59** | 1.94 | 10.08 | **8.27** | 8.36 | 6.27 | 29.84 | 35.41 | 13.65 | **-108.81** | 0.420 |
+| HTDemucs-6s + RoFormer + `shifts=1, overlap=0.5` | **13.59** | 1.95 | 10.04 | **8.31** | 8.36 | 6.41 | 29.28 | 35.09 | 13.66 | -101.89 | 0.396 |
+| **HTDemucs-ft + Mel-Band RoFormer** | **13.59** | **4.28** | **10.32** | 8.10 | **8.92** | **7.42** | **30.08** | **35.70** | **15.99** | **-108.81** | 0.892 |
+| HTDemucs-6s + RoFormer + `--raw-other` | 13.59 | 1.88 | 10.06 | 7.00 | 8.01 | 5.78 | 16.61 | 18.02 | 11.65 | -108.81 | 0.373 |
+
+Use `--vocal-model models/onnx/melband_roformer_vocals_fp16_fused.onnx` with
+`--backend onnx` to combine Mel-Band RoFormer vocal removal (2-stem
+`tensor(float16)` output) with HTDemucs-6s (6-stem guitar/piano) or
+HTDemucs-ft (4-stem specialist bag). Keep mixture consistency enabled (omit
+`--raw-other`): disabling it dropped `mute_vocals` from `29.84` to `16.61 dB`.
+
+### GuitarSet Test Split (Player 5, 60 tracks, player-disjoint)
+
+Split strictly by player: Players 0–3 train (480 pairs: mic + pickup_mix),
+Player 4 validation (120 pairs), Player 5 test (60 mic tracks).
+
+| Model | Frame P | Frame R | Frame F1 | Onset P | Onset R | Onset F1 | RTF |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Poly (`polyphonic_transcriber`) | 0.579 | 0.607 | 0.593 | 0.192 | 0.187 | 0.189 | 0.012 |
+| CQT-CNN (`cqt_cnn_synth` before v6) | 0.812 | 0.276 | 0.412 | 0.777 | 0.316 | 0.449 | 0.017 |
+| CQT-CNN v6 (promoted) | 0.802 | 0.293 | 0.430 | 0.754 | 0.361 | 0.488 | 0.018 |
+| Spotify Basic Pitch (`basic_pitch_nmp.onnx`) | 0.804 | 0.833 | 0.818 | 0.716 | 0.863 | 0.783 | 0.036 |
+| `transcriber_guitarset_v6.onnx` (default 0.50/0.30) | 0.746 | **0.905** | 0.818 | 0.744 | **0.894** | 0.812 | 0.038 |
+| **`transcriber_guitarset_v6.onnx` (calibrated 0.65/0.70)** | **0.854** | 0.825 | **0.839** | **0.839** | 0.847 | **0.843** | 0.038 |
+
+`OnnxBasicPitchTranscriber` automatically loads matching
+`<model_path>.calibration.json` sidecar thresholds (`note_thresh`,
+`onset_thresh`) emitted by `train_transcriber_onnx.py`.
 
 ### Run the comparison
 

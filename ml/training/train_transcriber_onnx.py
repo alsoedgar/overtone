@@ -22,7 +22,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 if __package__:
     from .training_audio import (
@@ -333,6 +333,7 @@ class AudioMidiDataset(Dataset):
         pairs: Optional[Sequence[Tuple[pathlib.Path, pathlib.Path]]] = None,
         crops_per_track: int = 1,
         pitch_bend_range: float = 2.0,
+        pair_root_indices: Optional[Sequence[int]] = None,
     ) -> None:
         if pairs is not None:
             self.pairs = list(pairs)
@@ -340,6 +341,14 @@ class AudioMidiDataset(Dataset):
             self.pairs = collect_audio_midi_pairs([root])
         else:
             self.pairs = []
+        if pair_root_indices is not None:
+            if len(pair_root_indices) != len(self.pairs):
+                raise ValueError(
+                    f"pair_root_indices length ({len(pair_root_indices)}) must match pairs ({len(self.pairs)})"
+                )
+            root_ids = [int(i) for i in pair_root_indices]
+        else:
+            root_ids = [0] * len(self.pairs)
         self.sample_rate = sample_rate
         self.hop_length = hop_length
         self.midi_offset = midi_offset
@@ -352,7 +361,8 @@ class AudioMidiDataset(Dataset):
             pathlib.Path, List[Tuple[float, float, int, List[Tuple[float, float]]]]
         ] = {}
         self.examples = []
-        for wav, mid in self.pairs:
+        self.example_root_indices: List[int] = []
+        for (wav, mid), root_idx in zip(self.pairs, root_ids):
             count = crops_per_track
             if not random_crop:
                 if sf is None:
@@ -360,6 +370,7 @@ class AudioMidiDataset(Dataset):
                 n = output_frames(sf.info(wav), sample_rate)
                 count = min(count, max(1, n // BASIC_PITCH_WINDOW_SAMPLES))
             self.examples.extend((wav, mid, i, count) for i in range(count))
+            self.example_root_indices.extend([root_idx] * count)
 
     def __len__(self) -> int:
         return len(self.examples)
@@ -1004,6 +1015,163 @@ def sweep_validation_thresholds(
     )
 
 
+def compute_balanced_sample_weights(
+    example_root_indices: Sequence[int],
+    dataset_weights: Sequence[float],
+) -> List[float]:
+    """Compute per-example weights so each dataset contributes proportional to ``dataset_weights``."""
+    if not example_root_indices:
+        return []
+    counts: Dict[int, int] = defaultdict(int)
+    for r_idx in example_root_indices:
+        if r_idx < 0 or r_idx >= len(dataset_weights):
+            raise ValueError(
+                f"Root index {r_idx} out of range for {len(dataset_weights)} dataset weight(s)"
+            )
+        counts[r_idx] += 1
+    weights: List[float] = []
+    for r_idx in example_root_indices:
+        w = float(dataset_weights[r_idx])
+        if not math.isfinite(w) or w <= 0.0:
+            raise ValueError(f"Dataset weight for root {r_idx} must be finite and > 0, got {w}")
+        weights.append(w / float(counts[r_idx]))
+    return weights
+
+
+def build_lr_scheduler(
+    optimizer: torch.optim.Optimizer,
+    epochs: int,
+    warmup_epochs: int = 0,
+) -> torch.optim.lr_scheduler.LRScheduler:
+    """Cosine LR decay with optional linear warmup over the first ``warmup_epochs`` epochs."""
+    total = max(1, int(epochs))
+    warmup = max(0, int(warmup_epochs))
+    if warmup == 0:
+        return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total)
+
+    def lr_lambda(epoch_idx: int) -> float:
+        if epoch_idx < warmup:
+            return float(epoch_idx + 1) / float(warmup)
+        decay_epochs = max(1, total - warmup)
+        progress = min(1.0, float(epoch_idx - warmup) / float(decay_epochs))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+
+
+def load_transcriber_checkpoint_weights(
+    model: WideRangeTranscriber,
+    ckpt_path: pathlib.Path,
+    device: torch.device,
+    *,
+    midi_offset: int,
+    num_pitches: int,
+    contour_bins: int,
+    n_fft: int,
+    multi_res_fft: bool,
+    low_n_fft: int,
+    low_midi_cutoff: float,
+) -> Any:
+    """Load model weights from a ``.pt`` state_dict or ``.last.pt`` dict after config checks."""
+    if not ckpt_path.exists():
+        raise SystemExit(f"Checkpoint not found: {ckpt_path}")
+    payload = torch.load(ckpt_path, map_location=device, weights_only=True)
+    if isinstance(payload, dict) and "model" in payload:
+        for key, expected in (
+            ("midi_offset", midi_offset),
+            ("num_pitches", num_pitches),
+            ("contour_bins", contour_bins),
+            ("n_fft", n_fft),
+            ("multi_res_fft", bool(multi_res_fft)),
+        ):
+            if key in payload and payload[key] != expected:
+                raise SystemExit(
+                    f"Checkpoint {key} mismatch: got {payload[key]}, expected {expected}"
+                )
+        if multi_res_fft:
+            if "low_n_fft" in payload and int(payload["low_n_fft"]) != low_n_fft:
+                raise SystemExit(
+                    f"Checkpoint low_n_fft mismatch: got {payload['low_n_fft']}, expected {low_n_fft}"
+                )
+            if "low_midi_cutoff" in payload and float(payload["low_midi_cutoff"]) != float(low_midi_cutoff):
+                raise SystemExit(
+                    f"Checkpoint low_midi_cutoff mismatch: got {payload['low_midi_cutoff']}, expected {low_midi_cutoff}"
+                )
+        model.load_state_dict(payload["model"])
+    else:
+        model.load_state_dict(payload)
+    return payload
+
+
+def eval_metrics_at_thresholds(
+    model: WideRangeTranscriber,
+    val_loader: DataLoader,
+    device: torch.device,
+    note_thresh: float,
+    onset_thresh: float,
+    *,
+    use_amp: bool = False,
+    amp_dtype: torch.dtype = torch.float32,
+    pin_mem: bool = False,
+) -> Dict[str, Any]:
+    """Compute frame, ungated onset, and note-gated onset F1 at fixed thresholds."""
+    tp = fp = fn = 0
+    o_tp = o_fp = o_fn = 0
+    g_tp = g_fp = g_fn = 0
+    num_examples = 0
+
+    model.eval()
+    with torch.no_grad():
+        for audio, notes, onsets, _contours in val_loader:
+            audio = audio.to(device, non_blocking=pin_mem)
+            notes_d = notes.to(device, non_blocking=pin_mem)
+            onsets_d = onsets.to(device, non_blocking=pin_mem)
+            num_examples += int(audio.shape[0])
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                l_n, l_o, _l_c = model.forward_logits(audio)
+            pred_n = torch.sigmoid(l_n.float()) >= float(note_thresh)
+            true_n = notes_d >= 0.5
+            tp += int((pred_n & true_n).sum().item())
+            fp += int((pred_n & ~true_n).sum().item())
+            fn += int((~pred_n & true_n).sum().item())
+
+            pred_o = torch.sigmoid(l_o.float()) >= float(onset_thresh)
+            true_o = onsets_d >= 0.5
+            o_tp += int((pred_o & true_o).sum().item())
+            o_fp += int((pred_o & ~true_o).sum().item())
+            o_fn += int((~pred_o & true_o).sum().item())
+
+            pred_g = pred_o & pred_n
+            g_tp += int((pred_g & true_o).sum().item())
+            g_fp += int((pred_g & ~true_o).sum().item())
+            g_fn += int((~pred_g & true_o).sum().item())
+
+    n_den = 2 * tp + fp + fn
+    o_den = 2 * o_tp + o_fp + o_fn
+    g_den = 2 * g_tp + g_fp + g_fn
+    return {
+        "val_frame_f1": (2.0 * tp / float(n_den)) if n_den > 0 else 0.0,
+        "val_onset_f1": (2.0 * o_tp / float(o_den)) if o_den > 0 else 0.0,
+        "val_gated_onset_f1": (2.0 * g_tp / float(g_den)) if g_den > 0 else 0.0,
+        "num_examples": num_examples,
+    }
+
+
+def _disambiguate_root_names(roots: Sequence[pathlib.Path]) -> List[str]:
+    base_names = [r.name or str(r) for r in roots]
+    counts: Dict[str, int] = defaultdict(int)
+    for name in base_names:
+        counts[name] += 1
+    out: List[str] = []
+    for idx, (root, name) in enumerate(zip(roots, base_names)):
+        if counts[name] > 1:
+            parent = root.parent.name
+            out.append(f"{parent}/{name}" if parent else f"{name}_{idx}")
+        else:
+            out.append(name)
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Train and export an ONNX opset-17 polyphonic transcriber."
@@ -1014,6 +1182,13 @@ def main() -> None:
         nargs="+",
         default=None,
         help="One or more directories containing <track>.wav + <track>.mid pairs.",
+    )
+    parser.add_argument(
+        "--dataset-weights",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Per-root sampling weights matching --data-root order (uses WeightedRandomSampler).",
     )
     parser.add_argument("--out-onnx", type=pathlib.Path, required=True)
     parser.add_argument("--epochs", type=int, default=30)
@@ -1051,6 +1226,18 @@ def main() -> None:
     parser.add_argument("--num-pitches", type=int, default=DEFAULT_NUM_PITCHES)
     parser.add_argument("--contour-bins", type=int, default=DEFAULT_CONTOUR_BINS)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=1e-4,
+        help="AdamW weight decay (default: 1e-4).",
+    )
+    parser.add_argument(
+        "--warmup-epochs",
+        type=int,
+        default=0,
+        help="Number of linear LR warmup epochs before cosine decay (default: 0).",
+    )
     parser.add_argument("--note-pos-weight", type=float, default=4.0)
     parser.add_argument("--onset-pos-weight", type=float, default=10.0)
     parser.add_argument("--contour-pos-weight", type=float, default=4.0)
@@ -1077,10 +1264,21 @@ def main() -> None:
         help="Gradient accumulation micro-batches per optimizer step.",
     )
     parser.add_argument(
+        "--init-weights",
+        type=pathlib.Path,
+        default=None,
+        help="Warm-start model weights from a .pt or .last.pt checkpoint with a fresh optimizer/schedule.",
+    )
+    parser.add_argument(
         "--resume",
         type=pathlib.Path,
         default=None,
         help="Resume from a .last.pt checkpoint dict or legacy .pt state_dict.",
+    )
+    parser.add_argument(
+        "--eval-per-root",
+        action="store_true",
+        help="Evaluate and print calibrated val_frame_f1 and val_onset_f1 separately per --data-root.",
     )
     parser.add_argument(
         "--select-metric",
@@ -1111,6 +1309,8 @@ def main() -> None:
 
     if not args.synthetic_smoke and not args.data_root:
         parser.error("--data-root is required unless --synthetic-smoke is set")
+    if args.init_weights is not None and args.resume is not None:
+        parser.error("--init-weights and --resume are mutually exclusive")
     if args.augment_fx and args.no_augment:
         parser.error("--augment-fx and --no-augment are mutually exclusive")
     if not (0.0 <= args.val_split < 1.0):
@@ -1121,6 +1321,18 @@ def main() -> None:
         parser.error("Crop counts, epochs and batch size must be positive")
     if args.num_threads < 0 or args.num_workers < 0 or args.grad_accum < 1:
         parser.error("--num-threads >= 0, --num-workers >= 0, and --grad-accum >= 1 required")
+    if args.warmup_epochs < 0:
+        parser.error("--warmup-epochs must be >= 0")
+    if args.weight_decay < 0.0:
+        parser.error("--weight-decay must be >= 0.0")
+    if args.dataset_weights is not None:
+        if any(not math.isfinite(w) or w <= 0.0 for w in args.dataset_weights):
+            parser.error("--dataset-weights entries must be finite and > 0.0")
+        if not args.synthetic_smoke and len(args.dataset_weights) != len(args.data_root):
+            parser.error(
+                f"--dataset-weights count ({len(args.dataset_weights)}) must match "
+                f"--data-root count ({len(args.data_root)})"
+            )
     if args.pitch_bend_range < 0.0:
         parser.error("--pitch-bend-range must be non-negative")
     if args.num_pitches <= 0 or args.contour_bins <= 0:
@@ -1135,7 +1347,12 @@ def main() -> None:
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
+    root_names: List[str] = []
+    val_pairs_by_root: Dict[int, List[Tuple[pathlib.Path, pathlib.Path]]] = defaultdict(list)
+    train_sampler: Optional[WeightedRandomSampler] = None
+
     if args.synthetic_smoke:
+        root_names = ["synthetic"]
         ds: Dataset = SyntheticAudioMidiDataset(
             num_items=max(2, min(args.batch_size, 4)),
             sample_rate=args.sample_rate,
@@ -1160,19 +1377,37 @@ def main() -> None:
         epochs = min(args.epochs, 2)
     else:
         assert args.data_root is not None
-        splits = [resolve_splits(root) for root in args.data_root]
-        all_pairs = collect_audio_midi_pairs([train for train, _ in splits])
-        explicit_val = collect_audio_midi_pairs([val for _, val in splits if val])
-        if not all_pairs:
+        root_names = _disambiguate_root_names(args.data_root)
+        train_pairs: List[Tuple[pathlib.Path, pathlib.Path]] = []
+        train_root_ids: List[int] = []
+        val_pairs: List[Tuple[pathlib.Path, pathlib.Path]] = []
+        val_root_ids: List[int] = []
+
+        for root_idx, root in enumerate(args.data_root):
+            train_dir, val_dir = resolve_splits(root)
+            r_train = collect_audio_midi_pairs([train_dir])
+            if val_dir is not None:
+                r_val = collect_audio_midi_pairs([val_dir])
+                train_ids = {track_group_key(wav) for wav, _ in r_train}
+                if any(track_group_key(wav) in train_ids for wav, _ in r_val):
+                    raise SystemExit(
+                        f"Overlapping recording groups in train and validation folders under {root}"
+                    )
+            else:
+                r_train, r_val = split_pairs(r_train, args.val_split, args.seed)
+            train_pairs.extend(r_train)
+            train_root_ids.extend([root_idx] * len(r_train))
+            val_pairs.extend(r_val)
+            val_root_ids.extend([root_idx] * len(r_val))
+            if r_val:
+                val_pairs_by_root[root_idx].extend(r_val)
+
+        if not train_pairs and not val_pairs:
             roots_str = ", ".join(str(r) for r in args.data_root)
             raise SystemExit(f"No wav+mid pairs found under {roots_str}")
-        if explicit_val:
-            train_pairs, val_pairs = all_pairs, explicit_val
-            train_ids = {track_group_key(wav) for wav, _ in train_pairs}
-            if any(track_group_key(wav) in train_ids for wav, _ in val_pairs):
-                raise SystemExit("Overlapping recording groups in train and validation folders")
-        else:
-            train_pairs, val_pairs = split_pairs(all_pairs, args.val_split, args.seed)
+        if not train_pairs:
+            raise SystemExit("No training wav+mid pairs found after splitting")
+
         ds = AudioMidiDataset(
             None,
             args.sample_rate,
@@ -1185,6 +1420,7 @@ def main() -> None:
             pairs=train_pairs,
             crops_per_track=args.crops_per_track,
             pitch_bend_range=args.pitch_bend_range,
+            pair_root_indices=train_root_ids,
         )
         val_ds = (
             AudioMidiDataset(
@@ -1199,6 +1435,7 @@ def main() -> None:
                 pairs=val_pairs,
                 crops_per_track=args.val_crops,
                 pitch_bend_range=args.pitch_bend_range,
+                pair_root_indices=val_root_ids,
             )
             if val_pairs
             else None
@@ -1207,6 +1444,19 @@ def main() -> None:
             f"Loaded {len(train_pairs) + len(val_pairs)} pairs from {len(args.data_root)} root(s): "
             f"train={len(train_pairs)} val={len(val_pairs)}"
         )
+        if args.dataset_weights is not None and len(ds) > 0:
+            sample_weights = compute_balanced_sample_weights(
+                ds.example_root_indices, args.dataset_weights
+            )
+            train_sampler = WeightedRandomSampler(
+                weights=sample_weights,
+                num_samples=len(ds),
+                replacement=True,
+            )
+            weight_desc = ", ".join(
+                f"{name}={w:g}" for name, w in zip(root_names, args.dataset_weights)
+            )
+            print(f"Using WeightedRandomSampler with dataset weights: {weight_desc}")
         epochs = args.epochs
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1227,7 +1477,8 @@ def main() -> None:
     loader = DataLoader(
         ds,
         batch_size=args.batch_size,
-        shuffle=True,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
         num_workers=args.num_workers,
         pin_memory=pin_mem,
         persistent_workers=(args.num_workers > 0),
@@ -1254,8 +1505,8 @@ def main() -> None:
         low_n_fft=args.low_n_fft,
         low_midi_cutoff=args.low_midi_cutoff,
     ).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    sched = build_lr_scheduler(opt, epochs=epochs, warmup_epochs=args.warmup_epochs)
 
     pw_note = torch.tensor([args.note_pos_weight], device=device)
     pw_onset = torch.tensor([args.onset_pos_weight], device=device)
@@ -1269,32 +1520,37 @@ def main() -> None:
     best_val_f1 = -1.0
     best_weights: Optional[pathlib.Path] = None
 
-    if args.resume is not None:
-        if not args.resume.exists():
-            raise SystemExit(f"Resume checkpoint not found: {args.resume}")
-        payload = torch.load(args.resume, map_location=device, weights_only=True)
+    if args.init_weights is not None:
+        load_transcriber_checkpoint_weights(
+            model,
+            args.init_weights,
+            device,
+            midi_offset=args.midi_offset,
+            num_pitches=args.num_pitches,
+            contour_bins=args.contour_bins,
+            n_fft=args.n_fft,
+            multi_res_fft=args.multi_res_fft,
+            low_n_fft=args.low_n_fft,
+            low_midi_cutoff=args.low_midi_cutoff,
+        )
+        print(
+            f"Initialized model weights from {args.init_weights} "
+            f"(warm-start fine-tuning, fresh optimizer/schedule at epoch 0)"
+        )
+    elif args.resume is not None:
+        payload = load_transcriber_checkpoint_weights(
+            model,
+            args.resume,
+            device,
+            midi_offset=args.midi_offset,
+            num_pitches=args.num_pitches,
+            contour_bins=args.contour_bins,
+            n_fft=args.n_fft,
+            multi_res_fft=args.multi_res_fft,
+            low_n_fft=args.low_n_fft,
+            low_midi_cutoff=args.low_midi_cutoff,
+        )
         if isinstance(payload, dict) and "model" in payload:
-            for key, expected in (
-                ("midi_offset", args.midi_offset),
-                ("num_pitches", args.num_pitches),
-                ("contour_bins", args.contour_bins),
-                ("n_fft", args.n_fft),
-                ("multi_res_fft", bool(args.multi_res_fft)),
-            ):
-                if key in payload and payload[key] != expected:
-                    raise SystemExit(
-                        f"Checkpoint {key} mismatch: got {payload[key]}, expected {expected}"
-                    )
-            if args.multi_res_fft:
-                if "low_n_fft" in payload and int(payload["low_n_fft"]) != args.low_n_fft:
-                    raise SystemExit(
-                        f"Checkpoint low_n_fft mismatch: got {payload['low_n_fft']}, expected {args.low_n_fft}"
-                    )
-                if "low_midi_cutoff" in payload and float(payload["low_midi_cutoff"]) != float(args.low_midi_cutoff):
-                    raise SystemExit(
-                        f"Checkpoint low_midi_cutoff mismatch: got {payload['low_midi_cutoff']}, expected {args.low_midi_cutoff}"
-                    )
-            model.load_state_dict(payload["model"])
             if "optimizer" in payload:
                 opt.load_state_dict(payload["optimizer"])
             if "scheduler" in payload:
@@ -1318,7 +1574,6 @@ def main() -> None:
                 f"(best_val_loss={best_val_loss:.4f} best_val_f1={best_val_f1:.3f})"
             )
         else:
-            model.load_state_dict(payload)
             print(f"Loaded model weights from {args.resume} (starting fresh schedule)")
 
     if start_epoch >= epochs:
@@ -1496,6 +1751,70 @@ def main() -> None:
                 "best_val_f1": None if best_val_f1 < 0.0 else best_val_f1,
             }
         )
+        if args.eval_per_root:
+            per_root: Dict[str, Dict[str, Any]] = {}
+            if args.synthetic_smoke:
+                r_metrics = eval_metrics_at_thresholds(
+                    model,
+                    val_loader,
+                    device,
+                    cal["note_thresh"],
+                    cal["onset_thresh"],
+                    use_amp=use_amp,
+                    amp_dtype=amp_dtype,
+                    pin_mem=pin_mem,
+                )
+                per_root[root_names[0]] = r_metrics
+                print(
+                    f"Per-root eval [{root_names[0]}]: "
+                    f"val_frame_f1={r_metrics['val_frame_f1']:.3f} "
+                    f"val_onset_f1={r_metrics['val_onset_f1']:.3f} "
+                    f"val_gated_onset_f1={r_metrics['val_gated_onset_f1']:.3f}"
+                )
+            else:
+                for root_idx, r_val_pairs in sorted(val_pairs_by_root.items()):
+                    r_name = root_names[root_idx]
+                    r_ds = AudioMidiDataset(
+                        None,
+                        args.sample_rate,
+                        args.hop_length,
+                        args.midi_offset,
+                        args.num_pitches,
+                        args.contour_bins,
+                        augment=False,
+                        random_crop=False,
+                        pairs=r_val_pairs,
+                        crops_per_track=args.val_crops,
+                        pitch_bend_range=args.pitch_bend_range,
+                    )
+                    if len(r_ds) == 0:
+                        continue
+                    r_loader = DataLoader(
+                        r_ds,
+                        batch_size=args.batch_size,
+                        shuffle=False,
+                        num_workers=args.num_workers,
+                        pin_memory=pin_mem,
+                    )
+                    r_metrics = eval_metrics_at_thresholds(
+                        model,
+                        r_loader,
+                        device,
+                        cal["note_thresh"],
+                        cal["onset_thresh"],
+                        use_amp=use_amp,
+                        amp_dtype=amp_dtype,
+                        pin_mem=pin_mem,
+                    )
+                    per_root[r_name] = r_metrics
+                    print(
+                        f"Per-root eval [{r_name}]: "
+                        f"val_frame_f1={r_metrics['val_frame_f1']:.3f} "
+                        f"val_onset_f1={r_metrics['val_onset_f1']:.3f} "
+                        f"val_gated_onset_f1={r_metrics['val_gated_onset_f1']:.3f} "
+                        f"(crops={r_metrics['num_examples']})"
+                    )
+            cal["per_root"] = per_root
         cal_path = pathlib.Path(f"{args.out_onnx}.calibration.json")
         cal_path.write_text(json.dumps(cal, indent=2), encoding="utf-8")
         print(

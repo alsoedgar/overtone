@@ -186,21 +186,39 @@ def si_sdr_loss(
     eps: float = 1e-8,
 ) -> torch.Tensor:
     """Negative zero-mean scale-invariant SDR averaged over active stereo stems."""
-    b, s, c, t = pred.shape
-    p = pred.float().reshape(b * s, c * t)
-    r = target.float().reshape(b * s, c * t)
-    p = p - p.mean(dim=-1, keepdim=True)
-    r = r - r.mean(dim=-1, keepdim=True)
-    r_pow = (r * r).sum(dim=-1)
-    active = r_pow > 1e-6
-    alpha = (p * r).sum(dim=-1, keepdim=True) / (r_pow.unsqueeze(-1) + eps)
-    s_target = alpha * r
-    e_noise = p - s_target
-    target_pow = (s_target * s_target).sum(dim=-1)
-    noise_pow = (e_noise * e_noise).sum(dim=-1)
-    si_sdr = 10.0 * torch.log10((target_pow + eps) / (noise_pow + eps))
-    neg_si_sdr = torch.where(active, -si_sdr, torch.zeros_like(si_sdr))
-    return neg_si_sdr.sum() / active.to(p.dtype).sum().clamp_min(1.0)
+    with torch.amp.autocast(device_type=pred.device.type, enabled=False):
+        b, s, c, t = pred.shape
+        safe_eps = max(float(eps), 1e-12)
+        min_r_pow = max(1e-6, safe_eps)
+        p = torch.nan_to_num(pred.float(), nan=0.0, posinf=0.0, neginf=0.0).reshape(
+            b * s, c * t
+        )
+        r = torch.nan_to_num(target.float(), nan=0.0, posinf=0.0, neginf=0.0).reshape(
+            b * s, c * t
+        )
+        p = p - p.mean(dim=-1, keepdim=True)
+        r = r - r.mean(dim=-1, keepdim=True)
+        r_pow = (r * r).sum(dim=-1)
+        active = r_pow > min_r_pow
+        r_safe = torch.where(active.unsqueeze(-1), r, torch.zeros_like(r))
+        r_pow_safe = torch.where(active, r_pow, torch.ones_like(r_pow))
+        alpha = (p * r_safe).sum(dim=-1, keepdim=True) / (
+            r_pow_safe.unsqueeze(-1) + safe_eps
+        )
+        s_target = alpha * r_safe
+        e_noise = p - s_target
+        target_pow = (s_target * s_target).sum(dim=-1)
+        noise_pow = (e_noise * e_noise).sum(dim=-1)
+        # Keep inactive rows strictly equal to 1.0/1.0 so log10 and its gradients stay finite.
+        target_pow_safe = torch.where(
+            active, target_pow + safe_eps, torch.ones_like(target_pow)
+        ).clamp_min(safe_eps)
+        noise_pow_safe = torch.where(
+            active, noise_pow + safe_eps, torch.ones_like(noise_pow)
+        ).clamp_min(safe_eps)
+        si_sdr = 10.0 * torch.log10(target_pow_safe / noise_pow_safe)
+        neg_si_sdr = torch.where(active, -si_sdr, torch.zeros_like(si_sdr))
+        return neg_si_sdr.sum() / active.to(p.dtype).sum().clamp_min(1.0)
 
 
 def silent_stem_leakage_loss(
@@ -465,15 +483,19 @@ class DualBranchSeparator(nn.Module):
         residual_mode: str = "other",
         use_pos_encoding: bool = False,
         max_pos_len: int = 8192,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         if residual_mode not in ("other", "uniform"):
             raise ValueError(
                 f"Unsupported residual_mode={residual_mode!r}; expected 'other' or 'uniform'"
             )
+        if not (0.0 <= float(dropout) < 1.0):
+            raise ValueError(f"dropout must be in [0.0, 1.0), got {dropout}")
         self.num_stems = num_stems
         self.residual_mode = residual_mode
         self.use_pos_encoding = bool(use_pos_encoding)
+        self.dropout_p = float(dropout)
         c1 = base_channels
         c2 = base_channels * 2
         c3 = base_channels * 3
@@ -550,6 +572,8 @@ class DualBranchSeparator(nn.Module):
         cross = torch.matmul(attn, v).transpose(1, 2)  # [B, cm, L_m]
         gate = torch.sigmoid(self.spec_gate(cross))
         m = F.silu(self.fuse_norm(m * gate + cross))
+        if self.dropout_p > 0.0 and self.training:
+            m = F.dropout(m, p=self.dropout_p, training=True)
 
         d4 = self.dec4(m, e4)
         d3 = self.dec3(d4, e3)
@@ -558,6 +582,8 @@ class DualBranchSeparator(nn.Module):
 
         up = self.up_out(d1)[:, :, : time.shape[-1]]
         feat = self.out_refine(torch.cat([up, time], dim=1))
+        if self.dropout_p > 0.0 and self.training:
+            feat = F.dropout(feat, p=self.dropout_p, training=True)
         b = time.shape[0]
         masks = torch.sigmoid(self.mask_head(feat)).reshape(
             b, self.num_stems, 2, -1
@@ -636,6 +662,68 @@ def export_and_verify(
         print(f"Verified ORT inference: time={time_np.shape} freq={freq_np.shape} -> stems={stems.shape}")
 
 
+def build_lr_scheduler(
+    optimizer: torch.optim.Optimizer,
+    epochs: int,
+    warmup_epochs: int = 0,
+) -> torch.optim.lr_scheduler.LRScheduler:
+    """Cosine LR decay with optional linear warmup over the first ``warmup_epochs`` epochs."""
+    total = max(1, int(epochs))
+    warmup = max(0, int(warmup_epochs))
+    if warmup == 0:
+        return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total)
+
+    def lr_lambda(epoch_idx: int) -> float:
+        if epoch_idx < warmup:
+            return float(epoch_idx + 1) / float(warmup)
+        decay_epochs = max(1, total - warmup)
+        progress = min(1.0, float(epoch_idx - warmup) / float(decay_epochs))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+
+
+def load_separator_checkpoint_weights(
+    model: DualBranchSeparator,
+    ckpt_path: pathlib.Path,
+    device: torch.device,
+    *,
+    num_stems: int,
+    base_channels: int,
+    residual_mode: str,
+    use_pos_encoding: bool,
+) -> Any:
+    """Load model weights from a ``.pt`` state_dict or ``.last.pt`` dict after config checks."""
+    if not ckpt_path.exists():
+        raise SystemExit(f"Checkpoint not found: {ckpt_path}")
+    payload = torch.load(ckpt_path, map_location=device, weights_only=True)
+    if isinstance(payload, dict) and "model" in payload:
+        ckpt_stems = payload.get("num_stems")
+        ckpt_ch = payload.get("base_channels")
+        ckpt_mode = payload.get("residual_mode")
+        ckpt_pe = payload.get("use_pos_encoding")
+        if ckpt_stems is not None and int(ckpt_stems) != num_stems:
+            raise SystemExit(
+                f"Checkpoint stems mismatch: got {ckpt_stems}, expected {num_stems}"
+            )
+        if ckpt_ch is not None and int(ckpt_ch) != base_channels:
+            raise SystemExit(
+                f"Checkpoint base_channels mismatch: got {ckpt_ch}, expected {base_channels}"
+            )
+        if ckpt_mode is not None and str(ckpt_mode) != residual_mode:
+            raise SystemExit(
+                f"Checkpoint residual_mode mismatch: got {ckpt_mode}, expected {residual_mode}"
+            )
+        if ckpt_pe is not None and bool(ckpt_pe) != bool(use_pos_encoding):
+            raise SystemExit(
+                f"Checkpoint use_pos_encoding mismatch: got {ckpt_pe}, expected {use_pos_encoding}"
+            )
+        model.load_state_dict(payload["model"])
+    else:
+        model.load_state_dict(payload)
+    return payload
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Train and export an externalized-STFT 4- or 6-stem ONNX separator."
@@ -677,6 +765,24 @@ def main() -> None:
         help="Add sinusoidal positional encoding before time-frequency cross-attention.",
     )
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=1e-4,
+        help="AdamW weight decay (default: 1e-4).",
+    )
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=0.0,
+        help="Training-only dropout applied in bottleneck and output refine when > 0 (default: 0.0).",
+    )
+    parser.add_argument(
+        "--warmup-epochs",
+        type=int,
+        default=0,
+        help="Number of linear LR warmup epochs before cosine decay (default: 0).",
+    )
     parser.add_argument(
         "--lambda-spec",
         type=float,
@@ -744,6 +850,12 @@ def main() -> None:
         help="Deterministic holdout fraction when no explicit validation folder exists.",
     )
     parser.add_argument(
+        "--init-weights",
+        type=pathlib.Path,
+        default=None,
+        help="Warm-start model weights from a .pt or .last.pt checkpoint with a fresh optimizer/schedule.",
+    )
+    parser.add_argument(
         "--resume",
         type=pathlib.Path,
         default=None,
@@ -759,10 +871,18 @@ def main() -> None:
 
     if not args.synthetic_smoke and args.data_root is None:
         parser.error("--data-root is required unless --synthetic-smoke is set")
+    if args.init_weights is not None and args.resume is not None:
+        parser.error("--init-weights and --resume are mutually exclusive")
     if min(args.crops_per_track, args.val_crops, args.epochs, args.batch_size, args.sample_rate) < 1:
         parser.error("Epochs, batch size, sample rate and crop counts must be positive")
     if args.num_workers < 0 or args.grad_accum < 1 or args.save_every < 0:
         parser.error("--num-workers >= 0, --grad-accum >= 1, and --save-every >= 0 required")
+    if args.warmup_epochs < 0:
+        parser.error("--warmup-epochs must be >= 0")
+    if args.weight_decay < 0.0:
+        parser.error("--weight-decay must be >= 0.0")
+    if not (0.0 <= args.dropout < 1.0):
+        parser.error("--dropout must be in [0.0, 1.0)")
     if not 0 <= args.remix_probability <= 1:
         parser.error("--remix-probability must be between 0 and 1")
     if (
@@ -897,39 +1017,39 @@ def main() -> None:
         base_channels=args.base_channels,
         residual_mode=args.residual_mode,
         use_pos_encoding=args.use_pos_encoding,
+        dropout=args.dropout,
     ).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    sched = build_lr_scheduler(opt, epochs=epochs, warmup_epochs=args.warmup_epochs)
 
     start_epoch = 0
     best_sdr = -1e9
     best_weights = None
-    if args.resume is not None:
-        if not args.resume.exists():
-            raise SystemExit(f"Resume checkpoint not found: {args.resume}")
-        payload = torch.load(args.resume, map_location=device, weights_only=True)
+    if args.init_weights is not None:
+        load_separator_checkpoint_weights(
+            model,
+            args.init_weights,
+            device,
+            num_stems=args.stems,
+            base_channels=args.base_channels,
+            residual_mode=args.residual_mode,
+            use_pos_encoding=args.use_pos_encoding,
+        )
+        print(
+            f"Initialized model weights from {args.init_weights} "
+            f"(warm-start fine-tuning, fresh optimizer/schedule at epoch 0)"
+        )
+    elif args.resume is not None:
+        payload = load_separator_checkpoint_weights(
+            model,
+            args.resume,
+            device,
+            num_stems=args.stems,
+            base_channels=args.base_channels,
+            residual_mode=args.residual_mode,
+            use_pos_encoding=args.use_pos_encoding,
+        )
         if isinstance(payload, dict) and "model" in payload:
-            ckpt_stems = payload.get("num_stems")
-            ckpt_ch = payload.get("base_channels")
-            ckpt_mode = payload.get("residual_mode")
-            ckpt_pe = payload.get("use_pos_encoding")
-            if ckpt_stems is not None and int(ckpt_stems) != args.stems:
-                raise SystemExit(
-                    f"Checkpoint stems mismatch: got {ckpt_stems}, expected {args.stems}"
-                )
-            if ckpt_ch is not None and int(ckpt_ch) != args.base_channels:
-                raise SystemExit(
-                    f"Checkpoint base_channels mismatch: got {ckpt_ch}, expected {args.base_channels}"
-                )
-            if ckpt_mode is not None and str(ckpt_mode) != args.residual_mode:
-                raise SystemExit(
-                    f"Checkpoint residual_mode mismatch: got {ckpt_mode}, expected {args.residual_mode}"
-                )
-            if ckpt_pe is not None and bool(ckpt_pe) != bool(args.use_pos_encoding):
-                raise SystemExit(
-                    f"Checkpoint use_pos_encoding mismatch: got {ckpt_pe}, expected {args.use_pos_encoding}"
-                )
-            model.load_state_dict(payload["model"])
             if "optimizer" in payload:
                 opt.load_state_dict(payload["optimizer"])
             if "scheduler" in payload:
@@ -949,7 +1069,6 @@ def main() -> None:
                 f"(best_sdr={best_sdr:.2f} dB)"
             )
         else:
-            model.load_state_dict(payload)
             print(f"Loaded model weights from {args.resume} (starting fresh schedule)")
 
     args.out_onnx.parent.mkdir(parents=True, exist_ok=True)
@@ -1105,6 +1224,7 @@ def main() -> None:
             "base_channels": args.base_channels,
             "residual_mode": args.residual_mode,
             "use_pos_encoding": args.use_pos_encoding,
+            "dropout": args.dropout,
         }
         torch.save(state_payload, last_ckpt)
         if args.save_every > 0 and epoch % args.save_every == 0:

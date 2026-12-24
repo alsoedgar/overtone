@@ -446,4 +446,126 @@ OVT_TEST(LiveAnalyzerLogBandParityMonoSkipTabAndWindowSearch) {
   OVT_EXPECT_TRUE(found_sustained);
 }
 
+OVT_TEST(MultiCueStemPresenceScorerDetectsCleanAndRejectsBleed) {
+  constexpr int kSampleRate = 16000;
+  constexpr double kDurSec = 2.0;
+
+  const auto vocals = overtone::core::SynthNotes(
+      {{0.0, 1.8, 69, 0.35f, 4}}, kSampleRate, kDurSec);  // A4 (440 Hz)
+  const auto bass = overtone::core::SynthNotes(
+      {{0.0, 1.8, 40, 0.40f, 2}}, kSampleRate, kDurSec);  // E2 (82 Hz)
+  const auto guitar = overtone::core::SynthNotes(
+      {{0.0, 1.8, 59, 0.35f, 4}}, kSampleRate, kDurSec);  // B3 (247 Hz)
+  const auto piano = overtone::core::SynthNotes(
+      {{0.0, 1.8, 60, 0.30f, 3}, {0.0, 1.8, 64, 0.30f, 3}},
+      kSampleRate, kDurSec);
+
+  overtone::core::AudioBuffer drums;
+  drums.sample_rate = kSampleRate;
+  drums.channels = 1;
+  drums.samples.assign(vocals.samples.size(), 0.0f);
+  for (int i = 0; i < 4; ++i) {
+    overtone::core::AddDrumHit(drums, 0.5 * static_cast<double>(i), "kick",
+                               0.6f);
+    if (i % 2 == 1) {
+      overtone::core::AddDrumHit(drums, 0.5 * static_cast<double>(i), "snare",
+                                 0.4f);
+    }
+  }
+
+  overtone::core::AudioBuffer mix;
+  mix.sample_rate = kSampleRate;
+  mix.channels = 1;
+  mix.samples.resize(vocals.samples.size(), 0.0f);
+  for (std::size_t i = 0; i < mix.samples.size(); ++i) {
+    mix.samples[i] = vocals.samples[i] + bass.samples[i] + guitar.samples[i] +
+                     piano.samples[i] + drums.samples[i];
+  }
+  mix.Normalize(0.9f);
+
+  const auto check_clean = [&](const overtone::core::AudioBuffer& stem,
+                               const char* name) {
+    const auto feat =
+        overtone::analysis::ComputeStemAcousticFeatures(stem, mix, name);
+    const auto res = overtone::analysis::EvaluateStemPresence(feat, name, 0.1f);
+    OVT_EXPECT_TRUE(res.present);
+    OVT_EXPECT_TRUE(res.confidence > 0.5f);
+  };
+  check_clean(vocals, "vocals");
+  check_clean(bass, "bass");
+  check_clean(guitar, "guitar");
+  check_clean(piano, "piano");
+
+  // Broadband white-noise bleed in harmonic stems must be rejected.
+  overtone::core::AudioBuffer silence;
+  silence.sample_rate = kSampleRate;
+  silence.channels = 1;
+  silence.samples.assign(mix.samples.size(), 0.0f);
+  const auto noise = overtone::core::AddWhiteNoiseSnr(
+      overtone::core::SynthNotes({{0.0, kDurSec, 60, 0.1f, 1}}, kSampleRate,
+                                 kDurSec),
+      -30.0, 123);
+  for (const char* name : {"vocals", "guitar", "piano"}) {
+    const auto feat =
+        overtone::analysis::ComputeStemAcousticFeatures(noise, mix, name);
+    const auto res = overtone::analysis::EvaluateStemPresence(feat, name, 0.3f);
+    OVT_EXPECT_TRUE(!res.present);
+    OVT_EXPECT_TRUE(res.confidence < 0.35f);
+  }
+
+  // Quiet broadband guitar leakage below 15% of other_rms rejected cleanly.
+  overtone::core::AudioBuffer quiet_noise = noise;
+  for (float& s : quiet_noise.samples) s *= 0.25f;
+  const auto leak_feat = overtone::analysis::ComputeStemAcousticFeatures(
+      quiet_noise, mix, "guitar");
+  const auto leak_res = overtone::analysis::EvaluateStemPresence(
+      leak_feat, "guitar", 0.5f);
+  OVT_EXPECT_TRUE(!leak_res.present);
+  OVT_EXPECT_TRUE(leak_res.confidence <= 0.20f);
+
+  // Percussive kick+snare track detected as drums even with high flatness.
+  const auto drum_feat =
+      overtone::analysis::ComputeStemAcousticFeatures(drums, mix, "drums");
+  const auto drum_res =
+      overtone::analysis::EvaluateStemPresence(drum_feat, "drums");
+  OVT_EXPECT_TRUE(drum_res.present);
+  OVT_EXPECT_TRUE(drum_res.confidence > 0.5f);
+
+  // Sparse-but-clean vocal phrase (~5% active of a 4s track) detected cleanly.
+  const auto sparse_vocal = overtone::core::SynthNotes(
+      {{1.0, 1.2, 69, 0.45f, 4}}, kSampleRate, 4.0);
+  const auto sparse_mix = overtone::core::SynthNotes(
+      {{0.0, 3.9, 48, 0.25f, 3}, {1.0, 1.2, 69, 0.45f, 4}}, kSampleRate, 4.0);
+  const auto sp_feat = overtone::analysis::ComputeStemAcousticFeatures(
+      sparse_vocal, sparse_mix, "vocals");
+  const auto sp_res =
+      overtone::analysis::EvaluateStemPresence(sp_feat, "vocals");
+  OVT_EXPECT_TRUE(sp_res.present);
+  OVT_EXPECT_TRUE(sp_res.confidence >= 0.45f);
+
+  // Silence rejected cleanly with zero confidence.
+  const auto sil_feat =
+      overtone::analysis::ComputeStemAcousticFeatures(silence, mix, "vocals");
+  const auto sil_res =
+      overtone::analysis::EvaluateStemPresence(sil_feat, "vocals");
+  OVT_EXPECT_TRUE(!sil_res.present);
+  OVT_EXPECT_NEAR(sil_res.confidence, 0.0f, 1e-6f);
+
+  // LiveAnalyzer populates stem_confidence_ alongside stem_presence_.
+  overtone::analysis::LiveAnalyzerConfig cfg;
+  OVT_EXPECT_TRUE(cfg.separator_vocal_model_path.empty());
+  OVT_EXPECT_EQ(cfg.separator_shifts, 0);
+  OVT_EXPECT_NEAR(cfg.separator_overlap, 0.25f, 1e-6f);
+  OVT_EXPECT_TRUE(!cfg.separator_stereo_swap);
+  overtone::analysis::LiveAnalyzer analyzer(mix, cfg);
+  OVT_EXPECT_EQ(analyzer.stem_confidence().size(),
+                analyzer.stem_presence().size());
+  for (const auto& [name, present] : analyzer.stem_presence()) {
+    (void)present;
+    const auto it = analyzer.stem_confidence().find(name);
+    OVT_EXPECT_TRUE(it != analyzer.stem_confidence().end());
+    OVT_EXPECT_TRUE(it->second >= 0.0f && it->second <= 1.0f);
+  }
+}
+
 OVT_MAIN()

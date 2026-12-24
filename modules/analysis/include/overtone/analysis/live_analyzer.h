@@ -38,7 +38,39 @@ struct LiveAnalyzerConfig {
   int tab_width_chars = 78;
   bool tab_use_ansi = false;
   bool auto_tuning_offset = true;
+  std::string separator_vocal_model_path;
+  int separator_shifts = 0;
+  float separator_overlap = 0.25f;
+  bool separator_stereo_swap = false;
 };
+
+struct StemAcousticFeatures {
+  float stem_rms = 0.0f;
+  float mix_rms = 0.0f;
+  float rms_ratio = 0.0f;
+  float db_fs = -96.0f;
+  double active_coverage = 0.0;
+  float spectral_flatness = 0.0f;
+  float in_band_ratio = 0.0f;
+  float high_band_ratio = 0.0f;
+  float crest_factor = 0.0f;
+};
+
+struct StemPresenceResult {
+  bool present = false;
+  float confidence = 0.0f;
+};
+
+// Extracts multi-cue acoustic features for a separated stem relative to mix.
+StemAcousticFeatures ComputeStemAcousticFeatures(
+    const overtone::core::AudioBuffer& stem,
+    const overtone::core::AudioBuffer& mix_mono,
+    const std::string& stem_name);
+
+// Scores stem presence (bool + [0, 1] confidence) using multi-cue rules.
+StemPresenceResult EvaluateStemPresence(const StemAcousticFeatures& feat,
+                                        const std::string& stem_name,
+                                        float other_rms = 0.0f);
 
 // Computes the measure length in quantized score ticks matching the quantizer.
 int ComputeMeasureTicks(int divisions,
@@ -101,6 +133,9 @@ class LiveAnalyzer {
   const std::map<std::string, bool>& stem_presence() const {
     return stem_presence_;
   }
+  const std::map<std::string, float>& stem_confidence() const {
+    return stem_confidence_;
+  }
   std::vector<std::string> detected_stems() const;
   const overtone::notation::Tuning& tuning() const { return tuning_; }
   const std::vector<overtone::core::NoteEvent>& target_notes() const {
@@ -134,6 +169,7 @@ class LiveAnalyzer {
   overtone::core::StemSet stems_;
   overtone::core::StemSet stems_mono_;
   std::map<std::string, bool> stem_presence_;
+  std::map<std::string, float> stem_confidence_;
   double duration_sec_ = 0.0;
   double reference_a4_hz_ = 440.0;
   double tuning_cents_offset_ = 0.0;

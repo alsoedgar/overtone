@@ -2843,6 +2843,11 @@ std::string WebServer::BuildStatusJson(
       overtone::transcription::OnnxBasicPitchTranscriber::IsAvailable();
   const bool onnx_sep_model_found =
       HasExistingFile(config_.default_onnx_sep_model);
+  const bool onnx_vocal_model_found =
+      HasExistingFile(config_.default_onnx_vocal_model);
+  const bool vocal_specialist_active =
+      (cfg.separator_backend == "onnx") &&
+      !cfg.separator_vocal_model_path.empty();
   const bool onnx_tr_model_found =
       HasExistingFile(config_.default_onnx_transcribe_model);
   const bool onnx_sep_ok =
@@ -2912,6 +2917,10 @@ std::string WebServer::BuildStatusJson(
       << ",\"onnx_compiled\":" << (onnx_compiled ? "true" : "false")
       << ",\"onnx_sep_model_found\":"
       << (onnx_sep_model_found ? "true" : "false")
+      << ",\"onnx_vocal_model_found\":"
+      << (onnx_vocal_model_found ? "true" : "false")
+      << ",\"vocal_specialist_active\":"
+      << (vocal_specialist_active ? "true" : "false")
       << ",\"onnx_transcribe_model_found\":"
       << (onnx_tr_model_found ? "true" : "false")
       << ",\"onnx_providers\":[";
@@ -2954,6 +2963,19 @@ std::string WebServer::BuildStatusJson(
     out << '"' << overtone::analysis::EscapeJsonString(name)
         << "\":" << (detected ? "true" : "false");
   }
+  out << "},\"stem_confidence\":{";
+  bool first_conf = true;
+  const std::streamsize prev_prec = out.precision();
+  out << std::setprecision(4);
+  for (const auto& [name, conf] : analyzer.stem_confidence()) {
+    if (!first_conf) out << ',';
+    first_conf = false;
+    const float safe_conf =
+        std::isfinite(conf) ? std::clamp(conf, 0.0f, 1.0f) : 0.0f;
+    out << '"' << overtone::analysis::EscapeJsonString(name) << "\":"
+        << safe_conf;
+  }
+  out << std::setprecision(prev_prec);
   out << "},\"pipeline_info\":{\"fft_size\":" << cfg.fft_size
       << ",\"sample_rate\":" << sample_rate << ",\"separator\":\""
       << overtone::analysis::EscapeJsonString(cfg.separator_backend)
@@ -3350,6 +3372,8 @@ void WebServer::HandleUpload(SocketHandle client, const HttpRequest& req,
   acfg.instrument = instrument;
   acfg.separator_backend = sep;
   acfg.separator_model_path = ResolveModelPath(sep, true);
+  acfg.separator_vocal_model_path =
+      (sep == "onnx") ? config_.default_onnx_vocal_model : std::string{};
   acfg.transcriber_backend = tr;
   acfg.transcriber_model_path = ResolveModelPath(tr, false);
 
@@ -3427,6 +3451,9 @@ void WebServer::HandleReanalyze(SocketHandle client, const HttpRequest& req) {
     return;
   }
   acfg.separator_model_path = ResolveModelPath(acfg.separator_backend, true);
+  acfg.separator_vocal_model_path =
+      (acfg.separator_backend == "onnx") ? config_.default_onnx_vocal_model
+                                         : std::string{};
   acfg.transcriber_model_path =
       ResolveModelPath(acfg.transcriber_backend, false);
 
@@ -3557,6 +3584,8 @@ void WebServer::FinalizeImportedAudio(SocketHandle client,
   acfg.instrument = instrument;
   acfg.separator_backend = sep;
   acfg.separator_model_path = ResolveModelPath(sep, true);
+  acfg.separator_vocal_model_path =
+      (sep == "onnx") ? config_.default_onnx_vocal_model : std::string{};
   acfg.transcriber_backend = tr;
   acfg.transcriber_model_path = ResolveModelPath(tr, false);
 

@@ -457,6 +457,10 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(
       status.find("\"onnx_sep_model_found\":false") != std::string::npos);
   OVT_EXPECT_TRUE(
+      status.find("\"onnx_vocal_model_found\":false") != std::string::npos);
+  OVT_EXPECT_TRUE(
+      status.find("\"vocal_specialist_active\":false") != std::string::npos);
+  OVT_EXPECT_TRUE(
       status.find("\"onnx_transcribe_model_found\":false") !=
       std::string::npos);
   OVT_EXPECT_TRUE(
@@ -478,6 +482,7 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
   OVT_EXPECT_TRUE(status.find("\"gpu_device_name\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"detected_stems\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"stem_presence\":") != std::string::npos);
+  OVT_EXPECT_TRUE(status.find("\"stem_confidence\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"pipeline_info\":") != std::string::npos);
   {
     const auto body_pos = status.find("\r\n\r\n");
@@ -492,6 +497,21 @@ OVT_TEST(WebServerServesAudioRangeUploadEditAndUrlGuards) {
                     pipe->Find("provider")->IsString());
     OVT_EXPECT_TRUE(pipe->Find("gpu_device_name") != nullptr &&
                     pipe->Find("gpu_device_name")->IsString());
+    const auto* pres = sdoc.Find("stem_presence");
+    const auto* conf = sdoc.Find("stem_confidence");
+    OVT_EXPECT_TRUE(pres && pres->IsObject());
+    OVT_EXPECT_TRUE(conf && conf->IsObject());
+    OVT_EXPECT_EQ(conf->obj_val.size(), pres->obj_val.size());
+    for (const auto& [name, val] : conf->obj_val) {
+      OVT_EXPECT_TRUE(val.IsNumber() && val.num_val >= 0.0 &&
+                      val.num_val <= 1.0);
+    }
+    const auto* vocal_found = sdoc.Find("onnx_vocal_model_found");
+    const auto* vocal_active = sdoc.Find("vocal_specialist_active");
+    OVT_EXPECT_TRUE(vocal_found && vocal_found->IsBool() &&
+                    !vocal_found->bool_val);
+    OVT_EXPECT_TRUE(vocal_active && vocal_active->IsBool() &&
+                    !vocal_active->bool_val);
   }
   OVT_EXPECT_TRUE(status.find("\"album\":") != std::string::npos);
   OVT_EXPECT_TRUE(status.find("\"separator\":\"hpss\"") != std::string::npos);

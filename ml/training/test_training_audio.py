@@ -2,14 +2,18 @@
 
 import importlib.util
 import inspect
+import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as Message
+from unittest import mock
 
 import numpy as np
 
 if __package__:
+    from . import prepare_multi_instrument as pmi
     from .training_audio import (
         crop_start,
         note_events_with_bends,
@@ -21,6 +25,7 @@ if __package__:
         resolve_splits,
     )
 else:
+    import prepare_multi_instrument as pmi
     from training_audio import (
         crop_start,
         note_events_with_bends,
@@ -33,6 +38,7 @@ else:
     )
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
+HAS_MIDO = importlib.util.find_spec("mido") is not None
 
 
 class ArrayFile:
@@ -183,6 +189,184 @@ class TrainingAudioTest(unittest.TestCase):
         self.assertTrue(all(abs(b) < 1e-9 for _, b in c2))
 
 
+class MultiInstrumentPrepTest(unittest.TestCase):
+    @staticmethod
+    def _build_mixed_smf_bytes(tpq: int = 480) -> bytes:
+        # Format 0 SMF containing tempo, time_sig, melodic notes (ch 0, 1, 10),
+        # CC64 sustain + pitchwheel on ch 0, and GM drum notes on ch 9.
+        track = bytearray()
+        def add(delta: int, payload: bytes) -> None:
+            track.extend(pmi._encode_vlq(delta))
+            track.extend(payload)
+
+        add(0, b"\xFF\x51\x03\x07\xA1\x20")          # set_tempo 500000 us (120 BPM)
+        add(0, b"\xFF\x58\x04\x04\x02\x18\x08")      # time_signature 4/4
+        add(0, bytes([0xB0, 64, 127]))               # ch 0 CC64 on
+        add(0, bytes([0xE0, 0x00, 0x50]))            # ch 0 pitchwheel (+2048)
+        add(0, bytes([0x90, 60, 90]))                # ch 0 note_on C4
+        add(0, bytes([0x99, 36, 110]))               # ch 9 DRUM kick note_on
+        add(120, bytes([0x91, 64, 85]))              # ch 1 note_on E4
+        add(120, bytes([0x89, 36, 0]))               # ch 9 DRUM kick note_off
+        add(0, bytes([0x9A, 67, 80]))                # ch 10 note_on G4
+        add(120, bytes([0x99, 38, 100]))             # ch 9 DRUM snare note_on
+        add(120, bytes([0x80, 60, 0]))               # ch 0 note_off C4
+        add(0, bytes([0x81, 64, 0]))                 # ch 1 note_off E4
+        add(0, bytes([0x8A, 67, 0]))                 # ch 10 note_off G4
+        add(0, bytes([0x89, 38, 0]))                 # ch 9 DRUM snare note_off
+        add(0, bytes([0xB0, 64, 0]))                 # ch 0 CC64 off
+        add(0, b"\xFF\x2F\x00")                      # end_of_track
+        header = b"MThd" + struct.pack(">IHHH", 6, 0, 1, tpq)
+        body = b"MTrk" + struct.pack(">I", len(track)) + bytes(track)
+        return header + body
+
+    @staticmethod
+    def _parse_smf_events(mid_path: Path):
+        """Minimal pure-Python SMF event inspector returning (tick, kind, ch, data)."""
+        raw = mid_path.read_bytes()
+        hdr_len, _fmt, n_tracks, tpq = struct.unpack(">IHHH", raw[4:14])
+        pos = 8 + hdr_len
+        out = []
+        for _ in range(n_tracks):
+            chunk_len = struct.unpack(">I", raw[pos + 4 : pos + 8])[0]
+            cur = pos + 8
+            end = cur + chunk_len
+            tick = 0
+            running = 0
+            while cur < end:
+                delta, cur = pmi._decode_vlq(raw, cur)
+                tick += delta
+                b = raw[cur]
+                if b == 0xFF:
+                    mtype = raw[cur + 1]
+                    mlen, cur = pmi._decode_vlq(raw, cur + 2)
+                    out.append((tick, f"meta_{mtype:02x}", None, raw[cur : cur + mlen]))
+                    cur += mlen
+                elif b in (0xF0, 0xF7):
+                    slen, cur = pmi._decode_vlq(raw, cur + 1)
+                    cur += slen
+                else:
+                    if b & 0x80:
+                        running = b
+                        cur += 1
+                    hi = running & 0xF0
+                    ch = running & 0x0F
+                    n_data = 1 if hi in (0xC0, 0xD0) else 2
+                    data = raw[cur : cur + n_data]
+                    cur += n_data
+                    out.append((tick, f"{hi:02x}", ch, data))
+            pos = end
+        return tpq, out
+
+    def _verify_strip_midi_drums(self, force_no_mido: bool):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "track001_raw.mid"
+            dst = Path(td) / "track001.mid"
+            src.write_bytes(self._build_mixed_smf_bytes())
+            if force_no_mido:
+                with mock.patch.object(pmi, "_mido", None):
+                    removed = pmi.strip_midi_drums(src, dst)
+            else:
+                removed = pmi.strip_midi_drums(src, dst)
+            self.assertEqual(removed, 4)
+            tpq, events = self._parse_smf_events(dst)
+            self.assertEqual(tpq, 480)
+            # Zero channel 9 note events remain.
+            drum_notes = [e for e in events if e[1] in ("80", "90") and e[2] == 9]
+            self.assertEqual(drum_notes, [])
+            # Melodic notes on ch 0, 1, 10 preserved with exact ticks.
+            note_ons = {(e[0], e[2], e[3][0]) for e in events if e[1] == "90"}
+            self.assertEqual(note_ons, {(0, 0, 60), (120, 1, 64), (240, 10, 67)})
+            note_offs = {(e[0], e[2], e[3][0]) for e in events if e[1] == "80"}
+            self.assertEqual(note_offs, {(480, 0, 60), (480, 1, 64), (480, 10, 67)})
+            # Tempo, time_sig, CC64, and pitchwheel preserved.
+            kinds = {e[1] for e in events}
+            self.assertIn("meta_51", kinds)
+            self.assertIn("meta_58", kinds)
+            self.assertIn("b0", kinds)
+            self.assertIn("e0", kinds)
+
+    def test_strip_midi_drums_smf_fallback(self):
+        self._verify_strip_midi_drums(force_no_mido=True)
+
+    @unittest.skipUnless(HAS_MIDO, "mido not installed")
+    def test_strip_midi_drums_mido(self):
+        self._verify_strip_midi_drums(force_no_mido=False)
+
+    def _verify_musicnet_csv_to_midi(self, force_no_mido: bool):
+        sr = 44100
+        rows = [
+            "start_time,end_time,instrument,note,start_beat,end_beat,note_value",
+            f"0,{sr // 2},1,60,0.0,1.0,Quarter",          # 0.00s - 0.50s, piano C4
+            f"{sr // 4},{sr},41,69,0.5,2.0,Dotted",        # 0.25s - 1.00s, violin A4
+            # Add 9 more instruments to confirm channel 9 is never assigned.
+            *[
+                f"{sr // 2},{sr},{inst},{50 + i},1.0,2.0,Quarter"
+                for i, inst in enumerate((2, 3, 4, 5, 6, 7, 8, 9, 10))
+            ],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            src_csv = Path(td) / "1727.csv"
+            dst_mid = Path(td) / "1727.mid"
+            src_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            if force_no_mido:
+                with mock.patch.object(pmi, "_mido", None):
+                    written = pmi.musicnet_csv_to_midi(src_csv, dst_mid, source_sr=sr)
+            else:
+                written = pmi.musicnet_csv_to_midi(src_csv, dst_mid, source_sr=sr)
+            self.assertEqual(written, 11)
+            tpq, events = self._parse_smf_events(dst_mid)
+            # Default BPM=120 -> 2 beats/sec -> ticks_per_sec = 2 * tpq.
+            tps = 2.0 * float(tpq)
+            channels = {e[2] for e in events if e[1] in ("80", "90")}
+            self.assertNotIn(9, channels)
+            self.assertEqual(len(channels), 11)
+            # Verify exact start/end timings for C4 (60) and A4 (69).
+            starts = {e[3][0]: e[0] / tps for e in events if e[1] == "90"}
+            ends = {e[3][0]: e[0] / tps for e in events if e[1] == "80"}
+            self.assertAlmostEqual(starts[60], 0.0, places=3)
+            self.assertAlmostEqual(ends[60], 0.5, places=3)
+            self.assertAlmostEqual(starts[69], 0.25, places=3)
+            self.assertAlmostEqual(ends[69], 1.0, places=3)
+
+    def test_musicnet_csv_to_midi_smf_fallback(self):
+        self._verify_musicnet_csv_to_midi(force_no_mido=True)
+
+    @unittest.skipUnless(HAS_MIDO, "mido not installed")
+    def test_musicnet_csv_to_midi_mido(self):
+        self._verify_musicnet_csv_to_midi(force_no_mido=False)
+
+    def test_write_manifest(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "data"
+            (root / "a").mkdir(parents=True)
+            (root / "b").mkdir(parents=True)
+            for name in ("song1", "song2"):
+                (root / "a" / f"{name}.wav").write_bytes(b"RIFF")
+                (root / "a" / f"{name}.mid").write_bytes(b"MThd")
+            # Duplicate stem in subdir b tests collision-safe clip IDs.
+            (root / "b" / "song1.wav").write_bytes(b"RIFF")
+            (root / "b" / "song1.mid").write_bytes(b"MThd")
+            # Unpaired wav should be ignored.
+            (root / "b" / "orphan.wav").write_bytes(b"RIFF")
+
+            out_json = Path(td) / "manifests" / "eval.json"
+            count = pmi.write_manifest(root, out_json)
+            self.assertEqual(count, 3)
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertIn("clips", doc)
+            self.assertEqual(len(doc["clips"]), 3)
+            ids = [c["id"] for c in doc["clips"]]
+            self.assertEqual(len(ids), len(set(ids)))
+            for clip in doc["clips"]:
+                self.assertTrue(Path(clip["audio"]).is_file())
+                self.assertTrue(Path(clip["ref_midi"]).is_file())
+
+            out_limited = Path(td) / "manifests" / "eval_limit.json"
+            self.assertEqual(pmi.write_manifest(root, out_limited, limit=2), 2)
+            doc_lim = json.loads(out_limited.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc_lim["clips"]), 2)
+
+
 @unittest.skipUnless(HAS_TORCH, "torch not installed")
 class TorchTrainerMathTest(unittest.TestCase):
     def test_events_to_targets_populates_off_center_contour_bins(self):
@@ -329,6 +513,154 @@ class TorchTrainerMathTest(unittest.TestCase):
                     best_pair = (nt, ot)
         self.assertEqual((cal["note_thresh"], cal["onset_thresh"]), best_pair)
         self.assertAlmostEqual(cal["val_combined_f1"], best_score, places=5)
+
+    def test_balanced_sampler_weights_and_warmup_scheduler(self):
+        import torch
+
+        if __package__:
+            from . import train_transcriber_onnx as tr
+        else:
+            import train_transcriber_onnx as tr
+
+        # Imbalanced dataset: root 0 has 2 crops, root 1 has 8 crops.
+        root_ids = [0, 0] + [1] * 8
+        weights = tr.compute_balanced_sample_weights(root_ids, [1.0, 1.0])
+        self.assertAlmostEqual(sum(weights[:2]), 1.0, places=6)
+        self.assertAlmostEqual(sum(weights[2:]), 1.0, places=6)
+        # Custom ratio 3:1 -> root 0 total mass is 3x root 1 total mass.
+        weights_3_1 = tr.compute_balanced_sample_weights(root_ids, [3.0, 1.0])
+        self.assertAlmostEqual(sum(weights_3_1[:2]) / sum(weights_3_1[2:]), 3.0, places=6)
+        with self.assertRaises(ValueError):
+            tr.compute_balanced_sample_weights(root_ids, [0.0, 1.0])
+
+        # Warmup scheduler: linear ramp to base lr, then cosine decay.
+        param = torch.nn.Parameter(torch.zeros(1))
+        opt = torch.optim.AdamW([param], lr=1e-2)
+        sched = tr.build_lr_scheduler(opt, epochs=10, warmup_epochs=2)
+        lrs = []
+        for _ in range(10):
+            lrs.append(opt.param_groups[0]["lr"])
+            sched.step()
+        self.assertAlmostEqual(lrs[0], 0.005, places=6)
+        self.assertAlmostEqual(lrs[1], 0.010, places=6)
+        self.assertAlmostEqual(lrs[2], 0.010, places=6)
+        self.assertLess(lrs[-1], lrs[2])
+        self.assertGreater(lrs[-1], 0.0)
+
+    def test_init_weights_loading_dropout_compat_and_sisdr_amp_safety(self):
+        import torch
+
+        if __package__:
+            from . import train_separator_onnx as sep
+            from . import train_transcriber_onnx as tr
+        else:
+            import train_separator_onnx as sep
+            import train_transcriber_onnx as tr
+
+        with tempfile.TemporaryDirectory() as td:
+            # Transcriber init-weights: raw state_dict and .last.pt dict + mismatch check.
+            m_tr = tr.WideRangeTranscriber(multi_res_fft=True, low_n_fft=8192, low_midi_cutoff=52.0)
+            raw_pt = Path(td) / "tr_raw.pt"
+            last_pt = Path(td) / "tr.last.pt"
+            torch.save(m_tr.state_dict(), raw_pt)
+            torch.save(
+                {
+                    "model": m_tr.state_dict(),
+                    "epoch": 9,
+                    "midi_offset": 21,
+                    "num_pitches": 88,
+                    "contour_bins": 3,
+                    "n_fft": 2048,
+                    "multi_res_fft": True,
+                    "low_n_fft": 8192,
+                    "low_midi_cutoff": 52.0,
+                },
+                last_pt,
+            )
+            m_tr2 = tr.WideRangeTranscriber(multi_res_fft=True, low_n_fft=8192, low_midi_cutoff=52.0)
+            tr.load_transcriber_checkpoint_weights(
+                m_tr2,
+                raw_pt,
+                torch.device("cpu"),
+                midi_offset=21,
+                num_pitches=88,
+                contour_bins=3,
+                n_fft=2048,
+                multi_res_fft=True,
+                low_n_fft=8192,
+                low_midi_cutoff=52.0,
+            )
+            tr.load_transcriber_checkpoint_weights(
+                m_tr2,
+                last_pt,
+                torch.device("cpu"),
+                midi_offset=21,
+                num_pitches=88,
+                contour_bins=3,
+                n_fft=2048,
+                multi_res_fft=True,
+                low_n_fft=8192,
+                low_midi_cutoff=52.0,
+            )
+            with self.assertRaises(SystemExit):
+                tr.load_transcriber_checkpoint_weights(
+                    m_tr2,
+                    last_pt,
+                    torch.device("cpu"),
+                    midi_offset=21,
+                    num_pitches=88,
+                    contour_bins=3,
+                    n_fft=2048,
+                    multi_res_fft=False,
+                    low_n_fft=8192,
+                    low_midi_cutoff=52.0,
+                )
+
+            # Separator dropout=0.2 shares identical state_dict keys with dropout=0.0.
+            m_sep0 = sep.DualBranchSeparator(num_stems=4, base_channels=8, dropout=0.0)
+            m_sep_d = sep.DualBranchSeparator(num_stems=4, base_channels=8, dropout=0.2)
+            self.assertEqual(set(m_sep0.state_dict().keys()), set(m_sep_d.state_dict().keys()))
+            sep_pt = Path(td) / "sep.last.pt"
+            torch.save(
+                {
+                    "model": m_sep0.state_dict(),
+                    "epoch": 5,
+                    "num_stems": 4,
+                    "base_channels": 8,
+                    "residual_mode": "other",
+                    "use_pos_encoding": False,
+                },
+                sep_pt,
+            )
+            sep.load_separator_checkpoint_weights(
+                m_sep_d,
+                sep_pt,
+                torch.device("cpu"),
+                num_stems=4,
+                base_channels=8,
+                residual_mode="other",
+                use_pos_encoding=False,
+            )
+
+        # SI-SDR loss and gradients stay finite on near-silent, zero, and extreme targets.
+        pred = torch.randn(2, 4, 2, 1024, requires_grad=True)
+        tgt = torch.randn(2, 4, 2, 1024)
+        tgt[:, 0] = 0.0
+        tgt[:, 1] = 1e-9  # near-silent target
+        loss = sep.si_sdr_loss(pred, tgt)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        self.assertIsNotNone(pred.grad)
+        self.assertTrue(torch.isfinite(pred.grad).all())
+
+        # All-silent batch with huge/nan prediction stays finite.
+        pred_bad = torch.zeros(1, 4, 2, 512, requires_grad=True)
+        with torch.no_grad():
+            pred_bad.fill_(1e4)
+        loss_sil = sep.si_sdr_loss(pred_bad, torch.zeros(1, 4, 2, 512))
+        self.assertTrue(torch.isfinite(loss_sil))
+        loss_sil.backward()
+        self.assertTrue(torch.isfinite(pred_bad.grad).all())
 
 
 if __name__ == "__main__":

@@ -495,6 +495,29 @@ std::unique_ptr<Separator> MakeSeparator(
         cfg.residual_to_other = false;
       }
       explicit_vocal = GetFlagValue(argc, argv, "--vocal-model");
+      const std::string secondary_model =
+          GetFlagValue(argc, argv, "--secondary-model");
+      if (!secondary_model.empty() && secondary_model != path) {
+        cfg.secondary_separator_model_path = secondary_model;
+      }
+      if (HasFlag(argc, argv, "--secondary-bass-weight")) {
+        cfg.secondary_bass_weight = static_cast<float>(ParseStrictDouble(
+            GetFlagValue(argc, argv, "--secondary-bass-weight"),
+            "--secondary-bass-weight", 0.0, 1.0));
+      }
+      if (HasFlag(argc, argv, "--secondary-drums-weight")) {
+        cfg.secondary_drums_weight = static_cast<float>(ParseStrictDouble(
+            GetFlagValue(argc, argv, "--secondary-drums-weight"),
+            "--secondary-drums-weight", 0.0, 1.0));
+      }
+      if (HasFlag(argc, argv, "--soft-bleed-gate")) {
+        cfg.soft_bleed_gate = true;
+      }
+      if (HasFlag(argc, argv, "--bleed-gate-db")) {
+        cfg.bleed_gate_db = static_cast<float>(ParseStrictDouble(
+            GetFlagValue(argc, argv, "--bleed-gate-db"),
+            "--bleed-gate-db", -120.0, -10.0));
+      }
     }
     const std::string vocal_model =
         DiscoverVocalSpecialistModelPath(explicit_vocal, exe_dir, studio_root);
@@ -546,8 +569,9 @@ void PrintUsage() {
       << "  overtone recognize <db_path> <query_audio>\n"
       << "  overtone separate <input_audio> <out_dir> "
          "[--backend hpss|unet|onnx] [--model path] "
-         "[--vocal-model off|auto|path] "
+         "[--vocal-model off|auto|path] [--secondary-model path] "
          "[--shifts N] [--overlap F] [--stereo-swap] [--raw-other] "
+         "[--soft-bleed-gate] [--bleed-gate-db F] "
          "[--include-vocal-sibilance] "
          "[--mix-out path] [--stem-gain name=F]\n"
       << "  overtone transcribe <input_audio> <out_midi> "

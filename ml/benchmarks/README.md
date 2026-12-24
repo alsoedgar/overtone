@@ -98,6 +98,43 @@ Player 4 validation (120 pairs), Player 5 test (60 mic tracks).
 `<model_path>.calibration.json` sidecar thresholds (`note_thresh`,
 `onset_thresh`) emitted by `train_transcriber_onnx.py`.
 
+## Real External Dataset Benchmarks (v7, RTX 5080 CUDA 13)
+
+### Full 50-Track Official MUSDB18-HQ Test Split
+
+| Configuration | Vocals | Bass | Drums | Other | Mean SDR | Mean SI-SDR | Mute Vocals | Half Vocals | Mute Bass | Mute Drums | Mute Other | Silent Leak | RTF |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HTDemucs 6-stem (`htdemucs_6s_conv.onnx`) | 10.49 | 6.92 | 10.74 | 6.75 | 8.77 | 7.58 | 19.41 | 25.77 | 16.99 | 14.83 | 12.94 | -70.34 | 0.244 |
+| HTDemucs-6s + Mel-Band RoFormer | **14.30** | 6.92 | 10.74 | 7.33 | 9.85 | 8.75 | 24.40 | 30.43 | 16.99 | 14.83 | 13.52 | -91.30 | 0.324 |
+| **HTDemucs-ft + Mel-Band RoFormer** | **14.30** | **8.40** | **11.27** | **7.54** | **10.39** | **9.56** | **24.52** | **30.56** | **18.80** | **15.36** | **13.73** | **-94.75** | 1.475 |
+
+### 3-Model Hybrid Ensemble & Soft Bleed Gate (16-track MUSDB18-HQ)
+
+| Configuration | Vocals | Bass | Drums | Other | Mean SDR | Mean SI-SDR | Mute Vocals | Half Vocals | Full Mix | Silent Leak | RTF |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3-model hybrid (`6s` guitar/piano + `ft` bass/drums + RoFormer vocals) | **13.59** | **4.28** | **10.32** | **8.10** | **8.92** | 7.42 | 29.84 | 35.41 | 74.06 | -108.81 | 1.560 |
+| `ft` + RoFormer + `--soft-bleed-gate --bleed-gate-db -55` | 13.57 | 4.13 | 10.11 | 8.02 | 8.80 | 8.19 | **30.33** | **35.86** | **76.54** | **-120.00** | 0.633 |
+| **`ft` + RoFormer + `--soft-bleed-gate --bleed-gate-db -65`** | 13.58 | 4.18 | 10.29 | **8.10** | 8.88 | **8.26** | 30.30 | 35.85 | 76.41 | -113.58 | **0.596** |
+
+`--soft-bleed-gate` applies a smooth 20 ms centered RMS 2.5:1 soft-knee
+expander (leaving active audio ≥ `gate_db` bit-identical) and reassigns exact
+residual into `other`.
+
+### Multi-Instrument Transcription (Duration-Trimmed Held-Out Test Splits)
+
+`transcriber_multi_v7.onnx` was warm-started from
+`transcriber_guitarset_v6.pt` and fine-tuned across **778 real pairs**
+(`guitarset=0.35`, `slakh2100=0.30`, `maestro=0.25`, `musicnet=0.10`; 16
+epochs, warmup=2, `--multi-res-fft`, `--augment-fx`, `--amp`, calibrated
+`note=0.70 / onset=0.60`).
+
+| Test Set | Spotify `basic_pitch_nmp` (Frame / Onset F1, Onset P) | `guitar_v6` (guitar-only) | **`multi_v7` (fine-tuned)** | `multi_v7` vs Basic Pitch |
+| --- | ---: | ---: | ---: | ---: |
+| **GuitarSet** (60 acoustic guitar) | 0.818 / 0.783 (0.716) | **0.839 / 0.843** (0.839) | 0.826 / 0.822 (**0.843**) | **+0.008 / +0.039** (+0.127 P) |
+| **Slakh2100** (20 full-band mixes) | 0.522 / 0.408 (0.453) | 0.546 / 0.409 (0.521) | **0.589 / 0.452** (**0.642**) | **+0.067 / +0.044** (+0.189 P) |
+| **MAESTRO** (10 concert grand piano) | 0.496 / **0.712** (0.756) | 0.305 / 0.437 (0.720) | 0.420 / 0.589 (**0.812**) | +0.056 Onset P |
+| **MusicNet** (4 strings/woodwinds) | **0.571 / 0.420** (0.450) | 0.390 / 0.243 (0.432) | 0.538 / 0.372 (**0.479**) | +0.029 Onset P |
+
 ### Run the comparison
 
 Use Python with NumPy and set the executable path for your build. Omit

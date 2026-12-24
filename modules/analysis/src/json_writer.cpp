@@ -493,6 +493,15 @@ std::string FullScoreToJson(const LiveAnalyzer& analyzer) {
     AppendQuoted(out, name);
     out << ':' << (detected ? "true" : "false");
   }
+  out << "},\"stem_confidence\":{";
+  bool first_conf = true;
+  for (const auto& [name, conf] : analyzer.stem_confidence()) {
+    if (!first_conf) out << ',';
+    first_conf = false;
+    AppendQuoted(out, name);
+    out << ':';
+    AppendNumber(out, conf, 4);
+  }
   out << '}';
   const auto detected_stems = analyzer.detected_stems();
   out << ",\"detected_stems\":[";

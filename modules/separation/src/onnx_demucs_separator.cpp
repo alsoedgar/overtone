@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -284,8 +285,18 @@ struct OnnxDemucsSeparator::Impl {
     return created;
   }
 
+  static bool NeedsDisabledMemPattern(const std::string& model_path) {
+    std::string lower = model_path;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char ch) {
+                     return static_cast<char>(std::tolower(ch));
+                   });
+    return lower.find("roformer") != std::string::npos;
+  }
+
   explicit Impl(const std::string& model_path)
-      : runtime("ovt_demucs", model_path, true) {
+      : runtime("ovt_demucs", model_path, true,
+                NeedsDisabledMemPattern(model_path)) {
     const auto& session = runtime.Metadata();
     Ort::AllocatorWithDefaultOptions allocator;
     const std::size_t num_inputs = session.GetInputCount();

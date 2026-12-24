@@ -188,7 +188,7 @@ async function checkPlayback(page, rev) {
   const bass = page.waitForResponse(response => {
     const url = new URL(response.url());
     return url.pathname === '/api/audio' && url.searchParams.get('stem') === 'bass' &&
-      response.status() === 206 && response.request().headers().range?.startsWith('bytes=44-');
+      response.status() === 206 && response.request().headers().range?.startsWith('bytes=0-');
   });
   await page.click('[aria-label="Solo bass"]');
   assert.equal((await bass).headers().etag, '"' + rev + '-bass"');

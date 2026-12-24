@@ -14,7 +14,10 @@ using overtone::core::onnx_ep_detail::ProviderSelection;
 using overtone::core::onnx_ep_detail::SilentGpuOutputError;
 
 const std::vector<std::string> kDevices = {
-    "DmlExecutionProvider", "CPUExecutionProvider", "CUDAExecutionProvider"};
+  "DmlExecutionProvider",
+  "CPUExecutionProvider",
+  "CUDAExecutionProvider"
+};
 
 OVT_TEST(registered_providers_have_stable_priority_and_cpu_fallback) {
   const std::vector<std::string> expected = {"CUDA", "DML", "CPU"};

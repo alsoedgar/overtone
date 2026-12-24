@@ -398,19 +398,45 @@ void ValidateOnnxTranscriber(const std::string& model_path) {
 }
 
 std::unique_ptr<Separator> MakeSeparator(const std::string& backend,
-                                         const std::string& model_path) {
+                                         const std::string& model_path,
+                                         int argc = 0, char** argv = nullptr) {
   if (backend == "unet") {
     const std::string path =
         ResolveModelPath(backend, model_path, OVT_DEFAULT_UNET_MODEL, true);
     return std::make_unique<UNetSeparator>(path);
   }
   if (backend == "hpss") {
-    return std::make_unique<HpssSeparator>();
+    overtone::separation::HpssConfig cfg;
+    if (argv && HasFlag(argc, argv, "--include-vocal-sibilance")) {
+      cfg.include_vocal_sibilance = true;
+    }
+    return std::make_unique<HpssSeparator>(cfg);
   }
   if (backend == "onnx") {
     const std::string path = DiscoverOnnxModelPath(true, model_path);
     ValidateOnnxSeparator(path);
-    return std::make_unique<OnnxDemucsSeparator>(path);
+    overtone::separation::DemucsConfig cfg;
+    if (argv) {
+      if (HasFlag(argc, argv, "--shifts")) {
+        cfg.shifts = static_cast<int>(ParseStrictDouble(
+            GetFlagValue(argc, argv, "--shifts"), "--shifts", 0.0, 16.0));
+      }
+      if (HasFlag(argc, argv, "--overlap")) {
+        cfg.overlap = static_cast<float>(ParseStrictDouble(
+            GetFlagValue(argc, argv, "--overlap"), "--overlap", 0.0, 0.9));
+      }
+      if (HasFlag(argc, argv, "--stereo-swap")) {
+        cfg.stereo_swap_tta = true;
+      }
+      if (HasFlag(argc, argv, "--raw-other")) {
+        cfg.residual_to_other = false;
+      }
+      const std::string vocal_model = GetFlagValue(argc, argv, "--vocal-model");
+      if (!vocal_model.empty()) {
+        cfg.vocal_specialist_model_path = vocal_model;
+      }
+    }
+    return std::make_unique<OnnxDemucsSeparator>(path, cfg);
   }
   throw std::invalid_argument("Unknown separator backend: " + backend +
                               " (expected hpss, unet, or onnx)");
@@ -454,7 +480,9 @@ void PrintUsage() {
       << "  overtone index <db_path> <audio_path> <title>\n"
       << "  overtone recognize <db_path> <query_audio>\n"
       << "  overtone separate <input_audio> <out_dir> "
-         "[--backend hpss|unet|onnx] [--model path] "
+         "[--backend hpss|unet|onnx] [--model path] [--vocal-model path] "
+         "[--shifts N] [--overlap F] [--stereo-swap] [--raw-other] "
+         "[--include-vocal-sibilance] "
          "[--mix-out path] [--stem-gain name=F]\n"
       << "  overtone transcribe <input_audio> <out_midi> "
          "[--backend yin|poly|cnn|onnx] [--model path]\n"
@@ -645,7 +673,7 @@ int CmdSeparate(int argc, char** argv, const std::string& studio_root) {
   const auto gains = ParseStemGains(argc, argv);
   const AudioBuffer mix =
       ReadAudio(argv[2], MakeDecodeOptions(argc, argv, studio_root));
-  const auto sep = MakeSeparator(backend, model);
+  const auto sep = MakeSeparator(backend, model, argc, argv);
   const StemSet stems = sep->Separate(mix);
   SaveStems(stems, argv[3]);
   std::cout << "Separated stems with " << sep->Name() << " into " << argv[3]
@@ -767,7 +795,7 @@ int CmdPipeline(int argc, char** argv, const std::string& studio_root) {
 
   const AudioBuffer mix =
       ReadAudio(argv[2], MakeDecodeOptions(argc, argv, studio_root));
-  const auto separator = MakeSeparator(sep_backend, sep_model);
+  const auto separator = MakeSeparator(sep_backend, sep_model, argc, argv);
   const StemSet stems = separator->Separate(mix);
   SaveStems(stems, out_dir / "stems");
 

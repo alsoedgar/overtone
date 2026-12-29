@@ -117,7 +117,8 @@ double EstimateTempoPeriodFrames(const std::vector<double>& env_zero_mean,
     return frame_rate * 60.0 / prior_bpm;
   }
 
-  const int max_acf_lag = std::min(n - 1, lag_max * 2);
+  const int bar = std::clamp(config.beats_per_measure, 2, 8);
+  const int max_acf_lag = std::min(n - 1, lag_max * bar);
   std::vector<double> acf_vals(static_cast<std::size_t>(max_acf_lag + 1), 0.0);
   for (int lag = lag_min; lag <= max_acf_lag; ++lag) {
     double acf = 0.0;
@@ -136,8 +137,19 @@ double EstimateTempoPeriodFrames(const std::vector<double>& env_zero_mean,
 
   for (int lag = lag_min; lag <= lag_max; ++lag) {
     double comb = acf_vals[static_cast<std::size_t>(lag)];
-    if (2 * lag < n) {
-      comb += 0.5 * std::max(0.0, acf_vals[static_cast<std::size_t>(2 * lag)]);
+    // A syncopated rhythm can have a stronger offbeat than the beat itself.
+    // Reward pulses that recur across a full bar as well as nearby beats.
+    for (int multiple = 2; multiple <= bar && multiple * lag < n; ++multiple) {
+      const double weight = multiple == bar ? 1.0 : (multiple == 2 ? 0.7 : 0.4);
+      // Half a frame of rounding error grows with the multiple.
+      const int center = multiple * lag;
+      const int radius = multiple / 2;
+      double peak = 0.0;
+      for (int d = -radius; d <= radius && center + d <= max_acf_lag; ++d) {
+        const auto index = static_cast<std::size_t>(center + d);
+        peak = std::max(peak, acf_vals[index]);
+      }
+      comb += weight * peak;
     }
     const double bpm = 60.0 * frame_rate / static_cast<double>(lag);
     const double z = std::log2(bpm / prior_bpm) / sigma_oct;

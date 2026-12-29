@@ -78,6 +78,46 @@ the multilingual model after you cache it as described in [Local track captions]
 .\build-studio\cli\Release\overtone.exe serve --port 8766 --caption-python .\.venv\Scripts\python.exe --caption-model small --sep onnx --transcribe onnx
 ```
 
+### Local model comparisons
+
+For the locally trained 88-key model, keep the calibration JSON beside the
+ONNX file. With the Windows release built in `build/cli`, run this from the
+repository root. Training outputs under `out/` are local and excluded from Git.
+
+```powershell
+.\build\cli\overtone.exe serve --port 8766 --transcribe onnx --transcribe-model out/quality-v8/transcriber_multi_v8.onnx
+```
+
+The eight-epoch fine-tune started from v7. With
+`--select-metric macro-f1`, checkpoint selection pools counts within each
+validation dataset and gives each dataset and each task equal weight.
+Epoch six scored highest. The following CPU comparisons hold the decoder
+fixed and use each model's own calibration. Frame F1 measures which pitches
+sound at each 20 ms step. Onset F1 matches same-pitch attacks within 50 ms.
+The benchmark scores MIDI pitches 28 through 88.
+
+| Held-out set | Clips | Frame F1, v7 → v8 | Onset F1, v7 → v8 |
+| --- | ---: | ---: | ---: |
+| GuitarSet | 60 | 0.826 → 0.827 | 0.822 → 0.830 |
+| MAESTRO | 10 | 0.420 → 0.434 | 0.589 → 0.635 |
+| Slakh | 20 | 0.589 → 0.618 | 0.451 → 0.474 |
+| MusicNet | 4 | 0.538 → 0.555 | 0.372 → 0.387 |
+
+Separately, on the same 60 GuitarSet clips, the updated polyphonic, YIN,
+CQT CNN and Basic Pitch backends improved onset F1 from 0.189 to 0.532,
+0.354 to 0.377, 0.488 to 0.569 and 0.783 to 0.784 respectively.
+Tempo estimates within 4% rose from 36 to 40 clips. These results cover
+one held-out guitarist. The small subsets above cannot establish accuracy
+across all recordings.
+
+On 50 held-out 15-second MUSDB18-HQ excerpts, mean stem SDR rose from
+0.27 to 1.06 dB for HPSS and 0.50 to 0.79 dB for the synthetic U-Net.
+Higher SDR means less distortion. The separate ten-epoch four-stem
+experiment (`out/quality-v8/separator_musdb_v8.onnx`) improved mean SDR
+from −0.04 to 0.13 dB over v6. Drum SDR gained 0.88 dB, but bass lost
+0.22 dB and silent-stem leakage increased from −35.09 to −33.61 dBFS.
+It remains experimental. Both custom models require explicit selection.
+
 ## Module Overview
 
 | Module | Library Target | What Is Built |
@@ -199,10 +239,12 @@ overtone demo out\demo
 
 ### Interactive Studio Web UI (`overtone serve`)
 
-Start on the illustrated home screen. Upload or drop a file, choose **Live
-input** to record, or open a studio tool with the current track. The Overtone
-logo returns home. Use **Library** or the track title to switch tracks. The
-moon button switches to night mode and saves your preference in this browser.
+On **Home**, upload or drop audio, use **Paste link** to open a URL or search
+by title, or choose **Live input** to record. Use **Library** for analyzed
+tracks and saved Spotify links. Press **Ctrl+K** (**Command+K** on Mac) to
+find a tool or track from any screen. Browser Back and Forward switch views
+without reloading the audio. The sun or moon button switches themes. The
+studio starts in dark mode and remembers your choice in this browser.
 
 For frontend development, start the local server first. Vite proxies the API
 to port 8765 by default. Set `OVERTONE_PORT` to the port passed to `serve`
@@ -216,13 +258,35 @@ before running `npm --prefix web run dev` if using another port.
 - **Captions** lets you transcribe the current track, use the microphone,
   import LRC timestamps or align pasted lyrics to vocal phrases.
 - **Pipeline** shows the processing stages and their output.
-- **How it works** has five animated lessons. Step through the buttons below
-  each picture to explore frequencies (FFT), instrument separation, training,
-  note detection and Shazam-style matching against a local index.
-- **Karaoke** scrolls timed lyrics while you adjust the backing parts.
+- **How it works** includes six 48-second animated videos. Press **Play**
+  to hear synthetic examples that follow the pictures. Each video has captions,
+  four chapter buttons, playback speed, mute and fullscreen controls. With
+  reduced motion enabled, the pictures change once per caption.
+  **Challenge** gives you three rounds per topic. Mix the parts, match a
+  pitch, mute the drum hits, find a guitar fret, train a simple model and
+  line up two audio fingerprints. Use **Free play** for open-ended experiments.
+  Both modes work independently of the video and your track. Compare speed
+  and vocal removal using the [recorded benchmark results](ml/benchmarks/README.md).
+- **Karaoke** scrolls timed lyrics as you mix the backing parts. Use a
+  speaker button to mute a part or **Solo** to isolate it. Choose **Solo**
+  again to return to your previous mix.
 
 Use the player in any view to seek on the waveform, adjust speed, loop a
 section or toggle **CC**. The analysis, edits and captions follow local playback.
+
+### Editing the lesson videos
+
+Studio loads one local WebM at a time from `web/public/lessons`. Normal web
+builds copy the finished files. Playing them requires no rendering tools.
+
+To change a movie, edit the scenes and cues in `web/src/lesson*.ts` and the
+matching signal examples in `web/scripts/lesson-audio.mjs`. With Node 24,
+Playwright Chromium and FFmpeg with VP9 and Opus support installed, run
+`npm --prefix web run render:lessons -- tour` and rebuild Studio. Omit
+`tour` to regenerate all six, or use another lesson ID. The script accepts
+`PLAYWRIGHT_CORE_PATH` and `FFMPEG` for custom installations. Use
+`--mix-only` to refresh sound or captions from an existing silent render
+in `out/lesson-films`.
 
 ### Spotify links
 

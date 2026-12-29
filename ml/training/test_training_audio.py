@@ -15,6 +15,7 @@ import numpy as np
 if __package__:
     from . import prepare_multi_instrument as pmi
     from .training_audio import (
+        accumulation_weight,
         crop_start,
         note_events_with_bends,
         note_intervals,
@@ -27,6 +28,7 @@ if __package__:
 else:
     import prepare_multi_instrument as pmi
     from training_audio import (
+        accumulation_weight,
         crop_start,
         note_events_with_bends,
         note_intervals,
@@ -59,6 +61,11 @@ class ArrayFile:
 
 
 class TrainingAudioTest(unittest.TestCase):
+    def test_partial_accumulation_group(self):
+        weights = [accumulation_weight(i, 4, 19, 3) for i in range(5)]
+        np.testing.assert_allclose(weights, [1/3, 1/3, 1/3, 4/7, 3/7])
+        self.assertEqual(accumulation_weight(5, 4, 21, 5), 1)
+
     def test_recording_coverage(self):
         starts = [crop_start(300, 80, i, 3, training=False) for i in range(3)]
         self.assertEqual(starts, [10, 110, 210])
@@ -369,6 +376,38 @@ class MultiInstrumentPrepTest(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "torch not installed")
 class TorchTrainerMathTest(unittest.TestCase):
+    def test_selection_balances_datasets_and_onsets(self):
+        import torch
+        if __package__:
+            from . import train_transcriber_onnx as tr
+        else:
+            import train_transcriber_onnx as tr
+        good = [[100, 0, 0], [100, 0, 0]]
+        missed_attack = [[1, 0, 0], [0, 0, 1]]
+        counts = torch.tensor([good, good, missed_attack])
+        self.assertAlmostEqual(tr.macro_transcription_f1(counts, [0, 0, 1]), 0.75)
+        with self.assertRaises(ValueError):
+            tr.macro_transcription_f1(counts, [0])
+
+    def test_silence_excluded_from_spectral_convergence(self):
+        import torch
+        if __package__:
+            from . import train_separator_onnx as sep
+        else:
+            import train_separator_onnx as sep
+        pred = torch.full((1, 2, 1, 256), 0.1, requires_grad=True)
+        target = torch.zeros_like(pred)
+        def convergence():
+            loss = sep.multi_res_stft_loss(pred, target, (64,))
+            baseline = sep.multi_res_stft_loss(pred, target, (64,), sc_weight=0)
+            return loss - baseline
+        self.assertEqual(convergence().item(), 0)
+        target[:, 0] = 0.2
+        delta = convergence()
+        self.assertAlmostEqual(delta.item(), 0.5, places=4)
+        delta.backward()
+        self.assertTrue(torch.isfinite(pred.grad).all())
+
     def test_events_to_targets_populates_off_center_contour_bins(self):
         if __package__:
             from . import train_transcriber_onnx as tr

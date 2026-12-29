@@ -219,6 +219,22 @@ OVT_TEST(TabNotesToNoteEventsPiecewiseRoundtrip) {
   OVT_EXPECT_NEAR(empty_analyzer.TickToSec(4), 0.5, 1e-9);
 }
 
+OVT_TEST(EditingPitchesReplacesPreviousChordTimeline) {
+  const auto audio = overtone::core::SynthNotes(
+      {{0.0, 1.0, 60, 0.4f, 3}}, 16000, 1.0);
+  overtone::analysis::LiveAnalyzer analyzer(audio, {});
+  for (const int root : {60, 62}) {
+    const std::vector<overtone::core::NoteEvent> notes = {
+        {0.0, 1.0, root, 0.8f, 1.0f, "piano", {}},
+        {0.0, 1.0, root + 4, 0.8f, 1.0f, "piano", {}},
+        {0.0, 1.0, root + 7, 0.8f, 1.0f, "piano", {}},
+    };
+    analyzer.ApplyEditedNotes(notes, nullptr, true);
+    OVT_EXPECT_EQ(analyzer.chords().size(), std::size_t{1});
+    OVT_EXPECT_EQ(analyzer.chords().front().root_pitch_class, root % 12);
+  }
+}
+
 OVT_TEST(ApplyEditedNotesModesAndChords) {
   constexpr int kSampleRate = 16000;
   const auto audio = overtone::core::SynthNotes(

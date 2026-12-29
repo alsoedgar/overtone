@@ -208,15 +208,12 @@ std::vector<MatchResult> FingerprintDatabase::MatchHashes(
       for (const Posting& posting : it->second) {
         const std::int64_t delta =
             static_cast<std::int64_t>(posting.anchor_time_frame) - q_time;
-        if (probe_count > 1) {
-          const std::uint64_t hit_key =
-              (static_cast<std::uint64_t>(posting.track_id) << 32u) ^
-              static_cast<std::uint64_t>(static_cast<std::uint32_t>(delta));
-          if (p > 0 && seen_hits.find(hit_key) != seen_hits.end()) {
-            continue;
-          }
-          seen_hits.insert(hit_key);
-        }
+        // A repeated posting at one anchor is still just one observation.
+        // Try exact probes first so they take priority over weaker neighbors.
+        const std::uint64_t hit_key =
+            (static_cast<std::uint64_t>(posting.track_id) << 32u) |
+            posting.anchor_time_frame;
+        if (!seen_hits.insert(hit_key).second) continue;
         weighted_hist[posting.track_id][delta] += vote_weight;
         raw_hist[posting.track_id][delta] += 1;
         total_hits[posting.track_id] += 1;
@@ -271,14 +268,13 @@ std::vector<MatchResult> FingerprintDatabase::MatchHashes(
           std::sqrt(std::min(1.0, hit_ratio * 2.5) * peak_strength), 0.0, 1.0);
     };
 
-    for (const auto& [delta, center_weight] : w_hist) {
+    auto score_window = [&](std::int64_t delta, double center_weight) {
       double window_weight = 0.0;
       double weighted_delta_sum = 0.0;
       int window_raw = 0;
       std::size_t window_bins = 0;
 
-      for (int off = -tol; off <= tol; ++off) {
-        const std::int64_t d = delta + static_cast<std::int64_t>(off);
+      for (std::int64_t d = delta - tol; d <= delta + tol; ++d) {
         const auto wit = w_hist.find(d);
         if (wit != w_hist.end()) {
           window_weight += wit->second;
@@ -334,6 +330,17 @@ std::vector<MatchResult> FingerprintDatabase::MatchHashes(
                             ? (weighted_delta_sum / window_weight)
                             : static_cast<double>(delta);
         best_abs_delta = abs_delta;
+      }
+    };
+
+    for (const auto& [delta, center_weight] : w_hist) {
+      score_window(delta, center_weight);
+      // Jitter can split all votes across either side of the true offset.
+      // A maximum-weight window can always slide until its left edge hits
+      // an occupied bin. Check those windows even when the center is empty.
+      const std::int64_t center = delta + tol;
+      if (tol > 0 && w_hist.find(center) == w_hist.end()) {
+        score_window(center, 0.0);
       }
     }
 

@@ -4,7 +4,7 @@
 
 .karaoke {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(310px, 28%);
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 31%);
   gap: 18px;
 }
 
@@ -27,13 +27,13 @@
   font: 700 clamp(23px, 2.65vw, 46px)/1.22 var(--display);
 }
 
-.sing-scroll::before, .sing-scroll::after {
+.sing-scroll:not(.is-empty)::before, .sing-scroll:not(.is-empty)::after {
   content: '';
   display: block;
   height: 43%;
 }
 
-.sing-scroll button {
+.sing-scroll:not(.is-empty) button {
   display: block;
   height: auto;
   width: 100%;
@@ -54,30 +54,62 @@
   background: var(--accent-tint);
 }
 
+.sing-scroll.is-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  letter-spacing: -.04em;
+  background: var(--surface-subtle);
+  color: var(--ink);
+}
+.sing-scroll.is-empty svg { width: 44px; height: 44px; stroke-width: 1.5; color: var(--accent); }
+.sing-scroll.is-empty button {
+  min-height: 40px;
+  padding: 0 20px;
+  border-radius: var(--r-md);
+  color: var(--cta-ink);
+  background: var(--cta);
+  border: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+.sing-scroll.is-empty button:hover { background: var(--cta-hover); }
+.sing-stage:has(.is-empty) .sing-captions { display: none; }
 .karaoke p { color: var(--ink-muted); margin: 0; line-height: 1.5; }
 .karaoke .sing-hint { text-align: center; }
 .karaoke .sing-message { font-weight: 600; color: var(--accent); }
-.sing-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.sing-actions button { padding-inline: 9px; }
-.sing-actions button[aria-pressed="true"] { background: var(--tool-1); }
+.sing-actions {
+  display: flex;
+  align-items: center;
+  background: var(--surface-subtle);
+  padding: 4px;
+  border-radius: var(--r-md);
+  gap: 2px;
+}
+.sing-actions button { flex: 1; padding: 0 5px; font-size: 12px; background: transparent; border: 0; }
+.sing-actions button[aria-pressed="true"], .sing-parts button[aria-pressed="true"] {
+  background: var(--accent-tint);
+  color: var(--accent);
+  border-color: var(--accent);
+}
 .sing-parts > div {
   display: grid;
-  grid-template-columns: 74px minmax(48px, 1fr) 36px 42px;
-  gap: 7px;
+  grid-template-columns: minmax(0, 1fr) 46px 34px 48px;
+  gap: 5px 8px;
   align-items: center;
-  padding-block: 9px;
+  padding-block: 11px;
   border-bottom: 1px solid var(--hairline);
 }
-.sing-parts button { padding-inline: 5px; }
-.sing-parts button:first-child[aria-pressed="false"] {
-  color: var(--ink-muted);
-  text-decoration: line-through;
-  background: var(--surface-subtle);
-}
-.sing-parts button[aria-pressed="true"] { background: var(--accent-tint); }
-.sing-parts button:last-child[aria-pressed="true"] { background: var(--tool-1); }
-.sing-parts input { min-width: 0; width: 100%; cursor: pointer; }
-.sing-parts output { font: 13px var(--font-mono); text-align: right; }
+.sing-parts span { display: flex; align-items: center; gap: 9px; font-weight: 600; }
+.sing-parts span::before { content: ''; width: 8px; height: 8px; background: var(--part-color); border-radius: 50%; }
+.sing-parts button { padding: 0; }
+.sing-parts button:first-of-type:not([aria-pressed="true"]) .vol-slash,
+.sing-parts button[aria-pressed="true"] :is(.vol-wave-low, .vol-wave-high) { display: none; }
+.sing-parts input { grid-column: 1/-1; accent-color: var(--part-color); min-width: 0; width: 100%; margin: 0; cursor: pointer; }
+.sing-parts output { font: 13px var(--font-mono); text-align: right; color: var(--text-secondary); }
+.sing-mix p { font-size: 13px; }
 
 @media (max-width: 860px) {
   .karaoke { grid-template-columns: minmax(0, 1fr); }

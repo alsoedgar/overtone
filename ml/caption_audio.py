@@ -3,8 +3,33 @@
 import ctypes
 import io
 import json
+import math
 import os
 import sys
+import wave
+
+
+def silent_pcm(audio):
+    """Recognize all-zero signed PCM without rejecting quiet singing."""
+    position = audio.tell()
+    try:
+        audio.seek(0)
+        with wave.open(audio, "rb") as wav:
+            if wav.getsampwidth() < 2 or not wav.getnframes():
+                return False
+            remaining = wav.getnframes()
+            while remaining:
+                count = min(remaining, 32768)
+                block = wav.readframes(count)
+                if (len(block) != count * wav.getnchannels() * wav.getsampwidth()
+                        or block.count(0) != len(block)):
+                    return False
+                remaining -= count
+            return True
+    except (EOFError, wave.Error):
+        return False
+    finally:
+        audio.seek(position)
 
 
 def caption_lines(segments):
@@ -18,7 +43,9 @@ def caption_lines(segments):
         line = ""
         start = end = 0.0
         for word in segment.words or ():
-            if not word.word.strip() or word.end <= word.start:
+            if (not word.word.strip() or word.start is None or word.end is None
+                    or not math.isfinite(word.start) or not math.isfinite(word.end)
+                    or word.start < 0 or word.end <= word.start):
                 continue
             if line and (word.start - end >= 0.65 or word.end - start > 5
                          or len(line + word.word) > 58):
@@ -26,8 +53,9 @@ def caption_lines(segments):
                 line = ""
             if not line:
                 start = word.start
+                end = word.end
             line += word.word
-            end = word.end
+            end = max(end, word.end)
             if line.rstrip().endswith((".", "?", "!", "。", "？", "！")):
                 yield {"time_sec": start, "end_sec": end, "text": line.strip()}
                 line = ""
@@ -122,6 +150,9 @@ def main():
 
     model_name, language = sys.argv[1:]
     audio = io.BytesIO(sys.stdin.buffer.read())
+    if silent_pcm(audio):
+        print("[]")
+        return
     cues = run_caption_model(WhisperModel, model_name, audio, language,
                              cuda_ready(ctranslate2))
     print(json.dumps(cues, allow_nan=False))

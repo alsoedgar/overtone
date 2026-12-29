@@ -126,7 +126,7 @@ OVT_TEST(onnx_reconstruction_and_synthetic_isolation) {
   }
 }
 
-OVT_TEST(onnx_silent_input_stays_finite_and_zero_free_crash) {
+OVT_TEST(onnx_silent_input_yields_silent_stems) {
   constexpr int kRate = 44100;
   AudioBuffer silence;
   silence.sample_rate = kRate;
@@ -155,7 +155,7 @@ OVT_TEST(onnx_silent_input_stays_finite_and_zero_free_crash) {
       }
     }
     OVT_EXPECT_TRUE(all_finite);
-    OVT_EXPECT_TRUE(track->PeakAbs() < 1e-3f);
+    OVT_EXPECT_EQ(track->PeakAbs(), 0.0f);
   }
 }
 

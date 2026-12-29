@@ -46,18 +46,18 @@ let FONT_SANS = 'system-ui, -apple-system, sans-serif';
 let FONT_MONO = 'ui-monospace, Consolas, monospace';
 
 const COLORS = {
-  bg: '#17141a',
-  panelTop: '#1f1b24',
-  panelBottom: '#19151d',
-  panelBorder: '#342c3c',
+  bg: '#101014',
+  panelTop: '#1c1c22',
+  panelBottom: '#141418',
+  panelBorder: '#34343b',
   panelBorderActive: 'rgba(110, 232, 202, 0.34)',
   hairline: 'rgba(244, 238, 225, 0.08)',
   hairlineSoft: 'rgba(244, 238, 225, 0.045)',
   hairlineStrong: 'rgba(244, 238, 225, 0.16)',
-  text: '#f4eee1',
-  textSec: '#c4b8ac',
-  textMuted: '#998c84',
-  paper: '#f4eee1',
+  text: '#f7f7f8',
+  textSec: '#cacad1',
+  textMuted: '#a6a6b2',
+  paper: '#f7f7f8',
   amber: '#6ee8ca',
   amberBright: '#f2c66d',
   amberDim: 'rgba(110, 232, 202, 0.22)',
@@ -67,7 +67,7 @@ const COLORS = {
   bronze: '#ac94ff',
   coral: '#f58a9d',
   emerald: '#7ed0f5',
-  noise: '#8c817b',
+  noise: '#92929b',
   ok: '#6ee8ca',
 };
 
@@ -219,14 +219,14 @@ function readCssToken(el: Element, name: string, fallback: string): string {
 }
 
 function syncThemeColors(el: Element): void {
-  COLORS.bg = readCssToken(el, '--scope-bg', '#17141a');
+  COLORS.bg = readCssToken(el, '--scope-bg', '#101014');
   COLORS.amber = readCssToken(el, '--stem-vocals', '#6ee8ca');
   COLORS.copper = readCssToken(el, '--stem-guitar', '#f7b878');
   COLORS.cyan = readCssToken(el, '--stem-piano', '#7fb5ff');
   COLORS.bronze = readCssToken(el, '--stem-bass', '#ac94ff');
   COLORS.coral = readCssToken(el, '--stem-drums', '#f58a9d');
   COLORS.emerald = readCssToken(el, '--stem-other', '#7ed0f5');
-  COLORS.paper = readCssToken(el, '--paper', '#f4eee1');
+  COLORS.paper = readCssToken(el, '--paper', '#f7f7f8');
   FONT_SANS = readCssToken(el, '--font-sans', 'system-ui, -apple-system, sans-serif');
   FONT_MONO = readCssToken(el, '--font-mono', 'ui-monospace, Consolas, monospace');
   CANONICAL_STEMS[0].color = COLORS.amber;

@@ -26,6 +26,7 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 if __package__:
     from .training_audio import (
+        accumulation_weight,
         crop_start,
         note_events_with_bends,
         note_intervals,
@@ -35,6 +36,7 @@ if __package__:
     )
 else:
     from training_audio import (
+        accumulation_weight,
         crop_start,
         note_events_with_bends,
         note_intervals,
@@ -1015,6 +1017,27 @@ def sweep_validation_thresholds(
     )
 
 
+def macro_transcription_f1(
+    counts: torch.Tensor, root_indices: Sequence[int]
+) -> float:
+    """Give each validation corpus equal weight, then average note and onset F1.
+
+    Rows are validation examples in loader order. Each has two sets of
+    (true positives, false positives, false negatives), one per task.
+    Pool counts within each corpus before computing the two ratios so that
+    crops containing rests don't receive a per-crop score.
+    """
+    if not root_indices or counts.shape != (len(root_indices), 2, 3):
+        raise ValueError("Expected note and onset counts for each validation example")
+    ids = torch.as_tensor(root_indices, dtype=torch.long, device="cpu")
+    groups, indices = ids.unique(return_inverse=True)
+    totals = torch.zeros((len(groups), 2, 3), dtype=torch.float64)
+    totals.index_add_(0, indices, counts.to(device="cpu", dtype=torch.float64))
+    tp, fp, fn = totals.unbind(-1)
+    denom = 2 * tp + fp + fn
+    return float((2 * tp / denom.clamp_min(1)).mean())
+
+
 def compute_balanced_sample_weights(
     example_root_indices: Sequence[int],
     dataset_weights: Sequence[float],
@@ -1282,9 +1305,10 @@ def main() -> None:
     )
     parser.add_argument(
         "--select-metric",
-        choices=("loss", "f1"),
+        choices=("loss", "f1", "macro-f1"),
         default="f1",
-        help="Validation metric used to select the best checkpoint (default: f1).",
+        help="Select by loss, pooled frame F1 (f1), or equal-weight per-dataset "
+        "frame and onset F1 (macro-f1).",
     )
     parser.add_argument(
         "--val-split",
@@ -1490,6 +1514,7 @@ def main() -> None:
             shuffle=False,
             num_workers=args.num_workers,
             pin_memory=pin_mem,
+            persistent_workers=(args.num_workers > 0),
         )
         if val_ds is not None and len(val_ds) > 0
         else None
@@ -1605,7 +1630,9 @@ def main() -> None:
                     l_c.float(), contours_d.float(), pos_weight=pw_contour
                 )
             )
-            loss_scaled = loss / float(args.grad_accum)
+            loss_scaled = loss * accumulation_weight(
+                batch_idx, args.batch_size, len(ds), args.grad_accum
+            )
             if use_scaler and scaler is not None:
                 scaler.scale(loss_scaled).backward()
             else:
@@ -1636,8 +1663,7 @@ def main() -> None:
         if val_loader is not None:
             model.eval()
             val_total = 0.0
-            tp = fp = fn = 0
-            o_tp = o_fp = o_fn = 0
+            validation_counts = []
             with torch.no_grad():
                 for audio, notes, onsets, contours in val_loader:
                     audio = audio.to(device, non_blocking=pin_mem)
@@ -1661,36 +1687,44 @@ def main() -> None:
                     val_total += float(v_loss.item()) * audio.shape[0]
                     pred_n = torch.sigmoid(l_n.float()) >= 0.5
                     true_n = notes_d >= 0.5
-                    tp += int((pred_n & true_n).sum().item())
-                    fp += int((pred_n & ~true_n).sum().item())
-                    fn += int((~pred_n & true_n).sum().item())
                     pred_o = torch.sigmoid(l_o.float()) >= 0.5
                     true_o = onsets_d >= 0.5
-                    o_tp += int((pred_o & true_o).sum().item())
-                    o_fp += int((pred_o & ~true_o).sum().item())
-                    o_fn += int((~pred_o & true_o).sum().item())
+                    validation_counts.append(torch.stack([
+                        torch.stack([
+                            (pred & truth).sum((1, 2)),
+                            (pred & ~truth).sum((1, 2)),
+                            (~pred & truth).sum((1, 2)),
+                        ], dim=-1)
+                        for pred, truth in ((pred_n, true_n), (pred_o, true_o))
+                    ], dim=1))
             val_loss = val_total / max(1, len(val_loader.dataset))
+            counts = torch.cat(validation_counts).cpu()
+            (tp, fp, fn), (o_tp, o_fp, o_fn) = counts.sum(0).tolist()
             denom = 2 * tp + fp + fn
             frame_f1 = (2.0 * tp / float(denom)) if denom > 0 else 0.0
             o_denom = 2 * o_tp + o_fp + o_fn
             onset_f1 = (2.0 * o_tp / float(o_denom)) if o_denom > 0 else 0.0
-            if args.select_metric == "f1":
-                improved = (frame_f1 > best_val_f1) or (
-                    frame_f1 == best_val_f1 and val_loss < best_val_loss
+            selection_f1 = frame_f1
+            if args.select_metric == "macro-f1":
+                root_ids = getattr(val_loader.dataset, "example_root_indices", [0] * len(counts))
+                selection_f1 = macro_transcription_f1(counts, root_ids)
+            if args.select_metric != "loss":
+                improved = (selection_f1 > best_val_f1) or (
+                    selection_f1 == best_val_f1 and val_loss < best_val_loss
                 )
             else:
                 improved = val_loss < best_val_loss
             marker = ""
             if improved:
                 best_val_loss = val_loss
-                best_val_f1 = frame_f1
+                best_val_f1 = selection_f1
                 torch.save(model.state_dict(), ckpt)
                 best_weights = ckpt
                 marker = " *"
             print(
                 f"epoch {epoch:03d} loss={train_loss:.4f} "
                 f"val_loss={val_loss:.4f} val_frame_f1={frame_f1:.3f} "
-                f"val_onset_f1={onset_f1:.3f}{marker}"
+                f"val_onset_f1={onset_f1:.3f} selection_f1={selection_f1:.4f}{marker}"
             )
         else:
             torch.save(model.state_dict(), ckpt)

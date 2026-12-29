@@ -123,7 +123,26 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
                           static_cast<std::size_t>(p)]
               : -1.0f;
       if (val > prev && val >= next) {
-        onset_frames.push_back(t);
+        // An unsupported peak cannot start a note and should never suppress
+        // a nearby attack that the frame head does support.
+        const auto index = static_cast<std::size_t>(t) * num_pitches +
+                           static_cast<std::size_t>(p);
+        if (out.note[index] < config.frame_threshold &&
+            (t + 1 == t_count ||
+             out.note[index + num_pitches] < config.frame_threshold)) {
+          continue;
+        }
+        // A weaker shoulder must not truncate a stronger onset before the
+        // minimum note duration. Keep only the best-supported local peak.
+        if (!onset_frames.empty() &&
+            (t - onset_frames.back()) * frame_dur_sec < config.min_note_sec) {
+          const auto prior = static_cast<std::size_t>(onset_frames.back()) *
+                                 num_pitches +
+                             static_cast<std::size_t>(p);
+          if (val > out.onset[prior]) onset_frames.back() = t;
+        } else {
+          onset_frames.push_back(t);
+        }
       }
     }
 
@@ -326,13 +345,20 @@ std::vector<overtone::core::NoteEvent> DecodeBasicPitchOutputs(
       }
       active.resize(write_pos);
 
+      // Velocity also reflects the sustain. A soft note can still have a
+      // clear attack, so check the onset head before treating it as a bend.
+      const auto onset_frame = static_cast<std::size_t>(
+          std::llround(cur.start_sec * config.frame_rate_hz));
+      const float attack = out.onset[onset_frame * num_pitches +
+          static_cast<std::size_t>(cur.midi_pitch - config.midi_offset)];
+      const bool weak_attack = attack < config.onset_threshold + 0.10f;
       bool merged = false;
       for (auto it = active.rbegin(); it != active.rend(); ++it) {
         overtone::core::NoteEvent& prev = stitched[*it];
         const int semi = cur.midi_pitch - prev.midi_pitch;
         const double gap = cur.start_sec - prev.end_sec;
         if ((std::abs(semi) == 1 || std::abs(semi) == 2) && gap >= -0.03 &&
-            gap <= 0.04 && cur.velocity < 0.72f &&
+            gap <= 0.04 && weak_attack && cur.velocity < 0.72f &&
             cur.velocity <= prev.velocity) {
           const double target_cents = static_cast<double>(semi) * 100.0;
           if (prev.pitch_bends.empty() ||

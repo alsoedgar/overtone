@@ -4,35 +4,47 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#fbf5e9" />
+    <meta name="theme-color" content="#f6f6f7" />
     <script>
       try {
-        if (localStorage.getItem('overtone-night') === 'true') {
+        if (localStorage.getItem('overtone-night') !== 'false') {
           document.documentElement.classList.add('night');
-          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#28232f');
+          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#121214');
         }
-      } catch {}
+      } catch {
+        document.documentElement.classList.add('night');
+        document.querySelector('meta[name="theme-color"]').setAttribute('content', '#121214');
+      }
     </script>
+    <link rel="icon" type="image/svg+xml" href="/src/mark.svg" />
     <title>Overtone Studio</title>
   </head>
   <body class="at-home">
     <a class="skip-link" href="#dropHost">Skip to workspace</a>
     <header class="topbar">
+      <button id="openMenu" type="button" aria-controls="studioNav" aria-expanded="false" aria-label="Navigation">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M3 6h18M3 12h18M3 18h18"/>
+        </svg>
+      </button>
       <h1 class="brand">
         <button type="button" data-view="home" aria-label="Overtone home" title="Home" aria-pressed="true">
-          <svg width="42" height="42" viewBox="0 0 48 48" aria-hidden="true">
-            <g fill="var(--ink, #35272b)" stroke="var(--ink, #35272b)" stroke-linejoin="round" stroke-width="3">
-              <path d="M6 23 7 4 20 11M28 11 41 4 42 23"/>
-              <circle cx="24" cy="26" r="19"/>
-              <circle cx="24" cy="26" r="11" fill="#ffab87"/>
-              <path d="M8 24Q9 18 14 15M40 28Q39 34 34 37" stroke="var(--surface, #fff3dd)" stroke-width="2" stroke-linecap="round"/>
-              <path d="M20 24v1m8-1v1m-6 4q2 3 4 0" fill="none" stroke="#35272b" stroke-width="2.5" stroke-linecap="round"/>
-            </g>
-          </svg>
+          <img src="/src/mark.svg" alt="" width="34" height="34" />
           <span translate="no">Overtone</span>
         </button>
       </h1>
-      <nav aria-label="Studio views">
+      <nav id="studioNav" aria-label="Studio views">
+        <button type="button" id="view-home" data-view="home" aria-pressed="true">
+          <svg class="icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+            <path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z"/>
+          </svg>Home
+        </button>
+        <button type="button" id="view-library" data-view="library" aria-controls="library" aria-pressed="false">
+          <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 4h5v16H3zM8 6h4v14H8zM13 5l4-1 4 15-4 1zM4 8h3"/>
+          </svg><span>Library</span>
+        </button>
+        <span class="nav-group">Studio</span>
         <button type="button" id="view-analysis" data-view="analysis" aria-pressed="false">
           <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
             fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -57,26 +69,22 @@
             <path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2M10 10a2.5 2.5 0 1 0 0 4M18 10a2.5 2.5 0 1 0 0 4" />
           </svg>Captions
         </button>
+        <button type="button" id="view-karaoke" data-view="karaoke" aria-pressed="false">
+          <svg class="icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="16" cy="8" r="6"/><path d="m10 8-8 12 2 2 12-8M12 4l8 8"/></svg>Karaoke
+        </button>
+        <span class="nav-group">Explore</span>
         <button type="button" id="view-pipeline" data-view="pipeline" aria-pressed="false">
           <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
             fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 4h7v6H3zM14 14h7v6h-7zM6 10v5q0 2 2 2h6M10 7h6q2 0 2 2v5" />
           </svg>Pipeline
         </button>
-        <button type="button" id="view-karaoke" data-view="karaoke" aria-pressed="false">
-          <svg class="icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="16" cy="8" r="6"/><path d="m10 8-8 12 2 2 12-8M12 4l8 8"/></svg>Karaoke
-        </button>
         <button type="button" id="view-learn" data-view="learn" aria-pressed="false">
           <svg class="icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 5q5-2 10 1 5-3 10-1v15q-5-2-10 1-5-3-10-1zM12 6v15"/></svg>How it works
         </button>
       </nav>
       <div class="header-actions">
-        <button type="button" data-drawer="library" aria-controls="library" aria-expanded="false" aria-label="Session library" title="Session library">
-          <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 4h5v16H3zM8 6h4v14H8zM13 5l4-1 4 15-4 1zM4 8h3"/>
-          </svg><span>Library</span>
-        </button>
-        <button id="nightMode" type="button" aria-label="Night mode" aria-pressed="false" title="Night mode">
+        <button id="nightMode" type="button" aria-label="Dark theme" aria-pressed="true" title="Change theme">
           <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
             <path class="moon" d="M21 14A9.5 9.5 0 0 1 10 3a9.4 9.4 0 1 0 11 11ZM17 3v5m-2.5-2.5h5"/>
             <path class="sun" d="M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/>
@@ -86,7 +94,31 @@
           <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
             fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 6h4m4 0h10M3 18h10m4 0h4M7 4h4v4H7zM13 16h4v4h-4z" />
+          </svg><span>Settings</span>
+        </button>
+      </div>
+    </header>
+    <dialog id="searchDialog" aria-label="Search tracks and tools">
+      <div class="search-field">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/>
           </svg>
+        <input id="searchInput" type="search" placeholder="Search tracks and tools" aria-label="Search tracks and tools" autocomplete="off" autofocus />
+        <button class="btn-ghost close-button" type="button" aria-label="Close search" data-close>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+          </button>
+      </div>
+      <div id="searchResults"></div>
+    </dialog>
+
+    <main id="dropHost" class="workspace" tabindex="-1">
+      <div class="page-bar">
+        <h2 id="viewTitle">Home</h2>
+        <button id="openSearch" type="button" aria-haspopup="dialog" aria-controls="searchDialog" aria-label="Search tracks and tools">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/>
+          </svg>
+          <span>Search tracks and tools</span><kbd>Ctrl K</kbd>
         </button>
         <button type="button" data-drawer="sources" class="btn-primary" aria-controls="sources" aria-expanded="false">
           <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
@@ -95,11 +127,13 @@
           </svg>Add audio
         </button>
       </div>
-    </header>
-
-    <main id="dropHost" class="workspace" tabindex="-1">
       <audio id="audioEl" preload="metadata" class="hidden"></audio>
       <section id="settings" class="drawer" hidden aria-label="Analysis settings">
+        <div class="drawer-heading"><h2>Analysis settings</h2>
+          <button class="btn-ghost close-button" type="button" aria-label="Close settings" data-close>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+          </button>
+        </div>
         <div class="pipe-controls">
           <label for="selInstrument">Instrument tuning</label>
           <select id="selInstrument" name="instrument" title="Instrument or vocal focus">
@@ -126,7 +160,10 @@
           </select>
           <button id="btnReanalyze" class="btn-primary" type="button">Analyze</button>
         </div>
-        <p id="inferenceDetails" class="meta" role="status"></p>
+        <div class="engine-summary">
+          <span id="engineBadge" class="engine-badge mono" title="Separation engine and device">Idle</span>
+          <p id="inferenceDetails" class="meta" role="status"></p>
+        </div>
         <div class="import-preferences">
           <label><input type="checkbox" id="autoLyrics" checked /> Automatically caption imported songs</label>
           <label><input type="checkbox" id="onlineLyrics" checked /> Look up synced lyrics for music links on LRCLIB</label>
@@ -156,13 +193,19 @@
       </section>
       <section id="sources" class="drawer" aria-label="Add audio">
         <div class="source-body">
+          <div class="drawer-heading away-only">
+            <h2>Add audio</h2>
+            <button class="btn-ghost close-button" type="button" aria-label="Close import" data-close>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+            </button>
+          </div>
           <div class="home-only welcome">
-            <h2 id="greeting">Overtone Studio</h2>
-            <p>Pick a song to explore its sound, find the chords, or follow along with captions.</p>
+            <h2>Start with a track</h2>
+            <p>Isolate instruments, find chords and play along.</p>
           </div>
           <div class="source-tools">
             <div class="file-choice">
-              <input id="fileInput" type="file" class="sr-only" accept=".wav,.mp3,.flac,.ogg,.opus,.m4a,.webm" />
+              <input id="fileInput" type="file" tabindex="-1" class="sr-only" aria-label="Choose audio file" accept=".wav,.mp3,.flac,.ogg,.opus,.m4a,.webm" />
 
               <button id="btnUpload" type="button" class="btn-primary">
                 <svg class="icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -170,34 +213,45 @@
                 </svg>
                 <span>Upload audio</span>
               </button>
+              <button type="button" class="home-only" id="showLink" aria-expanded="false" aria-controls="linkPanel">
+                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2">
+                  <path d="m10 13 4-4m-5 1-3 3a4 4 0 0 0 6 6l3-3m0-2 3-3a4 4 0 1 0-6-6L9 8" transform="translate(-2 -2) scale(1.16)"/>
+                </svg>Paste link
+              </button>
               <button type="button" class="home-only" id="homeLive">
                 <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none">
                   <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3 0h6"/>
                 </svg>Live input
               </button>
-              <span class="muted file-limit">or drop a file up to 64 MB</span>
             </div>
+            <span class="file-limit">Or drop an audio file here · Up to 64 MB</span>
+          </div>
+          <div id="linkPanel" hidden>
             <form id="urlForm" class="url-form" autocomplete="off">
               <label class="sr-only" for="urlInput">Song URL or search query</label>
               <input
-              id="urlInput"
-              name="query"
-              type="text"
-              spellcheck="false"
-              placeholder="Spotify, YouTube/SoundCloud/Bandcamp/Vimeo, audio URL, or song title"
-            />
+                id="urlInput"
+                name="query"
+                type="text"
+                spellcheck="false"
+                placeholder="Link or song title"
+              />
               <label class="check-label check-rights">
                 <input id="chkRights" type="checkbox" name="confirm_rights" />
                 <span>I have permission to import this audio</span>
               </label>
               <button id="btnUrlGo" type="submit">Open</button>
             </form>
+            <p class="rights-note">Paste an audio URL or search by title. Spotify links save to your library and need a matching recording for analysis.</p>
           </div>
-          <p class="rights-note">Spotify links go to your Library. Pair a recording for analysis or karaoke. You can also import a supported audio link or search by title.</p>
         </div>
-        <button class="home-only mascot" id="mascot" type="button" aria-label="Pet the studio cat" title="Pet the studio cat"></button>
       </section>
       <section id="capture" class="drawer" hidden aria-label="Live audio and recording">
+        <div class="drawer-heading"><h2>Live input</h2>
+          <button class="btn-ghost close-button" type="button" aria-label="Close capture" data-close>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+          </button>
+        </div>
         <div class="toolbar-group">
           <label class="sr-only" for="selRecSource">Recording source</label>
           <select id="selRecSource" name="recSource" class="rec-source-select" title="Recording audio source">
@@ -214,15 +268,6 @@
           <button id="btnTabAudio" type="button">Tab Audio</button>
           <button id="btnMonitor" type="button" class="hidden" aria-pressed="false" title="Hear captured audio through speakers">Hear Audio</button>
         </div>
-      </section>
-      <section id="library" class="drawer" hidden aria-label="Session library">
-        <section id="trackLibrary" class="track-library hidden" aria-label="Analyzed songs library">
-          <span class="track-library-label">Library</span>
-          <div id="trackLibraryList" class="track-library-list" role="list"></div>
-        </section>
-        <span id="emptyLibrary">Your analyzed tracks will appear here.</span>
-        <button id="btnClearTrack" type="button" class="btn-ghost btn-danger">Clear track</button>
-        <div id="spotifyLibrary"></div>
       </section>
       <div id="recBar" class="rec-bar hidden" role="region" aria-label="Recorded clip">
         <audio id="recPreviewAudio" preload="metadata" class="hidden"></audio>
@@ -260,15 +305,11 @@
         <button id="noticeDismiss" class="btn-ghost" type="button" aria-label="Dismiss message">Dismiss</button>
       </div>
 
-      <section class="home-only workbench" aria-label="Studio tools">
-        <h2>Studio tools</h2>
-        <div id="studioTools"></div>
-      </section>
       <section class="track-header" aria-label="Current track">
         <div class="track-identity">
           <div class="track-art" id="trackArt" aria-hidden="true"></div>
           <div class="track-heading">
-            <button type="button" class="btn-ghost" data-drawer="library" aria-expanded="false" aria-controls="library" title="Session library">
+            <button type="button" class="btn-ghost" data-view="library" aria-controls="library" title="Open library">
               <span id="trackTitle">Choose a track</span><svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
                 fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="m6 9 6 6 6-6" />
@@ -292,8 +333,7 @@
           <div class="readout-cell readout-chord"><dt>Chord</dt><dd id="chordName">--</dd></div>
           <div class="readout-cell"><dt>Tuning</dt><dd><span id="refA4">440.0</span> <small>Hz</small></dd></div>
         </dl>
-        <span id="engineBadge" class="engine-badge mono" title="Separation engine and device">Idle</span>
-        <button class="home-only" type="button" data-view="analysis">
+        <button id="openTrack" type="button" data-view="analysis">
           <span>Open track</span>
           <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M5 12h14m-5-5 5 5-5 5" />
@@ -305,6 +345,23 @@
             <path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6" />
           </svg>Live input
         </button>
+      </section>
+
+      <section class="home-only workbench" aria-label="Studio tools">
+        <h2>Studio tools</h2>
+        <div id="studioTools"></div>
+      </section>
+      <section id="library" class="panel" data-screen="library" aria-labelledby="view-library" hidden>
+        <div class="panel-head">
+          <h2>Analyzed tracks</h2>
+          <button id="searchLibrary" type="button" class="btn-ghost">Search library</button>
+        </div>
+        <section id="trackLibrary" class="track-library hidden" aria-label="Session tracks">
+          <div id="trackLibraryList" class="track-library-list" role="list"></div>
+        </section>
+        <span id="emptyLibrary">Add audio to start your session. Analyzed tracks will appear here.</span>
+        <button id="btnClearTrack" type="button" class="btn-ghost btn-danger">Clear current track</button>
+        <div id="spotifyLibrary"></div>
       </section>
 
       <section class="analysis-grid" data-screen="analysis" aria-labelledby="view-analysis" hidden>
@@ -578,7 +635,7 @@
         <section id="lyricsPanel" class="panel lyrics-panel" aria-label="Lyrics and live captions">
           <div class="lyrics-head">
             <div class="lyrics-title-wrap">
-              <h2>Captions</h2>
+              <h2>Timed lyrics</h2>
               <span id="capStatus" role="status" class="meta-badge">Ready</span>
               <span id="vocalPhraseCount" class="meta"></span>
             </div>
@@ -664,7 +721,6 @@
           </div>
 
           <div id="lyricsList" class="lyrics-list" role="region" aria-label="Synced lyrics">
-            <p class="lyrics-empty">Transcribe a track, caption the microphone or import timed lyrics.</p>
           </div>
         </section>
       </div>
@@ -777,11 +833,11 @@
             <span id="volReadout" class="vol-readout mono" aria-hidden="true">80%</span>
           </div>
           <button type="button" id="ccToggle" aria-label="Show captions" title="Show captions" aria-pressed="true">CC</button>
-          <button type="button" id="toggleOptions" aria-expanded="false" aria-controls="playOptions" title="Loop, stems and playback source">
+          <button type="button" id="toggleOptions" aria-label="Playback options" aria-expanded="false" aria-controls="playOptions" title="Loop, stems and playback source">
             <svg aria-hidden="true" class="icon" width="18" height="18" viewBox="0 0 24 24"
               fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M17 2l4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3" />
-            </svg>Playback
+            </svg><span>Playback</span>
           </button>
         </div>
       </div>

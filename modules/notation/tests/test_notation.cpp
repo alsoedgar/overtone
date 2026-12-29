@@ -568,6 +568,20 @@ OVT_TEST(EstimateChordFromPitchClassesTemplatesAndSlash) {
   OVT_EXPECT_EQ(nc_noise.symbol, std::string("N/C"));
 }
 
+OVT_TEST(ChordFallbackIncludesPartialFinalBeat) {
+  overtone::core::BeatGrid grid;
+  grid.bpm = 120.0;
+  for (double end : {0.25, 0.75, 1.0}) {
+    std::vector<overtone::core::NoteEvent> notes;
+    for (int midi : {48, 52, 55}) {
+      notes.push_back({0.0, end, midi, 0.85f, 1.0f, "guitar", {}});
+    }
+    const auto chords = overtone::notation::EstimateChords(notes, grid);
+    OVT_EXPECT_TRUE(!chords.empty());
+    OVT_EXPECT_NEAR(chords.back().end_sec, end, 1e-6);
+  }
+}
+
 OVT_TEST(EstimateChordsProgressionSymbolicAndAudio) {
   overtone::core::BeatGrid grid;
   grid.bpm = 120.0;

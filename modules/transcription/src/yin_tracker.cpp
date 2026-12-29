@@ -296,9 +296,11 @@ std::vector<PitchFrame> EstimateYinPitch(
 
     double better_tau = static_cast<double>(tau_best);
     if (tau_best > 0 && tau_best < tau_max) {
-      const double s0 = cmndf[static_cast<std::size_t>(tau_best - 1)];
-      const double s1 = cmndf[static_cast<std::size_t>(tau_best)];
-      const double s2 = cmndf[static_cast<std::size_t>(tau_best + 1)];
+      // CMNDF identifies the valley, but its running normalization skews
+      // the interpolated period, especially when the true lag is short.
+      const double s0 = diff[static_cast<std::size_t>(tau_best - 1)];
+      const double s1 = diff[static_cast<std::size_t>(tau_best)];
+      const double s2 = diff[static_cast<std::size_t>(tau_best + 1)];
       const double denom = s0 - 2.0 * s1 + s2;
       if (denom > 1e-12) {
         const double delta = std::clamp(0.5 * (s0 - s2) / denom, -0.5, 0.5);
@@ -333,9 +335,15 @@ std::vector<overtone::core::NoteEvent> YinTranscriber::Transcribe(
     owned_mono = audio.ToMono();
     mono_ptr = &owned_mono;
   }
-  const std::vector<PitchFrame> frames =
+  std::vector<PitchFrame> frames =
       EstimateYinPitch(*mono_ptr, config_.yin);
   if (frames.empty()) return {};
+
+  // Segmentation belongs at the center of the reference half-window. The
+  // other half supplies future samples for the lag search. Using the full
+  // buffer center delayed soft attacks and releases by up to 32 ms at 16 kHz.
+  const double latency = 0.25 * config_.yin.frame_size / mono_ptr->sample_rate;
+  for (auto& frame : frames) frame.time_sec -= latency;
 
   const std::vector<double> onsets =
       config_.use_onsets ? DetectOnsets(*mono_ptr, config_.onset)

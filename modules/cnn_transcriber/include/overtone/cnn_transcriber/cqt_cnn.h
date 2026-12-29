@@ -22,8 +22,10 @@ struct CqtCnnConfig {
   int bins_per_semitone = 1;
   int context_frames = 5;
   float log_compression = 10.0f;
-  float frame_threshold = 0.5f;
-  float onset_threshold = 0.5f;
+  // Plucked notes can have weak onsets. Require stronger sustained support
+  // when accepting those peaks to avoid decoding isolated transients.
+  float frame_threshold = 0.60f;
+  float onset_threshold = 0.20f;
   double min_note_duration_sec = 0.045;
 };
 

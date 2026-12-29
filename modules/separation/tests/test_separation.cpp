@@ -291,6 +291,15 @@ OVT_TEST(mixed_signal_reconstruction_and_stem_routing) {
   OVT_EXPECT_TRUE(snare_hf_d > high_band_energy(snare_o));
 }
 
+OVT_TEST(hpss_centered_lower_voice_and_wide_bass) {
+  const HpssSeparator sep;
+  const auto voice = sep.Separate(MakeStereoTone(220, 1, 44100, 0.5f, 0.5f));
+  OVT_EXPECT_TRUE(EnergyDbRatio(voice.vocals, voice.bass) > 6.0);
+  const auto center = sep.Separate(MakeStereoTone(65, 1, 44100, 0.5f, 0.5f));
+  const auto side = sep.Separate(MakeStereoTone(65, 1, 44100, 0.5f, -0.5f));
+  OVT_EXPECT_TRUE(EnergyDbRatio(center.bass, side.bass) > 6.0);
+}
+
 OVT_TEST(stereo_center_vs_side_vocal_routing) {
   constexpr int kSampleRate = 44100;
   constexpr double kDuration = 1.5;

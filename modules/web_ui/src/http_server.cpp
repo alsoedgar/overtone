@@ -394,6 +394,7 @@ std::string StaticMimeType(const fs::path& p) {
   if (ext == ".png") return "image/png";
   if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
   if (ext == ".webp") return "image/webp";
+  if (ext == ".webm") return "video/webm";
   if (ext == ".woff2") return "font/woff2";
   if (ext == ".ico") return "image/x-icon";
   return "application/octet-stream";

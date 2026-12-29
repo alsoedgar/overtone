@@ -8,14 +8,13 @@ function clock(seconds: number): string {
   return '0:' + Math.floor(seconds).toString().padStart(2, '0');
 }
 
-export function setupPlayer(host: HTMLElement, reduced: MediaQueryList) {
+export function setupPlayer(host: HTMLElement) {
   host.innerHTML = `
     <div class="learn-film">
       <video playsinline preload="auto" aria-describedby="lessonCaption"></video>
       <canvas width="640" height="384" aria-hidden="true"></canvas>
     </div>
     <figcaption id="lessonCaption" aria-live="polite"></figcaption>
-    <button type="button" class="learn-motion" hidden>Show animation</button>
     <div class="learn-controls">
       <button type="button" class="learn-play"></button>
       <button type="button" class="learn-sound" aria-label="Mute lesson">
@@ -56,9 +55,6 @@ export function setupPlayer(host: HTMLElement, reduced: MediaQueryList) {
   const expand = get<HTMLButtonElement>('.learn-expand');
   const time = get('.learn-time');
   const caption = get('figcaption');
-  const motion = get<HTMLButtonElement>('.learn-motion');
-  let useStills = reduced.matches;
-  motion.hidden = !reduced.matches;
   let lesson: Lesson;
   let cue = -1;
   let elapsed = 0;
@@ -88,18 +84,16 @@ export function setupPlayer(host: HTMLElement, reduced: MediaQueryList) {
     });
   }
 
-  function still(): void {
+  function drawFrame(): void {
     stage.clear();
-    const index = Math.max(0, cue);
-    const at = useStills ? (index / 2 + (lesson.stills?.[index] ?? .4)) * chapterSeconds : elapsed;
-    drawFilm(stage, lesson, at);
+    drawFilm(stage, lesson, elapsed);
   }
 
   function showFrame(): void {
-    const useCanvas = useStills || liveFilm || failed || video.readyState < 2;
+    const useCanvas = liveFilm || failed || video.readyState < 2;
     video.hidden = useCanvas;
     canvas.hidden = !useCanvas;
-    if (useCanvas) still();
+    if (useCanvas) drawFrame();
   }
 
   function updatePlay(): void {
@@ -119,7 +113,6 @@ export function setupPlayer(host: HTMLElement, reduced: MediaQueryList) {
       Array.from(steps.children).forEach((button, i) => {
         button.setAttribute('aria-pressed', String(i === current));
       });
-      if (!canvas.hidden) still();
     }
     seek.value = String(elapsed);
     const label = clock(elapsed) + ' / ' + clock(Number(seek.max));
@@ -127,10 +120,8 @@ export function setupPlayer(host: HTMLElement, reduced: MediaQueryList) {
       time.textContent = label;
       seek.setAttribute('aria-valuetext', label);
     }
-    if (!useStills) {
-      (steps.children[current] as HTMLElement).style.setProperty('--read',
-        (elapsed / chapterSeconds - current) * 100 + '%');
-    }
+    (steps.children[current] as HTMLElement).style.setProperty('--read',
+      (elapsed / chapterSeconds - current) * 100 + '%');
   }
 
   function pause(): void {
@@ -172,15 +163,15 @@ export function setupPlayer(host: HTMLElement, reduced: MediaQueryList) {
 
   function tick(): void {
     render(video.currentTime);
-    if (liveFilm && !useStills) still();
-    if (!video.paused && !useStills) frame = requestAnimationFrame(tick);
+    if (liveFilm) drawFrame();
+    if (!video.paused) frame = requestAnimationFrame(tick);
   }
 
   function unavailable(): void {
     pause();
     failed = true;
     showFrame();
-    caption.textContent = 'Video unavailable. Press Play to retry or use the chapters to explore still frames.';
+    caption.textContent = 'Video unavailable. Press Play to retry.';
     cue = -1;
   }
 
@@ -256,9 +247,6 @@ export function setupPlayer(host: HTMLElement, reduced: MediaQueryList) {
     cancelAnimationFrame(frame);
     tick();
   };
-  video.ontimeupdate = () => {
-    if (video.readyState && !video.paused && useStills) render(video.currentTime);
-  };
   video.onpause = () => {
     cancelAnimationFrame(frame);
     updatePlay();
@@ -271,23 +259,10 @@ export function setupPlayer(host: HTMLElement, reduced: MediaQueryList) {
     if (!video.error || !url) return;
     playFromSource();
   };
-  function setStills(enabled: boolean) {
-    useStills = enabled;
-    motion.textContent = enabled ? 'Show animation' : 'Show still frames';
-    cancelAnimationFrame(frame);
-    showFrame();
-    if (!video.paused) tick();
-  }
-  motion.onclick = () => setStills(!useStills);
-  reduced.addEventListener('change', () => {
-    pause();
-    motion.hidden = !reduced.matches;
-    setStills(reduced.matches);
-  });
   new ResizeObserver(([entry]) => {
     if (entry.contentRect.width > 0) {
       stage.resize(entry.contentRect.width);
-      if (!canvas.hidden) still();
+      if (!canvas.hidden) drawFrame();
     }
   }).observe(get('.learn-film'));
   new IntersectionObserver(([entry]) => {

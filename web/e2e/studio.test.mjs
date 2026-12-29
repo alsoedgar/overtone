@@ -397,26 +397,25 @@ test('How it works plays local films alongside independent challenges and free p
   if (await page.evaluate(() => document.fullscreenEnabled)) {
     await lesson.getByRole('button', { name: 'Full screen' }).click();
     await page.locator('#learn figure:fullscreen').waitFor();
-    assert.ok(await lesson.locator('.learn-film canvas').isVisible());
+    await video.waitFor({ state: 'visible' });
     await lesson.getByRole('button', { name: 'Exit full screen' }).click();
     await page.locator('#learn figure:fullscreen').waitFor({ state: 'detached' });
   }
   await lesson.locator('.learn-lab').getByText('Hear both').click();
   const poster = () => lesson.locator('.learn-film canvas').evaluate(canvas => canvas.toDataURL());
-  const still = await poster();
-  await time.press('ArrowRight');
-  assert.ok(await poster() === still);
-  await lesson.getByRole('button', { name: 'Show animation' }).click();
-  await lesson.locator('.learn-film video').waitFor({ state: 'visible' });
-  await lesson.getByRole('button', { name: 'Show still frames' }).click();
-  await lesson.locator('.learn-film canvas').waitFor({ state: 'visible' });
+  // Reduced motion applies to the lab, not user-initiated video playback.
+  await video.waitFor({ state: 'visible' });
+  const first = await frameAt(37);
+  assert.notEqual(await frameAt(40), first);
+  await lesson.getByRole('button', { name: 'Play lesson' }).click();
+  await page.waitForFunction(() => document.querySelector('#learn video').currentTime > 40.3);
+  await pause.click();
   assert.ok(await lesson.evaluate(el => el.scrollWidth <= el.clientWidth));
   await lesson.getByText('Processing time', { exact: true }).click();
   assert.match(await lesson.locator('ul').innerText(), /2\.75 s/);
   await lesson.locator('.learn-next').click();
   assert.equal(await topics.nth(2).getAttribute('aria-pressed'), 'true');
   // A missing WebM must still play the animated film and its audio.
-  await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.route('**/lessons/training.webm', route => route.abort(), { times: 1 });
   await topics.nth(4).click();
   await page.waitForFunction(() => {

@@ -79,16 +79,6 @@ body:not(.playing):has(#learn:not([hidden])) .transport { position: static; }
   width: 100%;
 }
 .learn-film { cursor: pointer; position: relative; }
-.learn .learn-motion:not([hidden]) {
-  display: block;
-  margin: 0 auto 8px;
-  padding: 6px 14px;
-  color: #b5eaff;
-  background: transparent;
-  border: 1px solid #41526a;
-  border-radius: 20px;
-  font-size: 13px;
-}
 .learn canvas, .learn video {
   display: block;
   width: 100%;

@@ -12,8 +12,6 @@ export interface Lesson {
   examples: [string, number][];
   draw: Scene;
   steps: [Chapter, Chapter, Chapter, Chapter];
-  // Override the default still, 0.4 chapters into each half-chapter caption.
-  stills?: Partial<Record<number, number>>;
   control: string;
   unit: string;
   min: number;
@@ -84,7 +82,6 @@ export const lessons: Lesson[] = [
         'Hear the higher tone rise? Its orange peak moves right. The blue peak stays at 220 Hz.'],
     ],
     previewTime: 3.88, drag: peakDrag,
-    stills: { 6: .49, 7: .44 },
     control: 'Higher tone', unit: ' Hz', min: 330, max: 660, initial: 440,
     hint: v => v === 440 ? 'Listen to each tone, then both. Raise the orange tone to 660 Hz.' :
       'Orange repeats ' + Number((v / 220).toFixed(2)) + ' times per blue cycle. Listen for the change.',
@@ -144,7 +141,6 @@ export const lessons: Lesson[] = [
         'The six lines are strings. Watch the first 1 land on the B string. Press just behind the first metal fret.',
         'A 0 means play an open string. Follow the gold ring to see which string and fret come next.'],
     ],
-    stills: { 6: .28 },
     control: 'Snap to beat', unit: '%', min: 0, max: 100, initial: 35,
     previewTime: 2.9,
     hint: v => v === 100 ? 'The blocks now start on the beats. The gray marks show how the player actually timed them.' :
@@ -206,7 +202,6 @@ export const lessons: Lesson[] = [
         'All four pairs agree. The clip starts three seconds into the recording. One pair alone could be a fluke.'],
     ],
     drag: clipDrag,
-    stills: { 7: .47 },
     control: 'Clip offset', unit: ' s', min: 0, max: 6, initial: 0,
     previewTime: 2.78,
     hint: v => v === 3 ? 'All five peaks line up at +3 seconds. The background dots still disagree.' :

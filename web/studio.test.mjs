@@ -95,7 +95,7 @@ test('each local WebM includes its audio and all eight current lesson captions',
   }
 });
 
-test('lesson presets, free play and caption stills are in range', () => {
+test('lesson presets and free play are in range', () => {
   for (const lesson of lessons) {
     assert.equal(lesson.steps.length, 4);
     const values = lesson.examples.map(([, value]) => value);
@@ -104,9 +104,6 @@ test('lesson presets, free play and caption stills are in range', () => {
       assert.ok(v >= lesson.min && v <= lesson.max, lesson.name);
     }
     assert.ok(lesson.previewTime >= 0 && lesson.previewTime < lesson.steps.length);
-    for (const [cue, offset] of Object.entries(lesson.stills || {})) {
-      assert.ok(Number(cue) < lesson.steps.length * 2 && offset >= 0 && offset < .5);
-    }
   }
 });
 

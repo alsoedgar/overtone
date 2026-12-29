@@ -83,7 +83,7 @@ export function setupLearn(host: HTMLElement, showView: (view: string) => void):
   const get = <T extends HTMLElement = HTMLElement>(selector: string) => host.querySelector<T>(selector)!;
   const index = get('.learn-index');
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
-  const player = setupPlayer(get('figure'), reduced);
+  const player = setupPlayer(get('figure'));
   const challenge = get('.learn-challenge');
   const lab = get('.learn-lab');
   const game = setupPlayground(challenge, reduced);

@@ -3,9 +3,33 @@
 #include <vector>
 
 #include "overtone/core/onnx_ep.h"
+#include "overtone/core/onnx_log.h"
 #include "overtone/test/check.h"
 
 namespace {
+
+OVT_TEST(only_known_onnx_startup_warnings_are_condensed) {
+  overtone::core::onnx_log::StartupWarnings warnings;
+  const std::string fold =
+      "Could not find a CPU kernel and hence can't constant fold ";
+  OVT_EXPECT_TRUE(!warnings.Summarize(fold + "Sin node 'a'").empty());
+  OVT_EXPECT_TRUE(warnings.Summarize(fold + "Cos node 'b'").empty());
+  const std::string other = fold + "Add node 'c'";
+  OVT_EXPECT_TRUE(warnings.Summarize(other) == other);
+  OVT_EXPECT_TRUE(warnings.Summarize(other) == other);
+  const std::string scatter =
+      "ScatterND with reduction=='none' only guarantees to be correct if "
+      "indices are not duplicated.";
+  OVT_EXPECT_TRUE(!warnings.Summarize(scatter).empty());
+  OVT_EXPECT_TRUE(warnings.Summarize(scatter).empty());
+  OVT_EXPECT_TRUE(!warnings.Summarize("ScatterND index out of bounds").empty());
+  OVT_EXPECT_TRUE(!warnings.Summarize(
+      "15 Memcpy nodes are added to the graph main_graph for "
+      "CUDAExecutionProvider.").empty());
+  OVT_EXPECT_TRUE(warnings.Summarize(
+      "Some nodes were not assigned to the preferred execution providers")
+                      .empty());
+}
 
 using overtone::core::onnx_ep_detail::IsCpuDeviceOverride;
 using overtone::core::onnx_ep_detail::ProviderFailures;

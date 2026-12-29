@@ -69,6 +69,12 @@ $env:OVERTONE_ONNX_DEVICE = "cpu"
 After stopping the server, use `Remove-Item Env:OVERTONE_ONNX_DEVICE` in
 that shell to restore automatic selection.
 
+Studio summarizes repeated ONNX startup warnings about device placement,
+Sin/Cos optimization and ScatterND once per process. Errors and provider
+fallbacks remain visible. For the original warnings, set
+`$env:OVERTONE_ONNX_LOG = "full"` before launching Studio. Use
+`Remove-Item Env:OVERTONE_ONNX_LOG` to restore concise output on the next run.
+
 For direct server control on a Windows Visual Studio build, substitute your
 binary path if needed. The first example starts with a file. The second uses
 the multilingual model after you cache it as described in [Local track captions](#local-track-captions).

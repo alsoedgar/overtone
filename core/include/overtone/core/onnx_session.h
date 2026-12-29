@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "overtone/core/onnx_ep.h"
+#include "overtone/core/onnx_log.h"
 
 namespace overtone::core {
 
@@ -28,7 +29,7 @@ class OnnxSession {
  public:
   OnnxSession(const char* name, const std::string& model_path,
               bool is_separator = false, bool disable_mem_pattern = false)
-      : env_(ORT_LOGGING_LEVEL_WARNING, name),
+      : env_(ORT_LOGGING_LEVEL_WARNING, name, onnx_log::Log, nullptr),
         path_(model_path),
         disable_mem_pattern_(disable_mem_pattern),
         selection_(onnx_ep_detail::FailedProviders()) {

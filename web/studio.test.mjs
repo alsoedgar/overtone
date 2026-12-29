@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 
@@ -19,6 +20,10 @@ const [
   pcm,
   { StemMixer, decodePcm16 },
   { describeDevices },
+  { projectTone },
+  { trainingGuess },
+  { lessons },
+  { rate, Signals },
 ] = await Promise.all([
   server.ssrLoadModule('/src/api.ts'),
   server.ssrLoadModule('/src/captions.ts'),
@@ -28,7 +33,82 @@ const [
   server.ssrLoadModule('/src/pcm.ts'),
   server.ssrLoadModule('/src/stemMixer.ts'),
   server.ssrLoadModule('/src/devices.ts'),
+  server.ssrLoadModule('/src/lessonSignals.ts'),
+  server.ssrLoadModule('/src/lessonScenes.ts'),
+  server.ssrLoadModule('/src/lessons.ts'),
+  server.ssrLoadModule('/src/lessonSounds.ts'),
 ]).finally(() => server.close());
+
+test('the frequency lesson recovers both tones and moves only the chosen tone', () => {
+  for (const high of [330, 440, 660]) {
+    const match = projectTone(high, 220);
+    assert.ok(Math.abs(match.strength - 1) < 1e-8);
+    assert.ok(Math.abs(match.x) < 1e-8);
+    assert.ok(Math.abs(match.y + .5) < 1e-8);
+    assert.ok(Math.abs(projectTone(high, high).strength - .65) < 1e-8);
+    assert.ok(projectTone(high, 165).strength < 1e-8);
+  }
+  assert.ok(projectTone(660, 440).strength < 1e-8);
+});
+
+test('the training lesson closes a fraction of the remaining gap on each step', () => {
+  assert.equal(trainingGuess(0, 6), 20);
+  assert.equal(trainingGuess(50, 1), 50);
+  assert.equal(trainingGuess(50, 6), 79.0625);
+  for (const rate of [15, 50, 90]) {
+    for (let n = 1; n <= 6; n++) {
+      assert.ok(trainingGuess(rate, n) > trainingGuess(rate, n - 1));
+      assert.ok(trainingGuess(rate, n) < 80);
+    }
+  }
+});
+
+test('the playground produces bounded, repeatable sound and keeps silence outside a cue', () => {
+  for (const type of ['tone', 'pluck', 'vowel', 'hit', 'hiss']) {
+    const synthesize = () => {
+      const s = new Signals(1);
+      if (type === 'hit') s.hit(.1);
+      else if (type === 'hiss') s.hiss(.1, .6, .25);
+      else s[type](.1, .6, 220);
+      return s.pcm;
+    };
+    const pcm = synthesize();
+    assert.equal(pcm.length, rate);
+    assert.deepEqual(pcm, synthesize());
+    assert.ok(pcm.every(v => Math.abs(v) < 1));
+    assert.ok(pcm.some(v => v > .02));
+    assert.ok(pcm.slice(0, rate * .1).every(v => v === 0));
+    assert.ok(pcm.slice(rate * .7).every(v => v === 0));
+  }
+});
+
+test('each local WebM includes its audio and all eight current lesson captions', () => {
+  for (const lesson of lessons) {
+    const media = readFileSync(new URL('./public/lessons/' + lesson.id + '.webm', import.meta.url));
+    assert.ok(media.length < 32 * 1024 ** 2, 'file must fit the Studio static asset limit');
+    for (const codec of ['V_VP9', 'A_OPUS', 'WEBVTT']) {
+      assert.ok(media.includes(codec), lesson.id + ' missing ' + codec);
+    }
+    for (const [, first, second] of lesson.steps) {
+      assert.ok(media.includes(first) && media.includes(second), 'stale captions for ' + lesson.id);
+    }
+  }
+});
+
+test('lesson presets, free play and caption stills are in range', () => {
+  for (const lesson of lessons) {
+    assert.equal(lesson.steps.length, 4);
+    const values = lesson.examples.map(([, value]) => value);
+    assert.equal(new Set(values).size, 3);
+    for (const v of [lesson.initial, ...values]) {
+      assert.ok(v >= lesson.min && v <= lesson.max, lesson.name);
+    }
+    assert.ok(lesson.previewTime >= 0 && lesson.previewTime < lesson.steps.length);
+    for (const [cue, offset] of Object.entries(lesson.stills || {})) {
+      assert.ok(Number(cue) < lesson.steps.length * 2 && offset >= 0 && offset < .5);
+    }
+  }
+});
 
 test('available GPU hardware never labels native or idle sessions as accelerated', () => {
   const ready = {

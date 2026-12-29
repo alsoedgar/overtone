@@ -618,9 +618,9 @@ HpssDiagnostics RunSeparate(const AudioBuffer& mix, const HpssConfig& cfg,
           if (stem_idx == 0) {
             scale = mh * wv;
           } else if (stem_idx == 1) {
-            scale = mh * wb;
+            scale = mh * wb * (is_stereo ? 0.35f + 0.65f * cw : 1.0f);
           } else {
-            scale = 1.0f - mh;
+            scale = (1.0f - mh) * (is_stereo ? 0.70f + 0.30f * cw : 1.0f);
           }
           tmp.data[idx] = src.data[idx] * scale;
         }

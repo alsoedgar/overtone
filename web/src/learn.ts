@@ -1,214 +1,276 @@
 import './learn.css';
+import { lessons, type Lesson } from './lessons';
+import { ease, mix, Stage } from './lessonMotion';
+import { setupPlayer } from './lessonPlayer';
+import { setupPlayground } from './playground';
 
-interface Lesson {
-  label: string;
-  title: string;
-  explanation: string;
-  example: string;
-  steps: string[];
-  results: string[];
-  draw: (step: number) => string;
-  tool: string;
-  view: string;
-}
-
-// The drawings use fixed lesson data only. Never insert track metadata as markup.
-function label(x: number, y: number, value: string): string {
-  return `<text x="${x}" y="${y}" text-anchor="middle">${value}</text>`;
-}
-
-function bar(x: number, y: number, w: number, h: number, color = 'mint'): string {
-  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="4" class="${color}"/>`;
-}
-
-function spectrum(step: number): string {
-  const low = step === 1 ? 0 : 1;
-  const high = step === 0 ? 0 : 0.65;
-  const points = Array.from({ length: 361 }, (_, x) => {
-    const phase = 8 * Math.PI * x / 360;
-    return (x + 30) + ',' + (72 - 21 * (low * Math.sin(phase) + high * Math.sin(2 * phase)));
-  });
-  return label(210, 24, 'Air pressure over time') +
-    `<path d="M30 72H390M30 211H390" class="guide"/>
-     <polyline points="${points.join(' ')}" class="wave"/> ` +
-    label(210, 137, 'Strength by frequency') +
-    bar(117, 211 - 55 * low, 26, 55 * low) +
-    bar(277, 211 - 55 * high, 26, 55 * high, 'melon') +
-    label(130, 236, '220 Hz') + label(290, 236, '440 Hz');
-}
-
-function layers(step: number): string {
-  const notes = bar(38, 90, 92, 9) + bar(136, 122, 85, 9) +
-    bar(226, 70, 72, 9) + bar(304, 90, 75, 9);
-  const hits = [64, 153, 242, 331].map(x => bar(x, 48, 10, 131, 'melon')).join('');
-  return label(210, 27, 'High frequencies') + (step !== 2 ? notes : '') +
-    (step !== 1 ? hits : '') + label(210, 202, 'Low frequencies') +
-    label(210, 235, 'Time →');
-}
-
-function prediction(step: number): string {
-  const target = 80;
-  const guess = target - 60 * 0.5 ** step;
-  return label(210, 30, 'How much of this sound is voice?') +
-    label(210, 75, 'Known answer · 80%') + bar(40, 88, 340, 23, 'track') +
-    bar(40, 88, 3.4 * target, 23) + label(210, 149, 'Model guess · ' + guess + '%') +
-    bar(40, 162, 340, 23, 'track') + bar(40, 162, 3.4 * guess, 23, 'melon') +
-    label(210, 227, 'Gap · ' + (target - guess) + ' percentage points');
-}
-
-function melody(step: number): string {
-  const notes = ['C4', 'D4', 'E4', 'G4'];
-  const rows = notes.map((note, i) => {
-    const y = 181 - i * 40;
-    return label(33, y + 5, note) + `<path d="M60 ${y}H390" class="guide"/>`;
-  });
-  const blocks = [0, 2, 3, 1].map((pitch, i) => {
-    const last = step === 2 && i === 3;
-    const x = 61 + i * 82;
-    return bar(x, 171 - pitch * 40, last ? 80 : 58, 20, last ? 'melon' : 'mint');
-  });
-  return label(210, 26, step ? 'Notes and lengths' : 'Pitch estimates') + rows.join('') +
-    (step ? blocks.join('') : '<path class="wave" d="M61 179l15 3 12-3 32 3M143 102l30-3 28 3M225 62l32-3 26 3M307 143l32-5 26 4"/>') +
-    label(210, 231, 'Time →');
-}
-
-function fingerprint(step: number): string {
-  const offset = step === 2 ? 0 : -94;
-  const pattern = (y: number, dx: number) => {
-    const points = [[174, 39], [221, 4], [268, 53], [329, 24]];
-    return `<g transform="translate(${dx} ${y})">` +
-      (step ? '<path class="wave" d="M174 39L221 4 268 53 329 24"/>' : '') +
-      points.map(([x, py]) => `<circle cx="${x}" cy="${py}" r="7" class="melon"/>`).join('') + '</g>';
-  };
-  return label(210, 25, 'Short clip in a busy café') + pattern(42, offset) +
-    '<path class="guide" d="M28 124H392"/>' +
-    label(210, 150, 'Recording in your library') + pattern(169, 0) +
-    [[55, 63], [275, 96], [330, 62], [70, 207], [108, 181], [362, 213]].map(
-      ([x, y]) => bar(x, y, 7, 7, 'dust')).join('') +
-    (step === 2 ? '<path class="guide" d="M174 81V208M221 46V173M268 95V222M329 66V193"/>' : '');
-}
-
-const lessons: Lesson[] = [
-  {
-    label: 'FFT', title: 'What’s inside a sound?',
-    explanation: 'A microphone records one changing wave. A fast Fourier transform (FFT) takes a short slice and measures the strength of different frequencies. Hertz (Hz) means cycles per second.',
-    example: 'Tune a guitar. The open A string vibrates about 110 times a second. Look for a peak near 110 Hz and smaller or larger peaks at multiples of that frequency.',
-    steps: ['Low A', 'High A', 'Both'],
-    results: ['The low tone cycles four times in this slice.', 'The higher tone cycles twice as fast.', 'One wavy line contains both tones. The two bars reveal them separately.'],
-    draw: spectrum, tool: 'Open Analyzer', view: 'analysis',
-  },
-  {
-    label: 'Stems', title: 'How do you hear just the drums?',
-    explanation: 'Stack many frequency snapshots side by side to make a sound map. A held note draws a long stripe. A drum hit briefly lights up many frequencies at once. Overtone’s HPSS separator uses those shapes to estimate separate layers called stems.',
-    example: 'Practice a rhythm by listening to the drums alone. A drum and a guitar can overlap, so you may hear a little guitar leak through.',
-    steps: ['Full mix', 'Held notes', 'Drum hits'],
-    results: ['Follow the sound map from left to right.', 'The long stripes show notes that last.', 'Each vertical stripe marks a sudden hit.'],
-    draw: layers, tool: 'Open Karaoke', view: 'karaoke',
-  },
-  {
-    label: 'Training', title: 'How does a model learn?',
-    explanation: 'Start with separate recordings and mix them together. The model guesses how much voice to keep in each part of the sound map. Compare with the original voice, then adjust the model’s internal numbers to reduce mistakes.',
-    example: 'To check whether it learned to recognize voices, try a singer it never heard in training. Overtone can use saved models on your song. Training happens separately.',
-    steps: ['First guess', 'One update', 'Two updates'],
-    results: ['A toy example with one known answer.', 'We moved the guess halfway toward the answer.', 'The gap shrank again. Real training uses many examples and can improve unevenly.'],
-    draw: prediction, tool: 'See the pipeline', view: 'pipeline',
-  },
-  {
-    label: 'Notes', title: 'How does a tune become a score?',
-    explanation: 'Overtone estimates pitch and listens for the start of each note. It groups those clues into notes with a start time and a length. Higher blocks mean higher pitches. Wider blocks last longer.',
-    example: 'Work out a riff by slowing it down and comparing the score with the recording. Edit the length if a note rings longer than the computer guessed.',
-    steps: ['Find pitches', 'Make notes', 'Extend D'],
-    results: ['The pitch rises twice, then drops.', 'Four blocks spell out C, E, G, D.', 'The final D lasts longer. Its pitch stays the same.'],
-    draw: melody, tool: 'Open Score & tab', view: 'score',
-  },
-  {
-    label: 'Recognition', title: 'How can a phone name a song?',
-    explanation: 'Imagine a song playing in a noisy café. The original Shazam method picks standout points in the sound map. It pairs them and remembers their frequencies and time gaps. Together these clues form an audio fingerprint.',
-    example: 'Overtone’s recognition tool compares a clip with recordings indexed locally. Many matching pairs at the same time offset point to a song. A recording missing from that library cannot be identified this way.',
-    steps: ['Find peaks', 'Compare gaps', 'Line up'],
-    results: ['Higher dots mean higher frequencies. Gray dots show unrelated sounds.', 'The same pattern appears later in the recording.', 'Shift the clip once and all four marked peaks line up.'],
-    draw: fingerprint, tool: 'Inspect frequencies', view: 'analysis',
-  },
+const chapterIcons = [
+  'M2 12h3l3-7 4 14 4-14 3 7h3',
+  'M3 18v-5m4 5V4m5 14v-8m5 8V6m4 12v-4',
+  'M3 5h5m5 0h8M3 12h12m5 0h1M3 19h2m5 0h11M8 2v6m7 1v6M5 16v6',
+  'M9 17V5l11-2v12M9 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0m11-2a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+  'M2 5q12 30 20 0M8 11a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+  'M4 16l5-9 6 8 5-10M6 16a2 2 0 1 1-4 0 2 2 0 1 1 4 0m5-9a2 2 0 1 1-4 0 2 2 0 1 1 4 0m6 8a2 2 0 1 1-4 0 2 2 0 1 1 4 0m5-10a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
 ];
 
+function makeButton(name: string, onClick: () => void): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = name;
+  button.onclick = onClick;
+  return button;
+}
+
 export function setupLearn(host: HTMLElement, showView: (view: string) => void): void {
-  let audio: AudioContext | undefined;
-  let tone: GainNode | undefined;
-  function hear(step: number): void {
-    audio ??= new AudioContext();
-    const ctx = audio;
-    void ctx.resume();
-    tone?.disconnect();
-    tone = ctx.createGain();
-    tone.connect(ctx.destination);
-    const now = ctx.currentTime;
-    tone.gain.setValueAtTime(0, now);
-    tone.gain.linearRampToValueAtTime(.09, now + .025);
-    tone.gain.exponentialRampToValueAtTime(.0001, now + 1.2);
-    for (const hz of step === 2 ? [220, 440] : [step === 0 ? 220 : 440]) {
-      const oscillator = ctx.createOscillator();
-      oscillator.frequency.value = hz;
-      const level = ctx.createGain();
-      level.gain.value = hz === 220 ? 1 : .65;
-      oscillator.connect(level).connect(tone);
-      oscillator.start(now);
-      oscillator.stop(now + 1.25);
-    }
-  }
   host.classList.add('learn');
-  host.innerHTML = `<h2>How Overtone works</h2>
-    <div class="learn-index" role="group" aria-label="Topics"></div>
+  host.innerHTML = `
+    <p class="learn-intro">Explore how Overtone works in six short films. Try each experiment without changing your track.</p>
+    <div class="learn-index" role="group" aria-label="Lessons"></div>
     <article>
       <div class="learn-story">
-        <h3></h3><p></p><aside><strong>Try it in real life</strong><p></p></aside>
-        <button type="button" class="btn-primary"></button>
+        <small></small>
+        <h3></h3>
+        <p class="learn-purpose"></p>
       </div>
-      <figure>
-        <svg aria-hidden="true" viewBox="0 0 420 252"></svg>
-        <div class="learn-actions" role="group" aria-label="Illustration steps"></div>
-        <button class="hear-tone" type="button" hidden>Hear this example</button>
-        <figcaption aria-live="polite"></figcaption>
-      </figure>
-    </article>`;
-  const index = host.querySelector<HTMLElement>('.learn-index')!;
-  const actions = host.querySelector<HTMLElement>('.learn-actions')!;
-  const chart = host.querySelector('svg')!;
-  const listen = host.querySelector<HTMLButtonElement>('.hear-tone')!;
-  const open = host.querySelector<HTMLButtonElement>('.btn-primary')!;
-  function select(lesson: Lesson, topic: HTMLButtonElement): void {
-    for (const button of index.querySelectorAll('button')) {
-      button.setAttribute('aria-pressed', String(button === topic));
-    }
-    host.querySelector('h3')!.textContent = lesson.title;
-    host.querySelector('.learn-story > p')!.textContent = lesson.explanation;
-    host.querySelector('aside p')!.textContent = lesson.example;
-    open.textContent = lesson.tool + ' →';
-    open.onclick = () => showView(lesson.view);
-    actions.replaceChildren();
-    lesson.steps.forEach((name, i) => {
-      const action = document.createElement('button');
-      action.type = 'button';
-      action.textContent = name;
-      action.onclick = () => {
-        tone?.disconnect();
-        listen.hidden = lesson.draw !== spectrum || typeof AudioContext === 'undefined';
-        listen.onclick = () => hear(i);
-        for (const button of actions.querySelectorAll('button')) {
-          button.setAttribute('aria-pressed', String(button === action));
-        }
-        chart.innerHTML = `<g class="learn-drawing">${lesson.draw(i)}</g>`;
-        host.querySelector('figcaption')!.textContent = lesson.results[i];
-      };
-      actions.append(action);
-    });
-    actions.querySelector('button')!.click();
+      <div class="learn-player">
+        <figure></figure>
+        <aside class="learn-side" aria-label="Interactive examples">
+          <div class="learn-modes" role="group" aria-label="Activity mode">
+            <button type="button">Challenge</button>
+            <button type="button">Free play</button>
+          </div>
+          <div class="learn-challenge"></div>
+          <div class="learn-lab" hidden>
+            <h4></h4>
+            <canvas width="640" height="384" aria-hidden="true"></canvas>
+            <div class="learn-setting">
+              <label for="learnValue"></label>
+              <output for="learnValue"></output>
+            </div>
+            <input type="range" id="learnValue" aria-describedby="learnHint">
+            <div class="learn-examples" role="group" aria-label="Example settings"></div>
+            <p id="learnHint"></p>
+            <div class="lab-actions" role="group" aria-label="Preview tones" hidden></div>
+          </div>
+        </aside>
+      </div>
+      <div class="learn-check" role="group" aria-labelledby="learnQuestion">
+        <strong id="learnQuestion"></strong>
+        <div></div>
+        <p aria-live="polite"></p>
+      </div>
+      <div class="learn-details">
+        <div><h4>How I built it</h4><p></p></div>
+        <div><h4>Why it helps</h4><p></p></div>
+        <div><h4>What to watch for</h4><p></p></div>
+      </div>
+      <div class="learn-footer">
+        <button type="button" class="learn-open"></button>
+        <button type="button" class="learn-next btn-primary"></button>
+      </div>
+    </article>
+    <section class="learn-bench" aria-labelledby="learnBenchTitle">
+      <h3 id="learnBenchTitle">Speed or cleaner backing tracks?</h3>
+      <p>I compared three ways of removing vocals. Each processed the same 16 clips
+        from the MUSDB18-HQ collection. See how closely each result matched
+        the original backing track and how long it took.</p>
+      <div role="group" aria-label="Benchmark metric"></div>
+      <ul></ul>
+      <p aria-live="polite"></p>
+      <small>Overtone v6 results · 15 seconds per clip · RTX 5080 test system</small>
+    </section>`;
+
+  const get = <T extends HTMLElement = HTMLElement>(selector: string) => host.querySelector<T>(selector)!;
+  const index = get('.learn-index');
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const player = setupPlayer(get('figure'), reduced);
+  const challenge = get('.learn-challenge');
+  const lab = get('.learn-lab');
+  const game = setupPlayground(challenge, reduced);
+  const explorer = setupExplorer(lab, reduced, game.hearTones);
+  const modes = get('.learn-modes');
+  const open = get<HTMLButtonElement>('.learn-open');
+  const next = get<HTMLButtonElement>('.learn-next');
+
+  function mode(free: boolean): void {
+    challenge.hidden = free;
+    lab.hidden = !free;
+    game.stop();
+    modes.children[0].setAttribute('aria-pressed', String(!free));
+    modes.children[1].setAttribute('aria-pressed', String(free));
   }
-  lessons.forEach((lesson, i) => {
-    const topic = document.createElement('button');
-    topic.type = 'button';
-    topic.textContent = (i + 1) + '. ' + lesson.label;
-    topic.onclick = () => select(lesson, topic);
-    index.append(topic);
+  modes.children[0].addEventListener('click', () => mode(false));
+  modes.children[1].addEventListener('click', () => mode(true));
+  function visibility(): void {
+    const visible = !host.hidden && !document.hidden;
+    player.visible(visible);
+    if (!visible) game.stop();
+  }
+  document.addEventListener('visibilitychange', visibility);
+  new MutationObserver(visibility).observe(host, { attributeFilter: ['hidden'] });
+
+  function select(i: number): void {
+    const lesson = lessons[i];
+    player.select(lesson);
+    game.select(lesson.id);
+    explorer(lesson);
+    mode(false);
+    Array.from(index.children).forEach((button, j) => {
+      button.setAttribute('aria-pressed', String(i === j));
+    });
+    get('.learn-story small').textContent = 'Lesson ' + (i + 1) + ' of ' + lessons.length;
+    get('.learn-story h3').textContent = lesson.title;
+    get('.learn-purpose').textContent = lesson.purpose;
+    const details = [lesson.build, lesson.strength, lesson.limit];
+    host.querySelectorAll('.learn-details p').forEach((p, j) => p.textContent = details[j]);
+    open.textContent = lesson.tool + ' ↗';
+    open.onclick = () => showView(lesson.view);
+    const nextIndex = (i + 1) % lessons.length;
+    next.textContent = lessons[nextIndex].name + ' →';
+    next.onclick = () => {
+      select(nextIndex);
+      (index.children[nextIndex] as HTMLButtonElement).focus({ preventScroll: true });
+      host.scrollIntoView({ block: 'start' });
+    };
+    get('#learnQuestion').textContent = lesson.question;
+    const feedback = get('.learn-check p');
+    const answers = get('.learn-check div');
+    feedback.textContent = '';
+    answers.replaceChildren(...lesson.choices.map((choice, j) => {
+      const answer = makeButton(choice, () => {
+        for (const item of answers.children) item.setAttribute('aria-pressed', String(item === answer));
+        feedback.textContent = (lesson.answer === j ? 'Correct. ' : 'Try again. ') + lesson.why;
+      });
+      answer.setAttribute('aria-pressed', 'false');
+      return answer;
+    }));
+  }
+
+  lessons.forEach((item, i) => {
+    const button = makeButton(item.name, () => select(i));
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(icon.namespaceURI, 'path');
+    path.setAttribute('d', chapterIcons[i]);
+    icon.append(path);
+    button.prepend(icon);
+    index.append(button);
   });
-  index.querySelector('button')!.click();
+  select(0);
+  visibility();
+  setupComparison(get('.learn-bench'));
+}
+
+// v6, MUSDB18-HQ, from ml/benchmarks/README.md. RTF is elapsed / audio duration.
+function setupComparison(host: HTMLElement): void {
+  const models = ['HPSS', 'U-Net v6', 'HTDemucs 6-stem'];
+  const metrics = [
+    {
+      name: 'Vocal removal', values: [9.83, 9.37, 25.24], unit: ' dB',
+      caption: 'Higher is better. HTDemucs came closest to the backing track without vocals. The score compares the desired sound to the error left over, in decibels (dB).',
+    },
+    {
+      name: 'Processing time', values: [.017, .031, .183].map(ratio => ratio * 15), unit: ' s',
+      caption: 'Lower is faster. HPSS took the least time. These estimates use the reported processing rates for a 15-second clip. Your hardware and settings affect timing.',
+    },
+  ];
+  const buttons = host.querySelector('div')!;
+  const list = host.querySelector('ul')!;
+  metrics.forEach((metric, i) => {
+    const button = makeButton(metric.name, () => {
+      Array.from(buttons.children).forEach((item, j) => item.setAttribute('aria-pressed', String(i === j)));
+      list.replaceChildren(...models.map((model, j) => {
+        const item = document.createElement('li');
+        const bar = document.createElement('meter');
+        bar.setAttribute('aria-label', model + ' ' + metric.name);
+        bar.setAttribute('aria-valuetext', metric.values[j].toFixed(2) + metric.unit);
+        bar.max = Math.max(...metric.values);
+        bar.value = metric.values[j];
+        item.append(model, bar, metric.values[j].toFixed(2) + metric.unit);
+        return item;
+      }));
+      host.querySelector('p[aria-live]')!.textContent = metric.caption;
+    });
+    buttons.append(button);
+  });
+  buttons.querySelector('button')!.click();
+}
+
+// Free play keeps the original adjustable diagrams available beside the
+// film. Each diagram stays on the part affected by its slider.
+function setupExplorer(host: HTMLElement, reduced: MediaQueryList, hear: (tones: number[]) => void) {
+  const canvas = host.querySelector('canvas')!;
+  const stage = new Stage(canvas.getContext('2d')!);
+  const slider = host.querySelector('input')!;
+  const presets = host.querySelector<HTMLElement>('.learn-examples')!;
+  const output = host.querySelector('output')!;
+  const listen = host.querySelector<HTMLElement>('.lab-actions')!;
+  listen.append(makeButton('Hear low', () => hear([220])),
+    makeButton('Hear high', () => hear([slider.valueAsNumber])),
+    makeButton('Hear both', () => hear([220, slider.valueAsNumber])));
+  let lesson: Lesson;
+  let tween = 0;
+  let start = 0;
+  let origin = 0;
+
+  function draw(value: number): void {
+    stage.clear();
+    lesson.draw(stage, lesson.previewTime, value);
+  }
+
+  function update(from = slider.valueAsNumber): void {
+    cancelAnimationFrame(tween);
+    const value = slider.valueAsNumber;
+    const description = value + lesson.unit;
+    output.value = description;
+    slider.setAttribute('aria-valuetext', description);
+    host.querySelector('#learnHint')!.textContent = lesson.hint(value);
+    Array.from(presets.children).forEach((button, i) => {
+      button.setAttribute('aria-pressed', String(value === lesson.examples[i][1]));
+    });
+    const begin = performance.now();
+    const tick = (now: number) => {
+      const t = from === value || reduced.matches ? 1 : ease(now - begin, 0, 450);
+      draw(mix(from, value, t));
+      if (t < 1) tween = requestAnimationFrame(tick);
+    };
+    tick(begin);
+  }
+  slider.oninput = () => update();
+  canvas.onpointerdown = event => {
+    if (!lesson.drag || !event.isPrimary || event.button !== 0) return;
+    start = slider.valueAsNumber;
+    origin = event.clientX;
+    canvas.setPointerCapture(event.pointerId);
+  };
+  canvas.onpointermove = event => {
+    if (!lesson.drag || !canvas.hasPointerCapture(event.pointerId)) return;
+    const scale = lesson.drag.pixelsPerUnit * canvas.getBoundingClientRect().width / 640;
+    slider.valueAsNumber = Math.round(start + (event.clientX - origin) / scale);
+    update();
+  };
+  new ResizeObserver(([entry]) => {
+    if (entry.contentRect.width > 0) {
+      stage.resize(entry.contentRect.width);
+      draw(slider.valueAsNumber);
+    }
+  }).observe(canvas);
+
+  return (item: Lesson) => {
+    lesson = item;
+    host.querySelector('h4')!.textContent = item.steps[Math.floor(item.previewTime)][0];
+    listen.hidden = item.id !== 'frequencies' || typeof AudioContext === 'undefined';
+    canvas.classList.toggle('can-drag', !!item.drag);
+    host.querySelector('label')!.textContent = item.control;
+    slider.min = String(item.min);
+    slider.max = String(item.max);
+    slider.value = String(item.initial);
+    presets.replaceChildren(...item.examples.map(([name, value]) => makeButton(name, () => {
+      const from = slider.valueAsNumber;
+      slider.value = String(value);
+      update(from);
+    })));
+    update();
+  };
 }

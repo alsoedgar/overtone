@@ -680,11 +680,41 @@ StemSet UNetSeparator::Separate(const AudioBuffer& mix) const {
     }
   }
 
-  const std::vector<float> full_masks = ExpandAndNormalizeBandMasks(
+  std::vector<float> full_masks = ExpandAndNormalizeBandMasks(
       mask_accum, num_frames, mapping_, config_.eps);
   const std::size_t stft_plane =
       static_cast<std::size_t>(num_frames) * static_cast<std::size_t>(num_bins);
   const int expected_padded_frames = static_cast<int>(padded_frames);
+
+  if (num_ch == 2) {
+    // The network sees channel magnitudes only. Estimate positive L/R
+    // correlation over three frames to keep wide instruments in the backing
+    // track. Leave a floor for panned sources and roll off upper bass spill.
+    const auto bins = static_cast<std::size_t>(num_bins);
+    const float hz_per_bin = 0.5f * config_.sample_rate / (num_bins - 1);
+    auto stereo_power = [&](std::size_t i) {
+      const auto& left = specs[0].data[i];
+      const auto& right = specs[1].data[i];
+      return std::pair{std::norm(left) + std::norm(right),
+                       2.0f * (left * std::conj(right)).real()};
+    };
+    for (std::size_t i = 0; i < stft_plane; ++i) {
+      const auto [p0, c0] = stereo_power(i < bins ? i : i - bins);
+      const auto [p1, c1] = stereo_power(i);
+      const auto [p2, c2] = stereo_power(i + bins >= stft_plane ? i : i + bins);
+      const float power = p0 + 2.0f * p1 + p2;
+      const float projected = c0 + 2.0f * c1 + c2;
+      const float center = std::clamp(projected / std::max(1e-24f, power),
+                                      0.0f, 1.0f);
+      const float confidence = center * center;
+      full_masks[kStemVocals * stft_plane + i] *= 0.20f + 0.80f * confidence;
+      const float hz = static_cast<float>(i % bins) * hz_per_bin;
+      const float rolloff = std::clamp((hz - 125.0f) / 250.0f, 0.0f, 1.0f);
+      full_masks[kStemBass * stft_plane + i] *=
+          (0.35f + 0.65f * confidence) * (1.0f - 0.65f * rolloff);
+      full_masks[kStemDrums * stft_plane + i] *= 0.70f + 0.30f * confidence;
+    }
+  }
 
   auto reconstruct_stem = [&](int stem_idx) -> AudioBuffer {
     const std::size_t s_off = static_cast<std::size_t>(stem_idx) * stft_plane;

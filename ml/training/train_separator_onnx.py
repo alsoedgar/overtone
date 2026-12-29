@@ -33,9 +33,13 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 if __package__:
-    from .training_audio import crop_start, output_frames, read_crop, remix_batch, resolve_splits
+    from .training_audio import (
+        accumulation_weight, crop_start, output_frames, read_crop, remix_batch, resolve_splits,
+    )
 else:
-    from training_audio import crop_start, output_frames, read_crop, remix_batch, resolve_splits
+    from training_audio import (
+        accumulation_weight, crop_start, output_frames, read_crop, remix_batch, resolve_splits,
+    )
 
 try:
     import soundfile as sf
@@ -124,6 +128,10 @@ def multi_res_stft_loss(
     b, s, c, t = pred_f.shape
     pred_flat = pred_f.reshape(b * s * c, t)
     tgt_flat = target_f.reshape(b * s * c, t)
+    # The numerical floor inside sqrt gives even digital silence a positive
+    # spectral norm. Measure activity before adding it, at the same -80 dBFS
+    # boundary as silent_stem_leakage_loss. Keep both L1 terms on quiet stems.
+    active = tgt_flat.square().mean(dim=1) > 1e-8
     losses: List[torch.Tensor] = []
     for n_fft in fft_sizes:
         if n_fft <= 0 or n_fft > t:
@@ -166,7 +174,6 @@ def multi_res_stft_loss(
             # Branchless per-item spectral convergence ignoring silent targets.
             diff_norm = torch.linalg.vector_norm((t_mag - p_mag).flatten(1), dim=1)
             tgt_norm = torch.linalg.vector_norm(t_mag.flatten(1), dim=1)
-            active = tgt_norm > 1e-3
             sc_per_item = torch.where(
                 active,
                 diff_norm / tgt_norm.clamp_min(1e-3),
@@ -1007,6 +1014,7 @@ def main() -> None:
             shuffle=False,
             num_workers=args.num_workers,
             pin_memory=pin_mem,
+            persistent_workers=(args.num_workers > 0),
         )
         if val_ds is not None and len(val_ds) > 0
         else None
@@ -1121,7 +1129,9 @@ def main() -> None:
             else:
                 sil_loss = pred_f.new_zeros(())
 
-            loss_scaled = loss / float(args.grad_accum)
+            loss_scaled = loss * accumulation_weight(
+                batch_idx, args.batch_size, len(train_ds), args.grad_accum
+            )
             if use_scaler and scaler is not None:
                 scaler.scale(loss_scaled).backward()
             else:

@@ -5,9 +5,10 @@ import os
 from contextlib import redirect_stderr
 from types import SimpleNamespace
 import unittest
+import wave
 from unittest.mock import Mock, patch
 
-from ml.caption_audio import caption_lines, cuda_ready, run_caption_model, transcribe_audio
+from ml.caption_audio import caption_lines, cuda_ready, run_caption_model, silent_pcm, transcribe_audio
 
 
 def word(text, start, end):
@@ -165,8 +166,24 @@ class CaptionTimingTest(unittest.TestCase):
         self.assertEqual(cues[0]["end_sec"], 0.5)
 
     def test_skips_missing_or_degenerate_timestamps(self):
+        self.assertEqual(lines(word("bad", None, 2), word("bad", 1, float("nan")),
+                               word("bad", -1, 1)), [])
         self.assertEqual(lines(word(" ", 1, 2), word("bad", 2, 2)), [])
         self.assertEqual(list(caption_lines([SimpleNamespace(words=None)])), [])
+
+    def test_nested_word_does_not_shorten_cue(self):
+        self.assertEqual(lines(word("Long", 0, 1), word("!", 0.8, 0.9))[0]["end_sec"], 1)
+
+    def test_digital_silence_preserves_quiet_audio_and_stream_position(self):
+        for last_sample in (0, 1):
+            stream = io.BytesIO()
+            with wave.open(stream, "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+                wav.writeframes(bytes(65536) + bytes([last_sample, 0]))
+            stream.seek(3)
+            self.assertEqual(silent_pcm(stream), last_sample == 0)
+            self.assertEqual(stream.tell(), 3)
+        self.assertFalse(silent_pcm(io.BytesIO(b"unknown")))
 
     def test_limits_cue_duration_and_length(self):
         cues = lines(word("A" * 55, 0, 0.5), word(" more", 0.6, 0.9),

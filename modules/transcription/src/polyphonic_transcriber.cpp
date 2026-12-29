@@ -122,7 +122,7 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
   if (mono_ptr->empty()) return {};
 
   // Center-align frames by padding half an FFT window on each side so frame 0
-  // is centered at t = 0 even with larger FFT sizes (e.g. 8192 at 22.05 kHz).
+  // is centered at t = 0.
   const std::size_t pad = static_cast<std::size_t>(config_.fft_size / 2);
   overtone::core::AudioBuffer padded;
   padded.sample_rate = mono_ptr->sample_rate;
@@ -459,8 +459,20 @@ std::vector<overtone::core::NoteEvent> PolyphonicTranscriber::Transcribe(
     int seg_start = -1;
 
     auto emit_note = [&](int t0, int t1_inclusive) {
+      // A centered Hann window sees the attack before it happens. Locate
+      // the half-amplitude crossing of this pitch's initial rise instead of
+      // assigning its first visible spectral energy to the note start.
+      const auto energy = [&](int t) {
+        return fund_energy_mat[static_cast<std::size_t>(t) * num_pitches + p];
+      };
+      const int rise_frames = config_.fft_size / (3 * config_.hop_size);
+      const int rise_end = std::min(t1_inclusive, t0 + rise_frames);
+      float peak = energy(t0);
+      for (int t = t0 + 1; t <= rise_end; ++t) peak = std::max(peak, energy(t));
+      int attack = t0;
+      while (attack < rise_end && energy(attack) < 0.5f * peak) ++attack;
       const double start_sec = std::max(
-          0.0, frame_times[static_cast<std::size_t>(t0)] - 0.5 * hop_sec);
+          0.0, frame_times[static_cast<std::size_t>(attack)] - 0.5 * hop_sec);
       const double end_sec =
           std::min(duration_sec,
                    frame_times[static_cast<std::size_t>(t1_inclusive)] +

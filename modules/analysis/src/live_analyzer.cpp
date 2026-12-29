@@ -1480,6 +1480,8 @@ void LiveAnalyzer::RebuildNotation(
   const bool prefer_harmonic_chords =
       audio_fallback && fallback_note_ == "other" &&
       !harm_audio.empty() && harm_audio.sample_rate > 0;
+  // An existing timeline is stale after editing pitches or note lengths.
+  chords_.clear();
   if (prefer_harmonic_chords) {
     chords_ = overtone::notation::EstimateChordsFromAudio(
         harm_audio, beat_grid_, chord_cfg);
@@ -1487,8 +1489,6 @@ void LiveAnalyzer::RebuildNotation(
   if (chords_.empty() && target_notes_.size() >= 3) {
     chords_ = overtone::notation::EstimateChords(
         target_notes_, beat_grid_, chord_cfg);
-  } else if (!prefer_harmonic_chords && target_notes_.size() < 3) {
-    chords_.clear();
   }
   if (chords_.empty() && audio_fallback && !harm_audio.empty() &&
       harm_audio.sample_rate > 0) {

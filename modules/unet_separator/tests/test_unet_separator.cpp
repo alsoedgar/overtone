@@ -269,6 +269,30 @@ OVT_TEST(unet_short_training_decreases_loss_and_lifts_val_accuracy) {
   OVT_EXPECT_TRUE(after_val.second > before_val.second);
 }
 
+OVT_TEST(unet_suppresses_side_only_vocal_leakage) {
+  const UNetConfig config;
+  const UNetSeparator sep(OVT_UNET_MODEL_PATH, config);
+  AudioBuffer mix;
+  mix.channels = 2;
+  mix.sample_rate = config.sample_rate;
+  for (int i = 0; i < mix.sample_rate; ++i) {
+    const float value = 0.5f * std::sin(0.12f * i);
+    mix.samples.push_back(value);
+    mix.samples.push_back(value);
+  }
+  const auto center = sep.Separate(mix);
+  for (std::size_t i = 1; i < mix.samples.size(); i += 2) {
+    mix.samples[i] *= -1.0f;
+  }
+  const auto side = sep.Separate(mix);
+  OVT_EXPECT_TRUE(center.vocals.PeakAbs() > 3 * side.vocals.PeakAbs());
+  for (std::size_t i = 0; i < mix.samples.size(); ++i) {
+    const float sum = side.vocals.samples[i] + side.bass.samples[i] +
+                      side.drums.samples[i] + side.other.samples[i];
+    OVT_EXPECT_TRUE(std::abs(sum - mix.samples[i]) < 1e-5f);
+  }
+}
+
 OVT_TEST(unet_separator_partition_of_unity_and_trained_sdr_gain) {
   const UNetConfig config;
   const SyntheticClip test_clip =

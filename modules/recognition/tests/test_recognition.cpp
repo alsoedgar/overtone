@@ -565,6 +565,39 @@ OVT_TEST(eq_tilt_and_gain_scaling_robustness) {
   OVT_EXPECT_NEAR(dc_results[0].offset_sec, kStartSec, 0.15);
 }
 
+OVT_TEST(split_alignment_votes_beat_a_partial_match) {
+  FingerprintDatabase db;
+  std::vector<HashEntry> query;
+  std::vector<HashEntry> target;
+  std::vector<HashEntry> distractor;
+  for (unsigned i = 0; i < 12; ++i) {
+    const auto hash = PackHash(20 + i, 45 + i, 5);
+    query.push_back({hash, i});
+    // The target's correct offset is 40. No vote lands exactly there.
+    target.push_back({hash, i + (i % 2 ? 39u : 41u)});
+    if (i < 8) distractor.push_back({hash, i + 10});
+  }
+  db.AddTrackHashes("partial", distractor);
+  db.AddTrackHashes("target", target);
+  const auto matches = db.MatchHashes(query);
+  OVT_EXPECT_EQ(matches.size(), std::size_t{2});
+  OVT_EXPECT_EQ(matches.front().title, std::string("target"));
+  OVT_EXPECT_EQ(matches.front().aligned_hits, 12);
+  OVT_EXPECT_NEAR(matches.front().offset_sec,
+                  40.0 * db.config().hop_size / db.config().target_sample_rate,
+                  1e-6);
+}
+
+OVT_TEST(duplicate_postings_do_not_create_independent_votes) {
+  FingerprintDatabase db;
+  const HashEntry entry{PackHash(20, 32, 4), 19};
+  db.AddTrackHashes("duplicate", {entry, entry, entry});
+  const auto matches = db.MatchHashes({entry});
+  OVT_EXPECT_EQ(matches.size(), std::size_t{1});
+  OVT_EXPECT_EQ(matches.front().aligned_hits, 1);
+  OVT_EXPECT_EQ(matches.front().total_hash_hits, 1);
+}
+
 OVT_TEST(empty_inputs_handled_gracefully) {
   FingerprintDatabase db;
   AudioBuffer empty;

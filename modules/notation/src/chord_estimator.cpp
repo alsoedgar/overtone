@@ -240,10 +240,12 @@ std::vector<Segment> BuildSegments(const overtone::core::BeatGrid& grid,
               beats.end());
 
   if (beats.empty()) {
-    for (double t = 0.0; t < total_duration_sec + 1e-6;
+    for (double t = 0.0; t < total_duration_sec - 1e-6;
          t += fallback_beat_sec) {
       beats.push_back(t);
     }
+    // Include the tail even when the recording ends before a full beat.
+    beats.push_back(total_duration_sec);
   } else {
     // Cover leading audio before the first detected beat when significant.
     if (beats.front() > 0.05) {

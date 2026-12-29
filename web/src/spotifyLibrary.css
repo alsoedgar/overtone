@@ -1,4 +1,3 @@
-#library { flex-wrap: wrap; }
 .spotify-library {
   flex: 1 1 100%;
   min-width: 0;
@@ -38,7 +37,7 @@
   color: var(--accent);
   font-weight: 600;
 }
-.spotify-library .spotify-reopen:hover:not(:disabled) { background: var(--tool-1); }
+.spotify-library .spotify-reopen:hover:not(:disabled) { background: var(--raised-hover); }
 @media (max-width: 540px) {
   .spotify-library li, .spotify-library form { flex-wrap: wrap; }
   .spotify-library .spotify-reopen, .spotify-library input[type="text"] { flex-basis: 100%; }

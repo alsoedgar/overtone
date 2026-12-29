@@ -1064,8 +1064,13 @@ overtone::core::StemSet OnnxDemucsSeparator::SeparateWithProgress(
       for (std::size_t i = 0; i < valid; ++i) {
         weight_sum[start + i] += seg_weight(i);
       }
+      // Network biases can produce audio from digital silence. Retain the
+      // overlap weights and output shape, but discard that prediction.
+      const bool silent = !segment_has_signal &&
+          std::all_of(time_input.begin(), time_input.end(),
+                      [](float x) { return x == 0.0f; });
       for (std::size_t s = 0; s < num_stems; ++s) {
-        if (config_.residual_to_other && s == other_idx) continue;
+        if (silent || (config_.residual_to_other && s == other_idx)) continue;
         const std::size_t base_off = s * out_channels * out_t;
         const std::size_t right_off =
             is_stereo_out ? (base_off + out_t) : base_off;

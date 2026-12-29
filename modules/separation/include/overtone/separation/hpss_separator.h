@@ -15,9 +15,9 @@ struct HpssConfig {
   int harmonic_kernel = 17;
   int percussive_kernel = 17;
   float wiener_power = 2.0f;
-  float bass_low_hz = 250.0f;
-  float bass_high_hz = 360.0f;
-  float vocal_low_hz = 250.0f;
+  float bass_low_hz = 95.0f;
+  float bass_high_hz = 240.0f;
+  float vocal_low_hz = 110.0f;
   float vocal_high_hz = 4000.0f;
   // Harmonic mid-band vocal routing weight for mono mixes, in [0.0f, 1.0f].
   // Stereo mixes use mid/side center power weighting instead.

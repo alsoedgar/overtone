@@ -15,7 +15,7 @@ struct YinConfig {
   int hop_size = 256;
   float min_hz = 65.0f;
   float max_hz = 1200.0f;
-  float threshold = 0.15f;
+  float threshold = 0.20f;
   float min_rms = 0.01f;
 };
 

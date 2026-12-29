@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "render:lessons": "node scripts/render-lessons.mjs",
     "build:compact": "tsc -p tsconfig.compact.json && vite build --mode compact",
     "typecheck": "tsc --noEmit",
     "test": "node --test livePitch.test.mjs studio.test.mjs",

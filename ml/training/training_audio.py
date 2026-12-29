@@ -11,6 +11,18 @@ from pathlib import Path
 import numpy as np
 
 
+def accumulation_weight(batch_index: int, batch_size: int, samples: int, steps: int) -> float:
+    """Weight a batch mean by its share of the current optimizer step.
+
+    Both loaders keep their final partial batch. An incomplete group should
+    contribute a full gradient without overweighting its smallest batch.
+    """
+    start = batch_index * batch_size
+    group_start = (batch_index - batch_index % steps) * batch_size
+    group_count = min(steps * batch_size, samples - group_start)
+    return min(batch_size, samples - start) / group_count
+
+
 def resolve_splits(data_root: Path) -> tuple[Path, Path | None]:
     """Leave the official test split untouched, including during model selection."""
     train = data_root / "train"

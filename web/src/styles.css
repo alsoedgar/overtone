@@ -1,119 +1,84 @@
 :root {
   color-scheme: light;
-  /* Core warm-paper semantic tokens */
-  --bg: #fbf5e9;
-  --surface: #fffbf2;
-  --surface-subtle: #f5ecde;
-  --scope-bg: #1c1820;
-  --ink: #35272b;
-  --ink-muted: #6e5a57;
-  --border: #3d2d32;
-  --accent: #146b5c;
-  --cta: #ffab87;
-  --cta-hover: #ffbc9e;
-  --cta-ink: #35272b;
-  --cat-line: #35272b;
-  --cat-notes: #35272b;
-  --dots: #e6d9c8;
-  --hero-bg: #ffdcc1;
+  --bg: #f6f6f7;
+  --surface: #fff;
+  --surface-subtle: #f1f1f3;
+  --raised: #fff;
+  --raised-hover: #ececef;
+  --topbar-bg: #fff;
+  --ink: #17171b;
+  --ink-muted: #63636c;
+  --text-secondary: #484850;
+  --hairline: #e2e2e6;
+  --hairline-strong: #d1d1d6;
+  --border: #babac2;
+  --accent: #bc3a10;
+  --accent-hover: #a12c08;
+  --accent-tint: #ffede5;
+  --accent-ink: #fff;
+  --ok: #177245;
+  --warn: #a44c04;
+  --err: #c83840;
+  --err-soft: #b52736;
 
-  /* Derived aliases used across controls */
-  --raised: #fffaf0;
-  --raised-hover: #f3e4d0;
-  --topbar-bg: #fffaf0;
-  --hairline: #dfd1c2;
-  --hairline-strong: #bfa99b;
+  --cta: #ff6d3c;
+  --cta-hover: #ff885d;
+  --cta-ink: #1c100b;
+  --scope-bg: #101014;
   --text: var(--ink);
-  --text-secondary: #5c4949;
   --text-muted: var(--ink-muted);
   --outline: var(--border);
-  --shadow: #493439;
-  --accent-hover: #1b7d6c;
-  --accent-tint: #dff0e4;
-  --accent-ink: #fffcf2;
-  --ok: #186840;
-  --warn: #955115;
-  --err: #be403a;
-  --err-soft: #a83639;
 
-  /* Engraving parchment stays dark ink on paper in both themes */
-  --paper: #f4eee1;
-  --paper-border: #cfc2a6;
-  --paper-ink: #1a1816;
-  --paper-ink-muted: #5b5244;
+  /* Sheet music and spectrum canvases keep their native contrast. */
+  --paper: #fffefb;
+  --paper-border: #e1e1e4;
+  --paper-ink: #17171b;
+  --paper-ink-muted: #53535b;
   --ink-oob: #9e2a2b;
+  --stem-vocals: #43c7b0;
+  --stem-guitar: #ff804c;
+  --stem-piano: #5b9bf2;
+  --stem-bass: #a185ed;
+  --stem-ukulele: #d6b049;
+  --stem-drums: #ed647d;
+  --stem-other: #55a7dc;
 
-  /* Stem & tool palette */
-  --stem-vocals: #3d967e;
-  --stem-guitar: #de8358;
-  --stem-piano: #5b90c3;
-  --stem-bass: #9673bf;
-  --stem-ukulele: #ae7797;
-  --stem-drums: #d35d75;
-  --stem-other: #469cae;
-  --tool-1: #cde8d5;
-  --tool-2: #e4d8f5;
-  --tool-3: #fce3a6;
-  --tool-4: #f7cfd4;
-  --tool-5: #cae4f0;
-
-  /* Strict radius, border, and shadow discipline */
-  --r-sm: 6px;
-  --r-md: 10px;
-  --r-lg: 16px;
-  --r-hero: 22px;
+  --r-sm: 5px;
+  --r-md: 8px;
+  --r-lg: 14px;
+  --r-hero: 18px;
   --radius-sm: var(--r-sm);
   --radius-md: var(--r-md);
   --radius-lg: var(--r-lg);
-  --bw: 1.5px;
-  --shadow-btn: 0 2px 0 var(--shadow);
-  --shadow-card: 2px 3px 0 var(--shadow);
-  --shadow-hero: 4px 5px 0 var(--shadow);
-
-  /* Typography */
-  --ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --display: 'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', Georgia, serif;
+  --bw: 1px;
+  --ease: cubic-bezier(.22, 1, .36, 1);
   --font-sans: 'Inter', 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
-  --font-mono: 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
+  --font-mono: 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
+  --display: var(--font-sans);
 }
 
 :root.night {
   color-scheme: dark;
-  --bg: #28232f;
-  --surface: #342d3d;
-  --surface-subtle: #3d3447;
-  --scope-bg: #17131c;
-  --ink: #f6ecde;
-  --ink-muted: #cbb8c2;
-  --border: #18131d;
-  --accent: #8adbc0;
-  --cta: #f0a180;
-  --cta-hover: #f6b396;
-  --cta-ink: #2b1f22;
-  --cat-line: #231b26;
-  --cat-notes: #ebd8c8;
-  --dots: #3d3446;
-  --hero-bg: #4b394a;
-
-  --raised: #42374a;
-  --raised-hover: #52445a;
-  --topbar-bg: #302938;
-  --hairline: #514459;
-  --hairline-strong: #78657a;
-  --text-secondary: #ead7c8;
-  --shadow: #17131c;
-  --accent-hover: #a5e7d0;
-  --accent-tint: #2a4741;
-  --accent-ink: #1a2d27;
-  --ok: #90e0b0;
-  --warn: #f8c47e;
-  --err: #e56a66;
-  --err-soft: #f59a9c;
-  --tool-1: #325049;
-  --tool-2: #4e3f61;
-  --tool-3: #594636;
-  --tool-4: #5a3c4b;
-  --tool-5: #31485c;
+  --bg: #121214;
+  --surface: #1b1b1e;
+  --surface-subtle: #151517;
+  --raised: #252529;
+  --raised-hover: #323237;
+  --topbar-bg: #0c0c0e;
+  --ink: #f7f7f8;
+  --ink-muted: #a4a4ae;
+  --text-secondary: #c7c7cd;
+  --hairline: #2a2a2f;
+  --hairline-strong: #3a3a40;
+  --border: #54545a;
+  --accent: #ff794d;
+  --accent-hover: #ff936a;
+  --accent-ink: var(--cta-ink);
+  --accent-tint: #3e251e;
+  --ok: #66d597;
+  --warn: #ffc076;
+  --err: #fb6e7b;
+  --err-soft: #ff929a;
 }
 
 *,
@@ -249,49 +214,13 @@ body {
 
 .topbar, .brand, .header-actions, .topbar nav, .track-header, .track-identity,
 .track-byline, .readouts, .scope-actions, .player-tools, .spectrum-key,
-.file-choice, .source-actions, .source-tools, #library, .caption-source {
+.file-choice, .source-actions, .source-tools, .caption-source {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
 }
 
-.topbar {
-  justify-content: space-between;
-  padding: 0 clamp(18px, 3.6vw, 80px);
-  border-bottom: 1px solid var(--hairline);
-  background: var(--topbar-bg);
-}
-
-.brand { color: var(--accent); }
-.brand h1 {
-  color: var(--text);
-  margin: 0;
-  font-size: 21px;
-  letter-spacing: -0.8px;
-  font-weight: 650;
-}
-
-.topbar nav { gap: clamp(6px, 1.7vw, 32px); }
-.topbar nav button {
-  height: 68px;
-  background: transparent;
-  border: 0;
-  border-radius: 0;
-  padding: 0 5px;
-  gap: 8px;
-  color: var(--text-muted);
-  font-size: 14px;
-  font-weight: 500;
-}
-
-.topbar nav button:hover { background: none; color: var(--text); }
-.topbar nav button[aria-pressed="true"] {
-  color: var(--accent);
-  box-shadow: inset 0 -2px var(--accent);
-}
-.header-actions button { height: 36px; font-size: 13px; }
-.header-actions .btn-ghost { padding: 0 8px; }
 .track-header { gap: clamp(18px, 3vw, 48px); padding: 6px 2px 8px; }
 .track-identity { flex: 1; gap: 16px; }
 .track-art {
@@ -302,7 +231,7 @@ body {
   border-radius: 50%;
   background:
     repeating-radial-gradient(circle, transparent 0 4px, rgba(255, 255, 255, 0.14) 4.5px 5px),
-    radial-gradient(circle, var(--surface) 5%, var(--cta) 6% 29%, #2f2530 30%);
+    radial-gradient(circle, var(--surface) 5%, var(--cta) 6% 29%, #141416 30%);
   border: var(--bw) solid var(--border);
 }
 .track-art:has(img) {
@@ -316,7 +245,7 @@ body {
 }
 .track-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .track-heading { min-width: 0; }
-.track-heading button[data-drawer] {
+.track-heading button[data-view] {
   max-width: 100%;
   height: auto;
   background: none;
@@ -330,7 +259,7 @@ body {
   border: 0;
   line-height: 1.25;
 }
-.track-heading button[data-drawer]:hover { color: var(--accent); background: none; }
+.track-heading button[data-view]:hover { color: var(--accent); background: none; }
 .track-heading .icon { color: var(--text-muted); }
 #trackTitle {
   white-space: nowrap;
@@ -868,145 +797,6 @@ button.is-recording .rec-dot {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-}
-
-/* Song library strip */
-
-.track-library {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.track-library-label {
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-  flex: 0 0 auto;
-}
-
-.track-library-list {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  padding-bottom: 2px;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.track-chip {
-  display: inline-flex;
-  align-items: center;
-  height: 36px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--hairline-strong);
-  background: var(--surface);
-  flex: 0 0 auto;
-  max-width: 248px;
-  overflow: hidden;
-  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
-}
-
-.track-chip:hover {
-  background: var(--raised);
-  border-color: var(--border);
-}
-
-.track-chip.is-active {
-  background: var(--accent-tint);
-  border-color: var(--accent);
-}
-
-.track-chip-main {
-  height: 100%;
-  padding: 0 8px 0 6px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text);
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 214px;
-}
-
-.track-chip-main:hover:not(:disabled) {
-  background: transparent;
-  border-color: transparent;
-}
-
-.track-chip-thumb {
-  width: 24px;
-  height: 24px;
-  border-radius: 3px;
-  object-fit: cover;
-  flex: 0 0 auto;
-  background: var(--raised);
-  border: 1px solid var(--hairline);
-}
-
-.track-chip-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--text-muted);
-  flex: 0 0 auto;
-  margin-left: 4px;
-}
-
-.track-chip.is-active .track-chip-dot {
-  background: var(--accent);
-}
-
-.track-chip-title {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-.track-chip.is-active .track-chip-title {
-  color: var(--text);
-}
-
-.track-chip-dur {
-  font-size: 11px;
-  color: var(--text-muted);
-  flex: 0 0 auto;
-}
-
-.track-chip.is-active .track-chip-dur {
-  color: var(--accent);
-}
-
-.track-chip-del {
-  width: 26px;
-  height: 100%;
-  padding: 0;
-  border: 0;
-  border-left: 1px solid var(--hairline);
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 15px;
-  line-height: 1;
-  flex: 0 0 auto;
-}
-
-.track-chip-del:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--err) 14%, transparent);
-  color: var(--err-soft);
-  border-color: var(--hairline);
 }
 
 /* The footer stays in view as the analysis and editing areas change. */
@@ -2530,15 +2320,12 @@ kbd {
   .wave-panel { min-height: 142px; grid-template-rows: auto minmax(74px, 1fr); }
   .stems-list { gap: 1px; }
   .frequencies { gap: 5px; }
-  .topbar nav button { height: 56px; }
   .transport { padding-block: 10px; }
   .stem-btn { padding-block: 4px; gap: 5px; }
   .freq-table th, .freq-table td { padding-block: 3px; }
   .instruments, .scopes, .analysis-grid { gap: 12px; }
 }
 @media (max-width: 1100px) {
-  .topbar nav { gap: 10px; }
-  .topbar nav button { gap: 5px; }
   .readout-cell { padding-inline: 14px; }
   .ed-divider { display: none; }
   .ed-group-end { margin-left: 0; }
@@ -2546,9 +2333,6 @@ kbd {
   .source-card { gap: 14px; }
 }
 @media (max-width: 960px) {
-  .topbar { flex-wrap: wrap; gap: 0; padding-top: 12px; }
-  .topbar nav { order: 3; width: 100%; justify-content: space-between; overflow-x: auto; }
-  .topbar nav button { height: 52px; }
   .track-header { flex-wrap: wrap; }
   .track-identity { flex-basis: 65%; }
   .readouts { order: 3; width: 100%; justify-content: space-between; }
@@ -2564,15 +2348,12 @@ kbd {
   .header-actions { gap: 2px; }
 }
 @media (max-width: 700px) {
-  .topbar, .transport, .workspace { padding-inline: 14px; }
-  .topbar nav { gap: 12px; }
-  .topbar nav .icon { display: none; }
-  .topbar nav button { font-size: 13px; padding: 0 2px; }
+  .transport, .workspace { padding-inline: 14px; }
   .workspace { padding-block: 14px; }
   .track-identity { gap: 10px; flex-basis: 52%; }
   .track-header { padding-inline: 0; gap: 14px 6px; }
   .track-art { width: 44px; height: 44px; }
-  .track-heading button[data-drawer] { font-size: 19px; gap: 3px; }
+  .track-heading button[data-view] { font-size: 19px; gap: 3px; }
   .track-byline { font-size: 11px; gap: 4px; }
   #statusFoot::before { display: none; }
   #statusFoot { flex-basis: 100%; }
@@ -2602,10 +2383,6 @@ kbd {
   #playOptions { gap: 8px; max-height: 32vh; overflow: auto; }
   #settings .pipe-controls { display: grid; grid-template-columns: 1fr minmax(0, 1.4fr); }
   #settings .pipe-controls select { margin: 0; }
-  #library { flex-wrap: wrap; }
-  .track-library { flex: 1 1 100%; }
-  .track-chip { max-width: 100%; }
-  .track-chip-main { flex: 1; }
   .lyrics-stamp-row { flex-wrap: wrap; }
   .lyrics-stamp-row input[type='text'] { flex: 1 1 100%; }
   .caption-source { padding-block: 12px; }
@@ -2615,8 +2392,6 @@ kbd {
   .pipeline-viz-body, .piano-roll-frame { overflow-x: auto; }
 }
 @media (max-width: 380px) {
-  .brand h1 { font-size: 18px; }
-  .brand { gap: 6px; }
   .track-art, #toggleOptions .icon, #liveInput .icon { display: none; }
   #volSlider { width: 48px; }
   .track-byline { font-size: 10px; }

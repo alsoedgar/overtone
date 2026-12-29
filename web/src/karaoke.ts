@@ -20,13 +20,13 @@ export function setupKaraoke(
   host.innerHTML = `
     <section class="panel sing-stage" aria-label="Karaoke lyrics">
       <div class="panel-head">
-        <h2>Karaoke</h2><button type="button" class="sing-captions">Add lyrics</button>
+        <h2>Sing along</h2><button type="button" class="sing-captions">Add lyrics</button>
       </div>
       <div class="sing-scroll" role="region" aria-label="Timed lyrics"></div>
       <p class="sing-hint"></p>
     </section>
     <section class="panel sing-mix" aria-label="Karaoke mixer">
-      <div class="panel-head"><h2>Your backing band</h2></div>
+      <div class="panel-head"><h2>Backing mix</h2></div>
       <div class="sing-actions">
         <button type="button" class="sing-minus">No vocals</button>
         <button type="button" class="sing-solo">Vocals only</button>
@@ -34,7 +34,7 @@ export function setupKaraoke(
       </div>
       <div class="sing-parts"></div>
       <p class="sing-message" role="status"></p>
-      <p>Tap a name to mute it. Tap Solo twice to hear a part and return to your mix. Some sounds may bleed into other parts.</p>
+      <p>Mute a part with its speaker. Select Solo again to restore your mix. You may still hear traces of other instruments.</p>
     </section>`;
   const scroll = host.querySelector<HTMLElement>('.sing-scroll')!;
   const message = host.querySelector<HTMLElement>('.sing-message')!;
@@ -81,10 +81,17 @@ export function setupKaraoke(
     current = -2;
     rows = [];
     captions.textContent = !hasAudio ? 'Add audio' : lines.length ? 'Edit lyrics' : 'Add lyrics';
+    scroll.classList.toggle('is-empty', !hasAudio || !lines.length);
     if (!hasAudio || !lines.length) {
-      scroll.textContent = hasAudio ? 'Ready to sing?' : 'Choose a song to start';
+      const title = document.createElement('strong');
+      title.textContent = hasAudio ? 'Ready to sing?' : 'Choose a song to start';
+      const action = document.createElement('button');
+      action.textContent = hasAudio ? 'Set up lyrics' : 'Add a track';
+      action.type = 'button';
+      action.onclick = openCaptions;
+      scroll.append(document.getElementById('view-karaoke')!.querySelector('svg')!.cloneNode(true), title, action);
       hint.textContent = hasAudio
-        ? 'Choose Add lyrics to transcribe the track, import an LRC file or align pasted lyrics.'
+        ? 'You can still play the backing track without lyrics.'
         : 'Load an audio file or select an analyzed song from your library.';
       return;
     }
@@ -125,7 +132,7 @@ export function setupKaraoke(
     for (const part of parts) {
       const value = part.slider.valueAsNumber;
       part.level.value = value + '%';
-      part.toggle.setAttribute('aria-pressed', String(value > 0));
+      part.toggle.setAttribute('aria-pressed', String(value === 0));
       part.toggle.title = value > 0 ? 'Mute ' + part.name : 'Restore ' + part.name;
       if (value > 0) part.lastVolume = value;
       part.solo.setAttribute('aria-pressed', String(isolated === part));
@@ -205,18 +212,21 @@ export function setupKaraoke(
     const row = document.createElement('div');
     const toggle = document.createElement('button');
     toggle.type = 'button';
-    toggle.textContent = name[0].toUpperCase() + name.slice(1);
+    const label = document.createElement('span');
+    label.textContent = name[0].toUpperCase() + name.slice(1);
+    toggle.setAttribute('aria-label', 'Mute ' + name);
+    toggle.append(document.getElementById('btnMute')!.querySelector('svg')!.cloneNode(true));
     const slider = document.createElement('input');
     slider.type = 'range';
     slider.value = '100';
     slider.setAttribute('aria-label', name + ' volume');
-    slider.style.accentColor = 'var(--stem-' + name + ')';
+    row.style.setProperty('--part-color', 'var(--stem-' + name + ', var(--accent))');
     const level = document.createElement('output');
     const isolate = document.createElement('button');
     isolate.type = 'button';
     isolate.textContent = 'Solo';
     isolate.setAttribute('aria-label', 'Solo ' + name);
-    row.append(toggle, slider, level, isolate);
+    row.append(label, level, toggle, isolate, slider);
     controls.append(row);
     const part: Part = { name, slider, level, toggle, solo: isolate, lastVolume: 100 };
     isolate.onclick = () => {

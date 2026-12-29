@@ -153,6 +153,7 @@ OVT_TEST(YinTranscriberRecoversFourNoteMelody) {
   OVT_EXPECT_EQ(notes.size(), specs.size());
   for (std::size_t i = 0; i < specs.size(); ++i) {
     OVT_EXPECT_EQ(notes[i].midi_pitch, specs[i].midi_pitch);
+    OVT_EXPECT_NEAR(notes[i].start_sec, specs[i].start_sec, 0.03);
     OVT_EXPECT_NEAR(notes[i].duration_sec(),
                     specs[i].end_sec - specs[i].start_sec, 0.06);
     OVT_EXPECT_EQ(notes[i].instrument, std::string("vocals"));
@@ -185,6 +186,9 @@ OVT_TEST(PolyphonicTranscriberDetectsTriads) {
   const std::set<int> expected_c = {60, 64, 67};
   OVT_EXPECT_EQ(c_pitches.size(), expected_c.size());
   OVT_EXPECT_TRUE(c_pitches == expected_c);
+  for (const auto& note : c_notes) {
+    OVT_EXPECT_NEAR(note.start_sec, 0.1, 0.04);
+  }
 
   const std::vector<SynthNoteSpec> a_minor_specs = {
       {0.1, 1.1, 57, 0.3f, 4},
@@ -198,6 +202,29 @@ OVT_TEST(PolyphonicTranscriberDetectsTriads) {
   const std::set<int> expected_a = {57, 60, 64};
   OVT_EXPECT_EQ(a_pitches.size(), expected_a.size());
   OVT_EXPECT_TRUE(a_pitches == expected_a);
+}
+
+OVT_TEST(BasicPitchKeepsStrongestSupportedAttackAndLaterRepetition) {
+  BasicPitchConfig cfg;
+  cfg.frame_rate_hz = 100.0;
+  cfg.min_note_sec = 0.05;
+  cfg.num_pitches = 1;
+  cfg.onset_threshold = 0.5f;
+  BasicPitchOutputs out;
+  out.num_frames = 30;
+  out.onset.assign(30, 0.0f);
+  out.note.assign(30, 0.8f);
+  out.note[0] = out.note[1] = 0.0f;
+  out.onset[0] = 0.95f;  // No frame support.
+  out.onset[2] = 0.9f;
+  out.onset[5] = 0.6f;   // Trailing shoulder.
+  out.onset[15] = 0.7f;  // Leading shoulder of the repetition.
+  out.onset[18] = 0.8f;
+  const auto notes = DecodeBasicPitchOutputs(out, cfg, "piano");
+  OVT_EXPECT_EQ(notes.size(), std::size_t{2});
+  OVT_EXPECT_NEAR(notes[0].start_sec, 0.02, 1e-6);
+  OVT_EXPECT_NEAR(notes[0].end_sec, 0.18, 1e-6);
+  OVT_EXPECT_NEAR(notes[1].start_sec, 0.18, 1e-6);
 }
 
 OVT_TEST(BasicPitchDecoderParsesSyntheticTensors) {
@@ -546,6 +573,13 @@ OVT_TEST(BasicPitchBendStitchingAcrossOverlapPreservesAnchorAndBends) {
   OVT_EXPECT_TRUE(saw_a_bend);
   OVT_EXPECT_TRUE(saw_c_shifted_bend);
   OVT_EXPECT_EQ(notes[1].midi_pitch, 72);
+
+  // A quiet sustain with a distinct new attack is a separate note.
+  out.onset[static_cast<std::size_t>(101 * p_count + 1)] = 0.8f;
+  const auto picked = DecodeBasicPitchOutputs(out, cfg, "guitar");
+  OVT_EXPECT_EQ(picked.size(), std::size_t{3});
+  OVT_EXPECT_EQ(picked[2].midi_pitch, 61);
+  OVT_EXPECT_NEAR(picked[2].start_sec, 1.01, 1e-6);
 }
 
 OVT_TEST(BasicPitchContourInterpolationAndNoiseFloor) {

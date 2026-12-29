@@ -1,6 +1,4 @@
 import './styles.css';
-import './cozy.css';
-import './studio.css';
 import { describeDevices } from './devices';
 import { decodeLocalFile, encodeWavPcm16, MAX_UPLOAD } from './pcm';
 import { lookupSyncedLyrics } from './syncedLyrics';
@@ -9,7 +7,9 @@ import { setupLearn } from './learn';
 import { setupSpotifyLibrary } from './spotifyLibrary';
 import { StemMixer } from './stemMixer';
 import { pairedAudio } from './pairedAudio';
-import { greet, setupHome } from './home';
+import { setupHome, showLinkPanel } from './home';
+import './shell.css';
+import './studio.css';
 import { renderScoreView as renderCompactScore } from './compactScore';
 import {
   apiFetch,
@@ -1369,7 +1369,7 @@ function renderTrackLibrary(): void {
     mainBtn.append(titleSpan, durSpan);
     mainBtn.addEventListener('click', () => {
       setDrawer('');
-      if (state.view === 'home') showView('analysis');
+      if (state.view === 'home' || state.view === 'learn' || state.view === 'library') showView('analysis');
       if (t.id !== state.activeTrackId) void selectTrack(t.id);
     });
 
@@ -1623,8 +1623,21 @@ function renderLyricsList(): void {
 
   if (!state.lyricLines.length) {
     updateSyncedLyricBar(-1);
-    const empty = document.createElement('p');
+    const empty = document.createElement('div');
     empty.className = 'lyrics-empty';
+    const title = document.createElement('strong');
+    const description = document.createElement('p');
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.onclick = () => {
+      if (!state.durationSec) setDrawer('sources');
+      else {
+        el<HTMLDetailsElement>('lyricTools').open = true;
+        el('captionTrack').scrollIntoView({ block: 'center' });
+        el('captionStem').focus({ preventScroll: true });
+      }
+    };
+    empty.append(el('view-captions').querySelector('svg')!.cloneNode(true), title, description, action);
     host.appendChild(empty);
     updateLyricsPlaceholder();
     return;
@@ -1731,10 +1744,16 @@ function cancelLyrics(): void {
 function updateLyricsPlaceholder(): void {
   const empty = el('lyricsList').querySelector('.lyrics-empty');
   if (!empty) return;
-  empty.textContent = state.transcribingTrack
-    ? el('capStatus').textContent + '… You can keep listening.'
-    : !state.durationSec ? 'Load a song to follow its lyrics.'
-    : 'No timed lyrics yet. Find lyrics, import an LRC file or add your own lines.';
+  const action = empty.querySelector('button')!;
+  const busy = state.transcribingTrack || state.liveCaptionsOn;
+  empty.querySelector('strong')!.textContent = state.transcribingTrack
+    ? el('capStatus').textContent : state.liveCaptionsOn ? 'Listening for words' : 'Follow the words as they play';
+  empty.querySelector('p')!.textContent = busy
+    ? 'Timed lines will appear here. You can keep listening.'
+    : state.durationSec ? 'Find synced lyrics, import an LRC file or transcribe the audio on this device.'
+      : 'Choose a track to transcribe or import your own lyrics.';
+  action.hidden = busy;
+  action.textContent = state.durationSec ? 'Transcription settings' : 'Add audio';
 }
 
 function autoCaption(rev: number): void {
@@ -4443,7 +4462,8 @@ function setDrawer(id: string): void {
   document.querySelectorAll<HTMLButtonElement>('[data-drawer]').forEach((button) => {
     button.setAttribute('aria-expanded', String(button.dataset.drawer === id));
   });
-  if (id === 'sources') el('urlInput').focus();
+  if (id === 'sources') showLinkPanel(true);
+  if (id) window.scrollTo(0, 0);
 }
 
 function setOptions(open: boolean): void {
@@ -4458,7 +4478,16 @@ function expandChart(expanded: boolean): void {
   el('expandScope').setAttribute('aria-label', el('expandScope').title);
 }
 
-function showView(view: string): void {
+// The hash holds only the public view name. Audio and edits stay in this session.
+function restoreView(): void {
+  if (location.hash && !location.hash.startsWith('#/')) return;
+  const name = location.hash.slice(2) || 'home';
+  const target = document.getElementById('view-' + name);
+  if (target?.closest('#studioNav') && target.dataset.view === name) showView(name, false);
+}
+
+function showView(view: string, addHistory = true): void {
+  if (addHistory && state.view !== view) history.pushState(null, '', '#/' + view);
   if (view === 'karaoke' && state.view !== view) {
     stopRollPlay();
     stopEdited();
@@ -4467,13 +4496,15 @@ function showView(view: string): void {
     setPlayButtonState(!audioEl.paused);
   }
   if (state.view === 'keys') pianoRoll.setTime(getCurrentPlaybackSec(), false);
-  const wasHome = state.view === 'home';
   state.view = view;
   document.body.classList.toggle('at-home', view === 'home');
-  if (view === 'home') greet();
-  if (wasHome || view === 'home') {
-    setDrawer(state.recActive || state.liveCtx ? 'capture' : '');
-  }
+  const name = el('view-' + view).textContent!.trim();
+  el('viewTitle').textContent = name;
+  document.title = name + ' · Overtone';
+  const trackPicker = document.querySelector<HTMLButtonElement>('.track-heading button[data-view]')!;
+  trackPicker.disabled = view === 'library';
+  setDrawer(state.recActive || state.liveCtx ? 'capture' : '');
+  if (view === 'home') showLinkPanel(false);
   expandChart(false);
   document.querySelectorAll<HTMLElement>('[data-screen]').forEach((panel) => {
     panel.hidden = panel.dataset.screen !== view;
@@ -4531,6 +4562,14 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLButtonElement>('[data-drawer]').forEach((button) => {
     const id = button.dataset.drawer!;
     button.addEventListener('click', () => setDrawer(el(id).hidden ? id : ''));
+  });
+  document.querySelectorAll<HTMLButtonElement>('.drawer [data-close]').forEach((close) => {
+    close.onclick = () => {
+      const opener = document.querySelector<HTMLElement>('[data-drawer][aria-expanded="true"]');
+      setDrawer('');
+      if (opener?.offsetWidth) opener.focus();
+      else el('openMenu').focus();
+    };
   });
   el('toggleOptions').addEventListener('click', () => setOptions(el('playOptions').hidden));
   el('btnMute').addEventListener('click', toggleMasterMute);
@@ -5341,6 +5380,15 @@ function bindEvents(): void {
   window.addEventListener('keydown', (ev) => {
     const target = ev.target as HTMLElement | null;
     const tag = target?.tagName;
+    if (ev.key === 'Escape' && target?.closest('.drawer')) {
+      if (state.view === 'home' && target.closest('#linkPanel')) {
+        showLinkPanel(false);
+        el('showLink').focus();
+      } else {
+        target.closest('.drawer')?.querySelector<HTMLButtonElement>('[data-close]')?.click();
+      }
+      return;
+    }
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     const onInteractive = tag === 'BUTTON' || tag === 'A' || target?.getAttribute('role') === 'button';
 
@@ -5403,6 +5451,8 @@ async function boot(): Promise<void> {
   drawWaveform(undefined);
   setupResizeObservers();
   bindEvents();
+  window.addEventListener('hashchange', restoreView);
+  restoreView();
   loadMasterAudioPrefs();
   applyMasterVolume();
   pianoRoll.setMode(state.rollMode);

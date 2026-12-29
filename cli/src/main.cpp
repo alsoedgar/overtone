@@ -351,7 +351,7 @@ std::string DiscoverOnnxModelPath(bool is_separator,
 }
 
 std::string ReadEnvVar(const char* name) {
-#ifdef _WIN32
+#ifdef _MSC_VER
   char* value = nullptr;
   if (_dupenv_s(&value, nullptr, name) != 0 || value == nullptr) return {};
   std::string out(value);
